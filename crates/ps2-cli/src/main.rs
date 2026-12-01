@@ -191,6 +191,12 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                         f.syscalls.len()
                     );
                 }
+                if !report.strings.is_empty() {
+                    println!("Strings discovered ({}):", report.strings.len());
+                    for s in report.strings.iter().take(16) {
+                        println!("  {:08X}  xrefs={}  {:?}", s.addr, s.xrefs.len(), s.text);
+                    }
+                }
             }
         }
         Command::Disasm { file, func, limit } => {

@@ -141,6 +141,92 @@ impl Alpha1State {
             fix: ((val >> 32) & 0xFF) as u8,
         }
     }
+
+    /// Evaluates the exact PS2 GS alpha blending equation `((A - B) * C) / 128 + D`.
+    #[inline]
+    pub fn blend(self, src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
+        let factor = match self.c {
+            0 => src[3] as i32,
+            1 => dst[3] as i32,
+            _ => self.fix as i32,
+        };
+        let mut out = [0u8; 4];
+        for i in 0..3 {
+            let cs = src[i] as i32;
+            let cd = dst[i] as i32;
+            let a = match self.a {
+                0 => cs,
+                1 => cd,
+                _ => 0,
+            };
+            let b = match self.b {
+                0 => cs,
+                1 => cd,
+                _ => 0,
+            };
+            let d = match self.d {
+                0 => cs,
+                1 => cd,
+                _ => 0,
+            };
+            out[i] = ((((a - b) * factor) >> 7) + d).clamp(0, 255) as u8;
+        }
+        out[3] = src[3];
+        out
+    }
+}
+
+/// Decoded GS `CLAMP_1` texture address wrap/clamp register (`0x08`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Clamp1State {
+    pub raw: u64,
+    /// Horizontal wrap mode: `0=REPEAT, 1=CLAMP, 2=REGION_CLAMP, 3=REGION_REPEAT`.
+    pub wms: u8,
+    /// Vertical wrap mode: `0=REPEAT, 1=CLAMP, 2=REGION_CLAMP, 3=REGION_REPEAT`.
+    pub wmt: u8,
+    pub minu: u32,
+    pub maxu: u32,
+    pub minv: u32,
+    pub maxv: u32,
+}
+
+impl Clamp1State {
+    #[inline]
+    pub const fn decode(val: u64) -> Self {
+        Self {
+            raw: val,
+            wms: (val & 0x3) as u8,
+            wmt: ((val >> 2) & 0x3) as u8,
+            minu: ((val >> 4) & 0x3FF) as u32,
+            maxu: ((val >> 14) & 0x3FF) as u32,
+            minv: ((val >> 24) & 0x3FF) as u32,
+            maxv: ((val >> 34) & 0x3FF) as u32,
+        }
+    }
+
+    #[inline]
+    pub fn wrap_u(self, coord: i32, width: u32) -> u32 {
+        Self::wrap_axis(coord, width, self.wms, self.minu, self.maxu)
+    }
+
+    #[inline]
+    pub fn wrap_v(self, coord: i32, height: u32) -> u32 {
+        Self::wrap_axis(coord, height, self.wmt, self.minv, self.maxv)
+    }
+
+    #[inline]
+    fn wrap_axis(coord: i32, size: u32, mode: u8, min_c: u32, max_c: u32) -> u32 {
+        let s = size.max(1) as i32;
+        match mode {
+            0 => coord.rem_euclid(s) as u32,   // REPEAT
+            1 => coord.clamp(0, s - 1) as u32, // CLAMP
+            2 => coord.clamp(min_c as i32, (max_c as i32).min(s - 1)) as u32, // REGION_CLAMP
+            _ => {
+                // REGION_REPEAT: (coord & min_c) | max_c
+                (((coord as u32) & min_c) | max_c) % size.max(1)
+            }
+        }
+    }
 }
 
 /// Decoded GS `TEST_1` pixel test register (`0x47`: alpha test + depth test).
@@ -321,6 +407,7 @@ pub struct GsState {
     pub current_rgba: [u8; 4],
     pub current_uv: (f32, f32),
     pub tex0_1: Tex0State,
+    pub clamp_1: Clamp1State,
     pub alpha_1: Alpha1State,
     pub test_1: Test1State,
     pub zbuf_1: ZBuf1State,
@@ -331,7 +418,11 @@ pub struct GsState {
     vertex_queue: [Vertex; 3],
     vertex_len: usize,
 
-    // Host-to-local transfer state (BITBLTBUF / TRXPOS / TRXREG / TRXDIR)
+    // Host-to-local & Local-to-local transfer state (BITBLTBUF / TRXPOS / TRXREG / TRXDIR)
+    src_base_bytes: usize,
+    src_stride_px: u32,
+    trx_src_x: u32,
+    trx_src_y: u32,
     dst_base_bytes: usize,
     dst_stride_px: u32,
     trx_dst_x: u32,
@@ -366,6 +457,7 @@ impl GsState {
             current_rgba: [0xFF, 0xFF, 0xFF, 0x80],
             current_uv: (0.0, 0.0),
             tex0_1: Tex0State::default(),
+            clamp_1: Clamp1State::default(),
             alpha_1: Alpha1State::default(),
             test_1: Test1State::default(),
             zbuf_1: ZBuf1State::default(),
@@ -374,6 +466,10 @@ impl GsState {
             zbuf_shadow: Vec::new(),
             vertex_queue: [Vertex::default(); 3],
             vertex_len: 0,
+            src_base_bytes: 0,
+            src_stride_px: 320,
+            trx_src_x: 0,
+            trx_src_y: 0,
             dst_base_bytes: 0,
             dst_stride_px: 320,
             trx_dst_x: 0,
@@ -400,6 +496,7 @@ impl GsState {
         self.current_rgba = [0xFF, 0xFF, 0xFF, 0x80];
         self.current_uv = (0.0, 0.0);
         self.tex0_1 = Tex0State::default();
+        self.clamp_1 = Clamp1State::default();
         self.alpha_1 = Alpha1State::default();
         self.test_1 = Test1State::default();
         self.zbuf_1 = ZBuf1State::default();
@@ -743,6 +840,9 @@ impl GsState {
             reg::TEX0_1 => {
                 self.tex0_1 = Tex0State::decode(value);
             }
+            reg::CLAMP_1 => {
+                self.clamp_1 = Clamp1State::decode(value);
+            }
             reg::ALPHA_1 => {
                 self.alpha_1 = Alpha1State::decode(value);
             }
@@ -785,14 +885,22 @@ impl GsState {
                 }
             }
             reg::BITBLTBUF => {
+                let sbp = (value & 0x3FFF) as usize;
+                let sbw = ((value >> 16) & 0x3F) as u32;
                 let dbp = ((value >> 32) & 0x3FFF) as usize;
                 let dbw = ((value >> 48) & 0x3F) as u32;
+                self.src_base_bytes = (sbp * 64 * 4).min(GS_VRAM_SIZE.saturating_sub(4));
+                if sbw > 0 {
+                    self.src_stride_px = (sbw * 64).clamp(64, 1024);
+                }
                 self.dst_base_bytes = (dbp * 64 * 4).min(GS_VRAM_SIZE.saturating_sub(4));
                 if dbw > 0 {
                     self.dst_stride_px = (dbw * 64).clamp(64, 1024);
                 }
             }
             reg::TRXPOS => {
+                self.trx_src_x = (value & 0x7FF) as u32;
+                self.trx_src_y = ((value >> 16) & 0x7FF) as u32;
                 self.trx_dst_x = ((value >> 32) & 0x7FF) as u32;
                 self.trx_dst_y = ((value >> 48) & 0x7FF) as u32;
             }
@@ -804,7 +912,12 @@ impl GsState {
                 let xdir = value & 0x3;
                 self.trx_cur_x = 0;
                 self.trx_cur_y = 0;
-                self.trx_active = xdir == 0 && self.trx_w > 0 && self.trx_h > 0;
+                if xdir == 2 && self.trx_w > 0 && self.trx_h > 0 {
+                    self.exec_local_to_local_blit();
+                    self.trx_active = false;
+                } else {
+                    self.trx_active = xdir == 0 && self.trx_w > 0 && self.trx_h > 0;
+                }
             }
             reg::HWREG => self.write_hwreg_u64(value),
             reg::FINISH => {
@@ -819,6 +932,130 @@ impl GsState {
                     (self.priv_regs.siglblid & 0xFFFF_FFFF) | ((next as u64) << 32);
             }
             _ => {}
+        }
+    }
+
+    fn exec_local_to_local_blit(&mut self) {
+        let w = self.trx_w as usize;
+        let h = self.trx_h as usize;
+        let src_stride = self.src_stride_px.max(1) as usize;
+        let dst_stride = self.dst_stride_px.max(1) as usize;
+        let row_bytes = w * 4;
+        let mut row_buf = vec![0u8; row_bytes];
+        for y in 0..h {
+            let sy = self.trx_src_y as usize + y;
+            let dy = self.trx_dst_y as usize + y;
+            let src_off = self.src_base_bytes + (sy * src_stride + self.trx_src_x as usize) * 4;
+            let dst_off = self.dst_base_bytes + (dy * dst_stride + self.trx_dst_x as usize) * 4;
+            if src_off + row_bytes <= self.vram.len() && dst_off + row_bytes <= self.vram.len() {
+                row_buf.copy_from_slice(&self.vram[src_off..src_off + row_bytes]);
+                self.vram[dst_off..dst_off + row_bytes].copy_from_slice(&row_buf);
+                self.stats.vram_uploads += w as u64;
+            }
+        }
+    }
+
+    /// Samples one RGBA texel using `TEX0_1` + `CLAMP_1` directly from VRAM (zero allocations).
+    #[inline]
+    pub fn sample_texel_rgba(&self, u: f32, v: f32) -> [u8; 4] {
+        let tex0 = &self.tex0_1;
+        let w = tex0.width.max(1);
+        let h = tex0.height.max(1);
+        let tx = self.clamp_1.wrap_u((u * (w as f32)).floor() as i32, w) as usize;
+        let ty = self.clamp_1.wrap_v((v * (h as f32)).floor() as i32, h) as usize;
+        let stride = tex0.tbw_px.max(1) as usize;
+        match tex0.psm {
+            0x02 => {
+                // PSMCT16 (RGBA5551)
+                let off = tex0.tbp0_bytes + (ty * stride + tx) * 2;
+                if off + 2 <= self.vram.len() {
+                    let p = u16::from_le_bytes([self.vram[off], self.vram[off + 1]]);
+                    let r = ((p & 0x1F) as u8) << 3;
+                    let g = (((p >> 5) & 0x1F) as u8) << 3;
+                    let b = (((p >> 10) & 0x1F) as u8) << 3;
+                    let a = if (p & 0x8000) != 0 { 0x80 } else { 0x00 };
+                    [r, g, b, a]
+                } else {
+                    [0, 0, 0, 0x80]
+                }
+            }
+            0x13 => {
+                // PSMT8 + 256-entry PSMCT32 CLUT
+                let off = tex0.tbp0_bytes + ty * stride + tx;
+                if off < self.vram.len() {
+                    let idx = self.vram[off] as usize;
+                    let coff = tex0.cbp_bytes + idx * 4;
+                    if coff + 4 <= self.vram.len() {
+                        return [
+                            self.vram[coff],
+                            self.vram[coff + 1],
+                            self.vram[coff + 2],
+                            self.vram[coff + 3],
+                        ];
+                    }
+                }
+                [0, 0, 0, 0x80]
+            }
+            0x14 => {
+                // PSMT4 + 16-entry PSMCT32 CLUT
+                let px = ty * stride + tx;
+                let off = tex0.tbp0_bytes + (px >> 1);
+                if off < self.vram.len() {
+                    let byte = self.vram[off];
+                    let idx = if (px & 1) == 0 {
+                        byte & 0x0F
+                    } else {
+                        byte >> 4
+                    } as usize;
+                    let coff = tex0.cbp_bytes + idx * 4;
+                    if coff + 4 <= self.vram.len() {
+                        return [
+                            self.vram[coff],
+                            self.vram[coff + 1],
+                            self.vram[coff + 2],
+                            self.vram[coff + 3],
+                        ];
+                    }
+                }
+                [0, 0, 0, 0x80]
+            }
+            _ => {
+                // PSMCT32
+                let off = tex0.tbp0_bytes + (ty * stride + tx) * 4;
+                if off + 4 <= self.vram.len() {
+                    [
+                        self.vram[off],
+                        self.vram[off + 1],
+                        self.vram[off + 2],
+                        self.vram[off + 3],
+                    ]
+                } else {
+                    [0, 0, 0, 0x80]
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn shade_textured(&self, texel: [u8; 4], frag: [u8; 4]) -> [u8; 4] {
+        match self.tex0_1.tfx {
+            1 => {
+                // DECAL
+                let a = if self.tex0_1.tcc { texel[3] } else { frag[3] };
+                [texel[0], texel[1], texel[2], a]
+            }
+            _ => {
+                // MODULATE: PS2 GS uses fixed-point 0x80 == 1.0 (clamp((Ct * Cf) >> 7, 0, 255))
+                let r = (((texel[0] as u32) * (frag[0] as u32)) >> 7).min(255) as u8;
+                let g = (((texel[1] as u32) * (frag[1] as u32)) >> 7).min(255) as u8;
+                let b = (((texel[2] as u32) * (frag[2] as u32)) >> 7).min(255) as u8;
+                let a = if self.tex0_1.tcc {
+                    (((texel[3] as u32) * (frag[3] as u32)) >> 7).min(255) as u8
+                } else {
+                    frag[3]
+                };
+                [r, g, b, a]
+            }
         }
     }
 
@@ -1070,11 +1307,23 @@ impl GsState {
         }
         let offset = self.fb_base_bytes + (yu * (self.fb_width as usize) + xu) * 4;
         if offset + 4 <= self.vram.len() {
+            let abe = ((self.prim_raw >> 6) & 1) != 0;
+            let final_rgba = if abe {
+                let dst = [
+                    self.vram[offset],
+                    self.vram[offset + 1],
+                    self.vram[offset + 2],
+                    self.vram[offset + 3],
+                ];
+                self.alpha_1.blend(rgba, dst)
+            } else {
+                rgba
+            };
             if !alpha_ok && self.test_1.afail == 3 {
                 // RGB_ONLY: preserve destination alpha
-                self.vram[offset..offset + 3].copy_from_slice(&rgba[..3]);
+                self.vram[offset..offset + 3].copy_from_slice(&final_rgba[..3]);
             } else {
-                self.vram[offset..offset + 4].copy_from_slice(&rgba);
+                self.vram[offset..offset + 4].copy_from_slice(&final_rgba);
             }
             return true;
         }
@@ -1103,7 +1352,9 @@ impl GsState {
         }
 
         let color = v1.rgba;
-        if !self.test_1.ate && !self.test_1.zte {
+        let textured = ((self.prim_raw >> 4) & 1) != 0;
+        let alpha_blend = ((self.prim_raw >> 6) & 1) != 0;
+        if !self.test_1.ate && !self.test_1.zte && !textured && !alpha_blend {
             let stride = self.fb_width as usize;
             let span_px = (x_max - x_min) as usize;
             let mut total = 0u32;
@@ -1121,10 +1372,30 @@ impl GsState {
             return total;
         }
 
+        let dx = (v1.x - v0.x) as f32;
+        let dy = (v1.y - v0.y) as f32;
         let mut total = 0u32;
         for y in y_min..y_max {
+            let ty = if dy.abs() > 0.0 {
+                ((y - v0.y) as f32) / dy
+            } else {
+                0.0
+            };
+            let v_coord = v0.v + ty * (v1.v - v0.v);
             for x in x_min..x_max {
-                if self.write_pixel_clipped(x, y, v1.z, color) {
+                let px_color = if textured {
+                    let tx = if dx.abs() > 0.0 {
+                        ((x - v0.x) as f32) / dx
+                    } else {
+                        0.0
+                    };
+                    let u_coord = v0.u + tx * (v1.u - v0.u);
+                    let texel = self.sample_texel_rgba(u_coord, v_coord);
+                    self.shade_textured(texel, color)
+                } else {
+                    color
+                };
+                if self.write_pixel_clipped(x, y, v1.z, px_color) {
                     total += 1;
                 }
             }
@@ -1199,7 +1470,10 @@ impl GsState {
         };
 
         let stride = self.fb_width as usize;
-        let use_tests = self.test_1.zte || self.test_1.ate;
+        let textured = ((self.prim_raw >> 4) & 1) != 0;
+        let alpha_blend = ((self.prim_raw >> 6) & 1) != 0;
+        let use_slow_pixel = self.test_1.zte || self.test_1.ate || textured || alpha_blend;
+        let inv_area = 1.0f32 / (area as f32);
         let mut count = 0u32;
 
         for y in min_y..=max_y {
@@ -1209,7 +1483,7 @@ impl GsState {
                 let w1 = edge(v2.x, v2.y, v0.x, v0.y, x, y);
                 let w2 = edge(v0.x, v0.y, v1.x, v1.y, x, y);
                 if w0 >= 0 && w1 >= 0 && w2 >= 0 {
-                    let color = if gouraud {
+                    let mut color = if gouraud {
                         let r = ((w0 * v0.rgba[0] as i64
                             + w1 * v1.rgba[0] as i64
                             + w2 * v2.rgba[0] as i64)
@@ -1234,7 +1508,15 @@ impl GsState {
                     } else {
                         v2.rgba
                     };
-                    if use_tests {
+                    if use_slow_pixel {
+                        if textured {
+                            let u = ((w0 as f32) * v0.u + (w1 as f32) * v1.u + (w2 as f32) * v2.u)
+                                * inv_area;
+                            let v = ((w0 as f32) * v0.v + (w1 as f32) * v1.v + (w2 as f32) * v2.v)
+                                * inv_area;
+                            let texel = self.sample_texel_rgba(u, v);
+                            color = self.shade_textured(texel, color);
+                        }
                         let z = (((w0 as u128) * (v0.z as u128)
                             + (w1 as u128) * (v1.z as u128)
                             + (w2 as u128) * (v2.z as u128))

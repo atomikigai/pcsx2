@@ -360,12 +360,97 @@ fn eval_ir_op(machine: &mut Ps2Machine, op: IrOp, interpreted_insns: &mut u64) {
             machine.ee.fpr[fd as usize] =
                 machine.ee.fpr[fs as usize].min(machine.ee.fpr[ft as usize]);
         }
+        IrOp::XorI64 { dst, src, imm } => {
+            let v = machine.ee.gpr_u64(src as usize) ^ imm;
+            machine.ee.set_gpr_u64(dst as usize, v);
+        }
+        IrOp::Nor64 { dst, lhs, rhs } => {
+            let v = !(machine.ee.gpr_u64(lhs as usize) | machine.ee.gpr_u64(rhs as usize));
+            machine.ee.set_gpr_u64(dst as usize, v);
+        }
+        IrOp::Movz { dst, src, cond } => {
+            if machine.ee.gpr_u64(cond as usize) == 0 {
+                let v = machine.ee.gpr_u64(src as usize);
+                machine.ee.set_gpr_u64(dst as usize, v);
+            }
+        }
+        IrOp::Movn { dst, src, cond } => {
+            if machine.ee.gpr_u64(cond as usize) != 0 {
+                let v = machine.ee.gpr_u64(src as usize);
+                machine.ee.set_gpr_u64(dst as usize, v);
+            }
+        }
+        IrOp::ShlV32 {
+            dst,
+            src,
+            shamt_reg,
+        } => {
+            let sh = machine.ee.gpr_u32(shamt_reg as usize) & 31;
+            let v = machine.ee.gpr_u32(src as usize).wrapping_shl(sh) as i32;
+            machine.ee.set_gpr_i32(dst as usize, v);
+        }
+        IrOp::ShrV32 {
+            dst,
+            src,
+            shamt_reg,
+        } => {
+            let sh = machine.ee.gpr_u32(shamt_reg as usize) & 31;
+            let v = machine.ee.gpr_u32(src as usize).wrapping_shr(sh) as i32;
+            machine.ee.set_gpr_i32(dst as usize, v);
+        }
+        IrOp::SarV32 {
+            dst,
+            src,
+            shamt_reg,
+        } => {
+            let sh = machine.ee.gpr_u32(shamt_reg as usize) & 31;
+            let v = machine.ee.gpr_i32(src as usize).wrapping_shr(sh);
+            machine.ee.set_gpr_i32(dst as usize, v);
+        }
+        IrOp::Mult { dst, lhs, rhs } => {
+            let prod = (machine.ee.gpr_i32(lhs as usize) as i64)
+                .wrapping_mul(machine.ee.gpr_i32(rhs as usize) as i64);
+            machine.ee.lo = (prod as i32) as i64 as u64;
+            machine.ee.hi = ((prod >> 32) as i32) as i64 as u64;
+            if dst != 0 {
+                machine.ee.set_gpr_u64(dst as usize, machine.ee.lo);
+            }
+        }
+        IrOp::Multu { dst, lhs, rhs } => {
+            let prod = (machine.ee.gpr_u32(lhs as usize) as u64)
+                .wrapping_mul(machine.ee.gpr_u32(rhs as usize) as u64);
+            machine.ee.lo = (prod as i32) as i64 as u64;
+            machine.ee.hi = ((prod >> 32) as i32) as i64 as u64;
+            if dst != 0 {
+                machine.ee.set_gpr_u64(dst as usize, machine.ee.lo);
+            }
+        }
+        IrOp::Mfhi { dst } => {
+            let v = machine.ee.hi;
+            machine.ee.set_gpr_u64(dst as usize, v);
+        }
+        IrOp::Mflo { dst } => {
+            let v = machine.ee.lo;
+            machine.ee.set_gpr_u64(dst as usize, v);
+        }
+        IrOp::Mthi { src } => {
+            machine.ee.hi = machine.ee.gpr_u64(src as usize);
+        }
+        IrOp::Mtlo { src } => {
+            machine.ee.lo = machine.ee.gpr_u64(src as usize);
+        }
         IrOp::Lw { pc, .. }
         | IrOp::Sw { pc, .. }
         | IrOp::Ld { pc, .. }
         | IrOp::Sd { pc, .. }
         | IrOp::Lq { pc, .. }
         | IrOp::Sq { pc, .. }
+        | IrOp::Lb { pc, .. }
+        | IrOp::Lbu { pc, .. }
+        | IrOp::Lh { pc, .. }
+        | IrOp::Lhu { pc, .. }
+        | IrOp::Sb { pc, .. }
+        | IrOp::Sh { pc, .. }
         | IrOp::Lwc1 { pc, .. }
         | IrOp::Swc1 { pc, .. }
         | IrOp::InterpretOne { pc } => {

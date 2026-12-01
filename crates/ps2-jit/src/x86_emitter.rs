@@ -752,4 +752,120 @@ impl X86Emitter {
         self.emit(0x5D);
         self.modrm(3, dst & 7, src & 7);
     }
+
+    // === M8: Bitwise NOT, CMOV, variable shifts, 64-bit IMUL, and 8/16-bit fastmem ===
+
+    /// `mov dst32, src32` (zero-extends 32-bit `src` into 64-bit `dst`)
+    pub fn mov_rr32(&mut self, dst: Reg64, src: Reg64) {
+        self.rex(false, src.hi(), 0, dst.hi());
+        self.emit(0x89);
+        self.modrm(3, src.lo(), dst.lo());
+    }
+
+    /// `not dst64`
+    pub fn not64(&mut self, dst: Reg64) {
+        self.rex(true, 0, 0, dst.hi());
+        self.emit(0xF7);
+        self.modrm(3, 2, dst.lo());
+    }
+
+    /// `cmovz dst64, src64`
+    pub fn cmovz_rr64(&mut self, dst: Reg64, src: Reg64) {
+        self.rex(true, dst.hi(), 0, src.hi());
+        self.emit(0x0F);
+        self.emit(0x44);
+        self.modrm(3, dst.lo(), src.lo());
+    }
+
+    /// `cmovnz dst64, src64`
+    pub fn cmovnz_rr64(&mut self, dst: Reg64, src: Reg64) {
+        self.rex(true, dst.hi(), 0, src.hi());
+        self.emit(0x0F);
+        self.emit(0x45);
+        self.modrm(3, dst.lo(), src.lo());
+    }
+
+    /// `shl dst32, cl`
+    pub fn shl32_cl(&mut self, dst: Reg64) {
+        self.rex(false, 0, 0, dst.hi());
+        self.emit(0xD3);
+        self.modrm(3, 4, dst.lo());
+    }
+
+    /// `shr dst32, cl`
+    pub fn shr32_cl(&mut self, dst: Reg64) {
+        self.rex(false, 0, 0, dst.hi());
+        self.emit(0xD3);
+        self.modrm(3, 5, dst.lo());
+    }
+
+    /// `sar dst32, cl`
+    pub fn sar32_cl(&mut self, dst: Reg64) {
+        self.rex(false, 0, 0, dst.hi());
+        self.emit(0xD3);
+        self.modrm(3, 7, dst.lo());
+    }
+
+    /// `shr dst64, imm8`
+    pub fn shr64_imm(&mut self, dst: Reg64, imm: u8) {
+        self.rex(true, 0, 0, dst.hi());
+        self.emit(0xC1);
+        self.modrm(3, 5, dst.lo());
+        self.emit(imm);
+    }
+
+    /// `imul dst64, src64`
+    pub fn imul_rr64(&mut self, dst: Reg64, src: Reg64) {
+        self.rex(true, dst.hi(), 0, src.hi());
+        self.emit(0x0F);
+        self.emit(0xAF);
+        self.modrm(3, dst.lo(), src.lo());
+    }
+
+    /// `movsx dst64, byte ptr [base + index]` (fastmem `LB`)
+    pub fn load8_sx_indexed(&mut self, dst: Reg64, base: Reg64, index: Reg64) {
+        self.rex(true, dst.hi(), index.hi(), base.hi());
+        self.emit(0x0F);
+        self.emit(0xBE);
+        self.emit_mem_base_index(dst.lo(), base, index);
+    }
+
+    /// `movzx dst32, byte ptr [base + index]` (fastmem `LBU`)
+    pub fn load8_zx_indexed(&mut self, dst: Reg64, base: Reg64, index: Reg64) {
+        self.rex(false, dst.hi(), index.hi(), base.hi());
+        self.emit(0x0F);
+        self.emit(0xB6);
+        self.emit_mem_base_index(dst.lo(), base, index);
+    }
+
+    /// `movsx dst64, word ptr [base + index]` (fastmem `LH`)
+    pub fn load16_sx_indexed(&mut self, dst: Reg64, base: Reg64, index: Reg64) {
+        self.rex(true, dst.hi(), index.hi(), base.hi());
+        self.emit(0x0F);
+        self.emit(0xBF);
+        self.emit_mem_base_index(dst.lo(), base, index);
+    }
+
+    /// `movzx dst32, word ptr [base + index]` (fastmem `LHU`)
+    pub fn load16_zx_indexed(&mut self, dst: Reg64, base: Reg64, index: Reg64) {
+        self.rex(false, dst.hi(), index.hi(), base.hi());
+        self.emit(0x0F);
+        self.emit(0xB7);
+        self.emit_mem_base_index(dst.lo(), base, index);
+    }
+
+    /// `mov byte ptr [base + index], src8` (fastmem `SB`; pass `Rax`/`Rcx`/`Rdx` for `src`)
+    pub fn store8_indexed(&mut self, base: Reg64, index: Reg64, src: Reg64) {
+        self.rex(false, src.hi(), index.hi(), base.hi());
+        self.emit(0x88);
+        self.emit_mem_base_index(src.lo(), base, index);
+    }
+
+    /// `mov word ptr [base + index], src16` (fastmem `SH`)
+    pub fn store16_indexed(&mut self, base: Reg64, index: Reg64, src: Reg64) {
+        self.emit(0x66);
+        self.rex(false, src.hi(), index.hi(), base.hi());
+        self.emit(0x89);
+        self.emit_mem_base_index(src.lo(), base, index);
+    }
 }

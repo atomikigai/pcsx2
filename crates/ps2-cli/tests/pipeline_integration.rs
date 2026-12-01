@@ -1684,3 +1684,339 @@ fn native_x86_64_jit_cop1_fpu_sse_and_slt_matches_interpreter_bit_for_bit() {
     );
     assert_eq!(stored, 4.0f32.to_bits());
 }
+
+#[test]
+fn ee_kernel_hle_threads_semaphores_sif_and_cop0_intc_hardware_irq_dispatch() {
+    use ps2_core::{Intc, MAIN_RAM_SIZE};
+
+    let mut m = Ps2Machine::new();
+    let base = 0x0010_0000usize;
+    let i_type = |op: u32, rs: u32, rt: u32, imm: i16| -> u32 {
+        (op << 26) | (rs << 21) | (rt << 16) | ((imm as u16) as u32)
+    };
+    let syscall = 0x0000_000Cu32;
+
+    // Prepare ee_thread_t @ 0x0020_0000, ee_sema_t @ 0x0020_0100, SifDmaTransfer_t @ 0x0020_0200
+    let w32 = |m: &mut Ps2Machine, addr: usize, v: u32| {
+        m.mem.ram_mut()[addr..addr + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    w32(&mut m, 0x0020_0004, 0x0010_1000);
+    w32(&mut m, 0x0020_0008, 0x01F0_0000);
+    w32(&mut m, 0x0020_000C, 0x4000);
+    w32(&mut m, 0x0020_0010, 0x0018_0000);
+    w32(&mut m, 0x0020_0014, 32);
+    w32(&mut m, 0x0020_0100, 0);
+    w32(&mut m, 0x0020_0104, 4);
+    w32(&mut m, 0x0020_0108, 1);
+    let sif_payload = b"EE_TO_IOP_SIFM8!";
+    m.mem.ram_mut()[0x0020_0300..0x0020_0310].copy_from_slice(sif_payload);
+    w32(&mut m, 0x0020_0200, 0x0020_0300);
+    w32(&mut m, 0x0020_0204, 0x0001_0000);
+    w32(&mut m, 0x0020_0208, 16);
+
+    let program: &[u32] = &[
+        // 1. GetMemorySize (0x7F) -> $s0
+        i_type(0x09, 0, 3, 0x7F),
+        syscall,
+        0x0040_8025, // or $s0, $v0, $zero
+        // 2. CreateThread -> $s1, StartThread, ChangeThreadPriority -> $s2 (old prio 32)
+        i_type(0x0F, 0, 4, 0x0020),
+        i_type(0x09, 0, 3, 0x20),
+        syscall,
+        0x0040_8825, // or $s1, $v0, $zero
+        0x0220_2025, // or $a0, $s1, $zero
+        i_type(0x09, 0, 3, 0x22),
+        syscall,
+        0x0220_2025,
+        i_type(0x09, 0, 5, 16),
+        i_type(0x09, 0, 3, 0x29),
+        syscall,
+        0x0040_9025, // or $s2, $v0, $zero
+        // 3. CreateSema -> $s3, SignalSema, PollSema -> $s4
+        i_type(0x0F, 0, 4, 0x0020),
+        i_type(0x0D, 4, 4, 0x0100),
+        i_type(0x09, 0, 3, 0x40),
+        syscall,
+        0x0040_9825, // or $s3, $v0, $zero
+        0x0260_2025, // or $a0, $s3, $zero
+        i_type(0x09, 0, 3, 0x42),
+        syscall,
+        0x0260_2025,
+        i_type(0x09, 0, 3, 0x45),
+        syscall,
+        0x0040_A025, // or $s4, $v0, $zero
+        // 4. SifSetDma -> copies EE RAM to IOP RAM!
+        i_type(0x0F, 0, 4, 0x0020),
+        i_type(0x0D, 4, 4, 0x0200),
+        i_type(0x09, 0, 5, 1),
+        i_type(0x09, 0, 3, 0x77),
+        syscall,
+        0x0040_A825, // or $s5, $v0, $zero
+        // 5. Post-IRQ resume marker: addiu $s6, $zero, 77
+        i_type(0x09, 0, 22, 77),
+    ];
+
+    for (i, &w) in program.iter().enumerate() {
+        w32(&mut m, base + i * 4, w);
+    }
+
+    // Real R5900 COP0 interrupt handler at 0x8000_0180 (physical RAM 0x0000_0180)
+    let handler: &[u32] = &[
+        i_type(0x0F, 0, 26, 0x1000),
+        i_type(0x0D, 26, 26, 0xF000u16 as i16),
+        i_type(0x09, 0, 27, 4),
+        i_type(0x2B, 26, 27, 0),
+        i_type(0x09, 23, 23, 1),
+        0x4200_0018, // ERET
+    ];
+    for (i, &w) in handler.iter().enumerate() {
+        w32(&mut m, 0x0000_0180 + i * 4, w);
+    }
+
+    m.ee.reset_for_elf(base as u32);
+    for _ in 0..33 {
+        m.step();
+    }
+    assert_eq!(m.ee.gpr_u32(16), MAIN_RAM_SIZE as u32);
+    assert_eq!(m.ee.gpr_u32(17), 2);
+    assert_eq!(m.ee.gpr_u32(18), 32);
+    assert_eq!(m.ee.gpr_u32(19), 1);
+    assert_eq!(m.ee.gpr_u32(20), 1);
+    assert_eq!(m.ee.kernel.semas[0].count, 1);
+    assert!(m.ee.gpr_u32(21) >= 1);
+    assert_eq!(&m.mem.iop_ram()[0x0001_0000..0x0001_0010], sif_payload);
+
+    // Unmask IM2 (INT0) in COP0.STATUS and raise VBlank Start in INTC -> dispatch 0x8000_0180!
+    m.ee.cop0[12] |= 1 << 10;
+    m.hw.intc.mask |= Intc::IRQ_VBLANK_START;
+    m.hw.intc.raise(Intc::IRQ_VBLANK_START);
+
+    for _ in 0..7 {
+        m.step();
+    }
+    assert_eq!(
+        m.ee.gpr_u32(23),
+        1,
+        "$s7 must record 1 hardware INTC IRQ handled"
+    );
+    assert_eq!(
+        m.ee.gpr_u32(22),
+        77,
+        "$s6 must execute right after ERET returns to EPC"
+    );
+    assert_eq!(m.ee.cop0[12] & 2, 0, "ERET must clear COP0.STATUS.EXL");
+}
+
+#[test]
+fn gs_alpha1_blending_clamp1_textured_sampling_and_vram_local_blit() {
+    use ps2_gs::GsState;
+
+    let mut gs = GsState::new();
+    let xyz = |x: u64, y: u64| -> u64 { ((x << 4) & 0xFFFF) | (((y << 4) & 0xFFFF) << 16) };
+
+    // 1. Solid blue backdrop [0, 0, 200] at (0..64, 0..64)
+    gs.write_internal_reg(0x00, 0x0006);
+    gs.write_internal_reg(0x01, 0x80C8_0000);
+    gs.write_internal_reg(0x05, xyz(0, 0));
+    gs.write_internal_reg(0x05, xyz(64, 64));
+
+    // 2. Alpha-blended 50% red sprite (As = 0x40 = 64/128 = 0.5) using ALPHA_1: (Cs - Cd) * As / 128 + Cd
+    gs.write_internal_reg(0x42, 0x44);
+    gs.write_internal_reg(0x00, 0x0006 | (1 << 6));
+    gs.write_internal_reg(0x01, 0x4000_00C8);
+    gs.write_internal_reg(0x05, xyz(10, 10));
+    gs.write_internal_reg(0x05, xyz(40, 40));
+
+    let mut rgba = Vec::new();
+    gs.scanout_rgba(&mut rgba);
+    let px = |buf: &[u8], x: usize, y: usize| -> [u8; 3] {
+        let i = (y * 320 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2]]
+    };
+    assert_eq!(px(&rgba, 5, 5), [0, 0, 200]);
+    assert_eq!(
+        px(&rgba, 20, 20),
+        [100, 0, 100],
+        "ALPHA_1 (Cs-Cd)*As/128+Cd at As=0x40 must blend red(200) over blue(200) -> [100, 0, 100]"
+    );
+
+    // 3. Upload 2x2 PSMCT32 texture at VRAM tbp=0x400, tbw=1 (64 px)
+    let tbp = 0x0400usize;
+    let tbase = tbp * 64 * 4;
+    gs.vram_mut()[tbase..tbase + 4].copy_from_slice(&[255, 0, 0, 0x80]); // (0,0) Red
+    gs.vram_mut()[tbase + 4..tbase + 8].copy_from_slice(&[0, 255, 0, 0x80]); // (1,0) Green
+    let row1 = tbase + 64 * 4;
+    gs.vram_mut()[row1..row1 + 4].copy_from_slice(&[0, 0, 255, 0x80]); // (0,1) Blue
+    gs.vram_mut()[row1 + 4..row1 + 8].copy_from_slice(&[255, 255, 255, 0x80]); // (1,1) White
+
+    let tex0: u64 =
+        (tbp as u64) | (1u64 << 14) | (1u64 << 26) | (1u64 << 30) | (1u64 << 34) | (1u64 << 35);
+    gs.write_internal_reg(0x06, tex0);
+    gs.write_internal_reg(0x08, 1); // CLAMP_1: wms=CLAMP, wmt=REPEAT
+    gs.write_internal_reg(0x00, 0x0006 | (1 << 4)); // Sprite + TME=1
+    gs.write_internal_reg(0x01, 0x8080_8080);
+    let st = |s: f32, t: f32| -> u64 { (s.to_bits() as u64) | ((t.to_bits() as u64) << 32) };
+    gs.write_internal_reg(0x02, st(2.5, 2.0));
+    gs.write_internal_reg(0x05, xyz(80, 10));
+    gs.write_internal_reg(0x02, st(2.5, 2.0));
+    gs.write_internal_reg(0x05, xyz(96, 26));
+
+    gs.scanout_rgba(&mut rgba);
+    assert_eq!(
+        px(&rgba, 88, 18),
+        [0, 255, 0],
+        "CLAMP_1 (wms=CLAMP, wmt=REPEAT) sampling (2.5, 2.0) must hit texel (1, 0) = Green"
+    );
+
+    // 4. Local-to-Local VRAM Blit (TRXDIR = 2)
+    gs.write_internal_reg(0x50, (5u64 << 16) | (5u64 << 48));
+    gs.write_internal_reg(
+        0x51,
+        20u64 | (20u64 << 16) | (160u64 << 32) | (100u64 << 48),
+    );
+    gs.write_internal_reg(0x52, 16u64 | (16u64 << 32));
+    gs.write_internal_reg(0x53, 2);
+
+    gs.scanout_rgba(&mut rgba);
+    assert_eq!(
+        px(&rgba, 165, 105),
+        [100, 0, 100],
+        "TRXDIR=2 local-to-local VRAM blit must copy blended purple pixels verbatim"
+    );
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn native_x86_64_jit_byte_halfword_fastmem_mult_varshifts_and_cmov_parity() {
+    use ps2_jit::{BlockCache, NativeJit};
+
+    let r_type = |rs: u32, rt: u32, rd: u32, sa: u32, funct: u32| -> u32 {
+        (rs << 21) | (rt << 16) | (rd << 11) | (sa << 6) | funct
+    };
+    let i_type = |op: u32, rs: u32, rt: u32, imm: i16| -> u32 {
+        (op << 26) | (rs << 21) | (rt << 16) | ((imm as u16) as u32)
+    };
+
+    let program: &[u32] = &[
+        i_type(0x0F, 0, 8, 0x0020),   // lui $t0, 0x0020
+        i_type(0x09, 0, 9, -7),       // addiu $t1, $zero, -7
+        i_type(0x09, 0, 10, 0x1234),  // addiu $t2, $zero, 0x1234
+        i_type(0x28, 8, 9, 0),        // sb  $t1, 0($t0)
+        i_type(0x29, 8, 10, 2),       // sh  $t2, 2($t0)
+        i_type(0x20, 8, 11, 0),       // lb  $t3, 0($t0) -> -7
+        i_type(0x24, 8, 12, 0),       // lbu $t4, 0($t0) -> 0xF9
+        i_type(0x21, 8, 13, 2),       // lh  $t5, 2($t0) -> 0x1234
+        i_type(0x25, 8, 14, 2),       // lhu $t6, 2($t0) -> 0x1234
+        r_type(9, 10, 15, 0, 0x18),   // mult  $t7, $t1, $t2
+        r_type(0, 0, 16, 0, 0x10),    // mfhi  $s0
+        r_type(0, 0, 17, 0, 0x12),    // mflo  $s1
+        r_type(9, 10, 18, 0, 0x19),   // multu $s2, $t1, $t2
+        r_type(0, 0, 19, 0, 0x10),    // mfhi  $s3
+        i_type(0x09, 0, 20, 4),       // $s4 = 4
+        r_type(20, 10, 21, 0, 0x04),  // sllv $s5, $t2, $s4
+        r_type(20, 10, 22, 0, 0x06),  // srlv $s6, $t2, $s4
+        r_type(20, 9, 23, 0, 0x07),   // srav $s7, $t1, $s4
+        r_type(10, 20, 24, 0, 0x27),  // nor  $t8, $t2, $s4
+        i_type(0x0E, 10, 25, 0x0FF0), // xori $t9, $t2, 0x0FF0
+        r_type(10, 0, 2, 0, 0x0A),    // movz $v0, $t2, $zero
+        r_type(9, 20, 3, 0, 0x0B),    // movn $v1, $t1, $s4
+        r_type(10, 0, 4, 0, 0x0B),    // movn $a0, $t2, $zero
+    ];
+
+    let setup = || -> Ps2Machine {
+        let mut m = Ps2Machine::new();
+        let base = 0x0010_0000usize;
+        for (i, &w) in program.iter().enumerate() {
+            m.mem.ram_mut()[base + i * 4..base + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        m.ee.reset_for_elf(base as u32);
+        m
+    };
+
+    let mut m_interp = setup();
+    for _ in 0..program.len() {
+        m_interp.step();
+    }
+
+    let mut m_ir = setup();
+    let mut ir = BlockCache::new();
+    ir.execute_block(&mut m_ir);
+
+    let mut m_native = setup();
+    let mut native = NativeJit::new(256 * 1024).expect("NativeJit");
+    native.execute_block(&mut m_native);
+
+    assert_eq!(
+        native.stats.fallback_ops_emitted, 0,
+        "all M8 fastmem LB/LH/SB/SH, MULT/MULTU/HI/LO, SLLV/SRLV/SRAV, NOR/XORI/MOVZ/MOVN ops must compile with 0 fallbacks!"
+    );
+    assert_eq!(m_native.ee.gpr, m_interp.ee.gpr);
+    assert_eq!(m_native.ee.hi, m_interp.ee.hi);
+    assert_eq!(m_native.ee.lo, m_interp.ee.lo);
+    assert_eq!(m_ir.ee.gpr, m_interp.ee.gpr);
+    assert_eq!(m_ir.ee.hi, m_interp.ee.hi);
+    assert_eq!(m_ir.ee.lo, m_interp.ee.lo);
+    assert_eq!(m_native.ee.gpr_i64(11), -7);
+    assert_eq!(m_native.ee.gpr_u64(12), 0xF9);
+    assert_eq!(m_native.ee.gpr_u64(13), 0x1234);
+    assert_eq!(m_native.ee.gpr_u64(2), 0x1234);
+    assert_eq!(m_native.ee.gpr_i64(3), -7);
+    assert_eq!(m_native.ee.gpr_u64(4), 0);
+}
+
+#[test]
+fn re_engine_discovers_string_xrefs_and_lifts_inline_string_literals() {
+    use ps2_core::{ElfImage, ElfSegment, ElfSymbol};
+
+    let mut m = Ps2Machine::new();
+    let base = 0x0010_0000usize;
+    let str_addr = 0x0010_0100u32;
+
+    let code: &[u32] = &[0x3C04_0010, 0x2484_0100, 0x03E0_0008, 0x0000_0000];
+    for (i, &w) in code.iter().enumerate() {
+        m.mem.ram_mut()[base + i * 4..base + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let text = b"BOOT_PS2_M8_OK\0";
+    m.mem.ram_mut()[str_addr as usize..str_addr as usize + text.len()].copy_from_slice(text);
+
+    let elf = ElfImage {
+        entry_point: base as u32,
+        segments: vec![ElfSegment {
+            vaddr: base as u32,
+            paddr: base as u32,
+            file_offset: 0,
+            file_size: 0x200,
+            mem_size: 0x200,
+            flags: 5,
+        }],
+        sections: Vec::new(),
+        symbols: vec![ElfSymbol {
+            name: "boot_banner".to_string(),
+            addr: base as u32,
+            size: 16,
+            is_function: true,
+        }],
+        raw_len: 0x200,
+    };
+
+    let report = AnalysisReport::analyze_elf(&elf, &m.mem);
+    let found = report
+        .strings
+        .iter()
+        .find(|s| s.text == "BOOT_PS2_M8_OK")
+        .expect("RE analyzer must extract ASCII string from segment");
+    assert_eq!(found.addr, str_addr);
+    assert_eq!(
+        found.xrefs,
+        vec![0x0010_0004],
+        "LUI+ADDIU string XREF PC must be recorded"
+    );
+
+    let decompiled = report
+        .decompile_by_query("boot_banner")
+        .expect("decompile boot_banner");
+    assert!(
+        decompiled.contains("a0 = \"BOOT_PS2_M8_OK\";"),
+        "decompiler must lift LUI+ADDIU string pointer into inline C literal:\n{decompiled}"
+    );
+}

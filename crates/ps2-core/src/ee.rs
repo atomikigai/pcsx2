@@ -10,6 +10,7 @@ use ps2_gs::GsState;
 
 use crate::dmac::Dmac;
 use crate::hw::EeHw;
+use crate::kernel::EeKernel;
 use crate::memory::{MemRegion, MemoryMap, ResolvedAddr, resolve_ee_addr};
 use crate::tlb::{Tlb, TlbLookup};
 use crate::vif::VifUnit;
@@ -75,20 +76,31 @@ pub const fn syscall_name(code: u8) -> &'static str {
         0x23 => "ExitThread",
         0x29 => "ChangeThreadPriority",
         0x2F => "GetThreadId",
+        0x30 => "ReferThreadStatus",
+        0x32 => "SleepThread",
+        0x33 => "WakeupThread",
+        0x34 => "iWakeupThread",
         0x3C => "InitMainThread",
         0x3D => "InitHeap",
         0x3E => "EndOfHeap",
         0x40 => "CreateSema",
+        0x41 => "DeleteSema",
         0x42 => "SignalSema",
+        0x43 => "iSignalSema",
         0x44 => "WaitSema",
+        0x45 => "PollSema",
+        0x46 => "iPollSema",
+        0x47 => "ReferSemaStatus",
+        0x48 => "iReferSemaStatus",
         0x64 => "FlushCache",
         0x70 => "GsPutIMR",
         0x71 => "GsGetIMR",
         0x74 => "SetVSyncFlag",
         0x77 => "SifSetDma",
-        0x78 => "SifSetDChain",
+        0x78 => "SifDmaStat",
         0x79 => "SifSetReg",
         0x7A => "SifGetReg",
+        0x7F => "GetMemorySize",
         _ => "UnknownSyscall",
     }
 }
@@ -115,6 +127,7 @@ pub struct EeCpu {
     pub(crate) pending_exception_pc: Option<u32>,
     pub halted: bool,
     pub last_syscall: Option<SyscallEvent>,
+    pub kernel: EeKernel,
 }
 
 impl Default for EeCpu {
@@ -144,6 +157,7 @@ impl EeCpu {
             pending_exception_pc: None,
             halted: false,
             last_syscall: None,
+            kernel: EeKernel::new(),
         };
         cpu.reset_boot_state();
         cpu
@@ -171,6 +185,7 @@ impl EeCpu {
         self.pending_exception_pc = None;
         self.halted = false;
         self.last_syscall = None;
+        self.kernel.reset();
     }
 
     /// Initializes CPU registers for direct ELF execution (mirrors `LoadExecPS2` state).
@@ -240,6 +255,24 @@ impl EeCpu {
             return 1;
         }
 
+        // Reflect live INTC (IP2) and DMAC (IP3) interrupt lines into COP0.CAUSE and dispatch
+        // when IE=1, EIE=1, EXL=0, ERL=0, and the matching IM bit is unmasked in COP0.STATUS.
+        let intc_bit = if hw.intc.pending() { 1 << 10 } else { 0 };
+        let dmac_bit = if ((dmac.d_stat & 0x3FF) & ((dmac.d_stat >> 16) & 0x3FF)) != 0 {
+            1 << 11
+        } else {
+            0
+        };
+        self.cop0[cop0::CAUSE] = (self.cop0[cop0::CAUSE] & !0x0C00) | intc_bit | dmac_bit;
+        let status = self.cop0[cop0::STATUS];
+        if self.delay_slot_target.is_none()
+            && (status & ((1 << 16) | 1)) == ((1 << 16) | 1)
+            && (status & 0x06) == 0
+            && ((self.cop0[cop0::CAUSE] & status) & 0x0C00) != 0
+        {
+            self.pc = self.raise_exception(0, self.pc, None, false);
+        }
+
         let pc = self.pc;
         let opcode_word = mem.fetch_u32(pc);
         let next_seq = pc.wrapping_add(4);
@@ -300,7 +333,7 @@ impl EeCpu {
                 0x0C => {
                     // SYSCALL
                     if !mem.has_bios() {
-                        let ev = self.handle_hle_syscall(pc, gs, hw);
+                        let ev = self.handle_hle_syscall(pc, mem, dmac, gs, hw);
                         self.last_syscall = Some(ev);
                     } else {
                         self.cop0[cop0::EPC] = pc;
@@ -1015,7 +1048,14 @@ impl EeCpu {
         }
     }
 
-    fn handle_hle_syscall(&mut self, pc: u32, gs: &mut GsState, hw: &mut EeHw) -> SyscallEvent {
+    fn handle_hle_syscall(
+        &mut self,
+        pc: u32,
+        mem: &mut MemoryMap,
+        dmac: &mut Dmac,
+        gs: &mut GsState,
+        hw: &mut EeHw,
+    ) -> SyscallEvent {
         let code = (self.gpr_i32(3).unsigned_abs() & 0xFF) as u8;
         let args = [
             self.gpr_u32(4),
@@ -1023,33 +1063,10 @@ impl EeCpu {
             self.gpr_u32(6),
             self.gpr_u32(7),
         ];
-        let ret = match code {
-            0x02 => {
-                // SetGsCrt(interlace, mode, field)
-                gs.priv_regs.smode2 = ((args[0] & 1) as u64) | (((args[2] & 1) as u64) << 1);
-                0
-            }
-            0x04 => {
-                self.halted = true;
-                0
-            }
-            0x14 => {
-                // EnableIntc(cause)
-                hw.intc.mask |= 1u32.wrapping_shl(args[0] & 31);
-                1
-            }
-            0x3C => 0x01FF_FFE0, // InitMainThread -> stack pointer
-            0x3D => 0x0100_0000, // InitHeap -> heap base
-            0x64 => 0,           // FlushCache
-            0x70 => {
-                // GsPutIMR(imr)
-                let prev = gs.priv_regs.imr;
-                gs.priv_regs.imr = args[0] as u64;
-                prev
-            }
-            0x71 => gs.priv_regs.imr, // GsGetIMR
-            _ => 0,
-        };
+        let (ret, should_halt) = self.kernel.dispatch(code, args, mem, dmac, hw, gs);
+        if should_halt {
+            self.halted = true;
+        }
         self.set_gpr_u64(2, ret);
         SyscallEvent {
             pc,

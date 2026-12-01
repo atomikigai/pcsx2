@@ -52,35 +52,94 @@ pub enum BlockExit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IrOp {
     /// Load sign-extended 32-bit immediate into GPR `dst` (fuses `LUI + ORI/ADDIU`).
-    Const32 { dst: u8, value: i32 },
+    Const32 {
+        dst: u8,
+        value: i32,
+    },
     /// 32-bit sign-extended add immediate.
-    AddI32 { dst: u8, src: u8, imm: i32 },
+    AddI32 {
+        dst: u8,
+        src: u8,
+        imm: i32,
+    },
     /// 32-bit sign-extended register add.
-    Add32 { dst: u8, lhs: u8, rhs: u8 },
+    Add32 {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
     /// 32-bit sign-extended register sub.
-    Sub32 { dst: u8, lhs: u8, rhs: u8 },
+    Sub32 {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
     /// 64-bit register add (`DADD`/`DADDU`).
-    Add64 { dst: u8, lhs: u8, rhs: u8 },
+    Add64 {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
     /// 64-bit register sub (`DSUB`/`DSUBU`).
-    Sub64 { dst: u8, lhs: u8, rhs: u8 },
+    Sub64 {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
     /// 64-bit bitwise AND.
-    And64 { dst: u8, lhs: u8, rhs: u8 },
+    And64 {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
     /// 64-bit bitwise OR.
-    Or64 { dst: u8, lhs: u8, rhs: u8 },
+    Or64 {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
     /// 64-bit bitwise XOR.
-    Xor64 { dst: u8, lhs: u8, rhs: u8 },
+    Xor64 {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
     /// 64-bit bitwise OR immediate.
-    OrI64 { dst: u8, src: u8, imm: u64 },
+    OrI64 {
+        dst: u8,
+        src: u8,
+        imm: u64,
+    },
     /// 64-bit bitwise AND immediate.
-    AndI64 { dst: u8, src: u8, imm: u64 },
+    AndI64 {
+        dst: u8,
+        src: u8,
+        imm: u64,
+    },
     /// 32-bit logical shift left (`SLL`).
-    Shl32 { dst: u8, src: u8, shamt: u8 },
+    Shl32 {
+        dst: u8,
+        src: u8,
+        shamt: u8,
+    },
     /// 32-bit logical shift right (`SRL`).
-    Shr32 { dst: u8, src: u8, shamt: u8 },
+    Shr32 {
+        dst: u8,
+        src: u8,
+        shamt: u8,
+    },
     /// 32-bit arithmetic shift right (`SRA`).
-    Sar32 { dst: u8, src: u8, shamt: u8 },
+    Sar32 {
+        dst: u8,
+        src: u8,
+        shamt: u8,
+    },
     /// 64-bit logical shift left by `32 + shamt` (`DSLL32`).
-    DShl32 { dst: u8, src: u8, shamt: u8 },
+    DShl32 {
+        dst: u8,
+        src: u8,
+        shamt: u8,
+    },
     /// Fastmem-eligible 32-bit sign-extended load (`LW`).
     Lw {
         pc: u32,
@@ -124,47 +183,125 @@ pub enum IrOp {
         offset: i16,
     },
     /// 128-bit EE MMI 4×32-bit lane add (`PADDW` -> SSE2 `paddd`).
-    Paddw { dst: u8, lhs: u8, rhs: u8 },
+    Paddw {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
     /// 128-bit EE MMI 4×32-bit lane sub (`PSUBW` -> SSE2 `psubd`).
-    Psubw { dst: u8, lhs: u8, rhs: u8 },
+    Psubw {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
     /// 128-bit EE MMI bitwise AND (`PAND` -> SSE2 `pand`).
-    Pand { dst: u8, lhs: u8, rhs: u8 },
+    Pand {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
     /// 128-bit EE MMI bitwise OR (`POR` -> SSE2 `por`).
-    Por { dst: u8, lhs: u8, rhs: u8 },
+    Por {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
     /// 128-bit EE MMI bitwise XOR (`PXOR` -> SSE2 `pxor`).
-    Pxor { dst: u8, lhs: u8, rhs: u8 },
+    Pxor {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
     /// 64-bit signed less-than (`SLT` -> `cmp` + `setl`).
-    Slt { dst: u8, lhs: u8, rhs: u8 },
+    Slt {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
     /// 64-bit unsigned less-than (`SLTU` -> `cmp` + `setb`).
-    Sltu { dst: u8, lhs: u8, rhs: u8 },
+    Sltu {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
     /// 64-bit signed less-than immediate (`SLTI`).
-    Slti { dst: u8, src: u8, imm: i32 },
+    Slti {
+        dst: u8,
+        src: u8,
+        imm: i32,
+    },
     /// 64-bit unsigned less-than sign-extended immediate (`SLTIU`).
-    Sltiu { dst: u8, src: u8, imm: i32 },
+    Sltiu {
+        dst: u8,
+        src: u8,
+        imm: i32,
+    },
     /// COP1 move from FPU (`MFC1`, sign-extended 32->64).
-    Mfc1 { rt: u8, fs: u8 },
+    Mfc1 {
+        rt: u8,
+        fs: u8,
+    },
     /// COP1 move to FPU (`MTC1`).
-    Mtc1 { rt: u8, fs: u8 },
+    Mtc1 {
+        rt: u8,
+        fs: u8,
+    },
     /// COP1 scalar FP32 add (`ADD.S` -> SSE `addss`).
-    FAddS { fd: u8, fs: u8, ft: u8 },
+    FAddS {
+        fd: u8,
+        fs: u8,
+        ft: u8,
+    },
     /// COP1 scalar FP32 sub (`SUB.S` -> SSE `subss`).
-    FSubS { fd: u8, fs: u8, ft: u8 },
+    FSubS {
+        fd: u8,
+        fs: u8,
+        ft: u8,
+    },
     /// COP1 scalar FP32 mul (`MUL.S` -> SSE `mulss`).
-    FMulS { fd: u8, fs: u8, ft: u8 },
+    FMulS {
+        fd: u8,
+        fs: u8,
+        ft: u8,
+    },
     /// COP1 scalar FP32 div (`DIV.S` -> SSE `divss`).
-    FDivS { fd: u8, fs: u8, ft: u8 },
+    FDivS {
+        fd: u8,
+        fs: u8,
+        ft: u8,
+    },
     /// COP1 scalar FP32 sqrt of `|ft|` (`SQRT.S` -> mask sign + SSE `sqrtss`).
-    FSqrtS { fd: u8, ft: u8 },
+    FSqrtS {
+        fd: u8,
+        ft: u8,
+    },
     /// COP1 scalar FP32 abs (`ABS.S`).
-    FAbsS { fd: u8, fs: u8 },
+    FAbsS {
+        fd: u8,
+        fs: u8,
+    },
     /// COP1 scalar FP32 move (`MOV.S`).
-    FMovS { fd: u8, fs: u8 },
+    FMovS {
+        fd: u8,
+        fs: u8,
+    },
     /// COP1 scalar FP32 negate (`NEG.S`).
-    FNegS { fd: u8, fs: u8 },
+    FNegS {
+        fd: u8,
+        fs: u8,
+    },
     /// COP1 scalar FP32 max (`MAX.S` -> SSE `maxss`).
-    FMaxS { fd: u8, fs: u8, ft: u8 },
+    FMaxS {
+        fd: u8,
+        fs: u8,
+        ft: u8,
+    },
     /// COP1 scalar FP32 min (`MIN.S` -> SSE `minss`).
-    FMinS { fd: u8, fs: u8, ft: u8 },
+    FMinS {
+        fd: u8,
+        fs: u8,
+        ft: u8,
+    },
     /// Fastmem-eligible 32-bit FPU load (`LWC1`).
     Lwc1 {
         pc: u32,
@@ -179,8 +316,110 @@ pub enum IrOp {
         base: u8,
         offset: i16,
     },
+    /// 64-bit bitwise XOR immediate (`XORI`).
+    XorI64 {
+        dst: u8,
+        src: u8,
+        imm: u64,
+    },
+    /// 64-bit bitwise NOR (`NOR`).
+    Nor64 {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
+    /// Conditional move if `rt == 0` (`MOVZ`).
+    Movz {
+        dst: u8,
+        src: u8,
+        cond: u8,
+    },
+    /// Conditional move if `rt != 0` (`MOVN`).
+    Movn {
+        dst: u8,
+        src: u8,
+        cond: u8,
+    },
+    /// 32-bit variable shifts (`SLLV`, `SRLV`, `SRAV`).
+    ShlV32 {
+        dst: u8,
+        src: u8,
+        shamt_reg: u8,
+    },
+    ShrV32 {
+        dst: u8,
+        src: u8,
+        shamt_reg: u8,
+    },
+    SarV32 {
+        dst: u8,
+        src: u8,
+        shamt_reg: u8,
+    },
+    /// Signed/unsigned 32×32->64 multiply (`MULT`/`MULTU`, R5900 also writes `lo` to `rd` if `rd != 0`).
+    Mult {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
+    Multu {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
+    Mfhi {
+        dst: u8,
+    },
+    Mflo {
+        dst: u8,
+    },
+    Mthi {
+        src: u8,
+    },
+    Mtlo {
+        src: u8,
+    },
+    /// Fastmem-eligible byte & halfword loads/stores (`LB`, `LBU`, `LH`, `LHU`, `SB`, `SH`).
+    Lb {
+        pc: u32,
+        dst: u8,
+        base: u8,
+        offset: i16,
+    },
+    Lbu {
+        pc: u32,
+        dst: u8,
+        base: u8,
+        offset: i16,
+    },
+    Lh {
+        pc: u32,
+        dst: u8,
+        base: u8,
+        offset: i16,
+    },
+    Lhu {
+        pc: u32,
+        dst: u8,
+        base: u8,
+        offset: i16,
+    },
+    Sb {
+        pc: u32,
+        src: u8,
+        base: u8,
+        offset: i16,
+    },
+    Sh {
+        pc: u32,
+        src: u8,
+        base: u8,
+        offset: i16,
+    },
     /// Fallback: execute one architectural R5900 instruction at `pc` via interpreter.
-    InterpretOne { pc: u32 },
+    InterpretOne {
+        pc: u32,
+    },
 }
 
 /// Compiled basic block in Micro-IR with optimization metrics and native terminator.
@@ -250,68 +489,117 @@ fn lift_simple_insn(pc: u32, word: u32) -> Option<IrOp> {
             src: rs,
             imm: imm16 as u64,
         },
-        0x00 if rd != 0 => match funct {
-            0x00 => IrOp::Shl32 {
+        0x0E if rt != 0 => IrOp::XorI64 {
+            dst: rt,
+            src: rs,
+            imm: imm16 as u64,
+        },
+        0x00 => match funct {
+            0x00 if rd != 0 => IrOp::Shl32 {
                 dst: rd,
                 src: rt,
                 shamt: sa,
             },
-            0x02 => IrOp::Shr32 {
+            0x02 if rd != 0 => IrOp::Shr32 {
                 dst: rd,
                 src: rt,
                 shamt: sa,
             },
-            0x03 => IrOp::Sar32 {
+            0x03 if rd != 0 => IrOp::Sar32 {
                 dst: rd,
                 src: rt,
                 shamt: sa,
             },
-            0x20 | 0x21 => IrOp::Add32 {
+            0x04 if rd != 0 => IrOp::ShlV32 {
+                dst: rd,
+                src: rt,
+                shamt_reg: rs,
+            },
+            0x06 if rd != 0 => IrOp::ShrV32 {
+                dst: rd,
+                src: rt,
+                shamt_reg: rs,
+            },
+            0x07 if rd != 0 => IrOp::SarV32 {
+                dst: rd,
+                src: rt,
+                shamt_reg: rs,
+            },
+            0x0A if rd != 0 => IrOp::Movz {
+                dst: rd,
+                src: rs,
+                cond: rt,
+            },
+            0x0B if rd != 0 => IrOp::Movn {
+                dst: rd,
+                src: rs,
+                cond: rt,
+            },
+            0x10 if rd != 0 => IrOp::Mfhi { dst: rd },
+            0x11 => IrOp::Mthi { src: rs },
+            0x12 if rd != 0 => IrOp::Mflo { dst: rd },
+            0x13 => IrOp::Mtlo { src: rs },
+            0x18 => IrOp::Mult {
                 dst: rd,
                 lhs: rs,
                 rhs: rt,
             },
-            0x22 | 0x23 => IrOp::Sub32 {
+            0x19 => IrOp::Multu {
                 dst: rd,
                 lhs: rs,
                 rhs: rt,
             },
-            0x24 => IrOp::And64 {
+            0x20 | 0x21 if rd != 0 => IrOp::Add32 {
                 dst: rd,
                 lhs: rs,
                 rhs: rt,
             },
-            0x25 => IrOp::Or64 {
+            0x22 | 0x23 if rd != 0 => IrOp::Sub32 {
                 dst: rd,
                 lhs: rs,
                 rhs: rt,
             },
-            0x26 => IrOp::Xor64 {
+            0x24 if rd != 0 => IrOp::And64 {
                 dst: rd,
                 lhs: rs,
                 rhs: rt,
             },
-            0x2A => IrOp::Slt {
+            0x25 if rd != 0 => IrOp::Or64 {
                 dst: rd,
                 lhs: rs,
                 rhs: rt,
             },
-            0x2B => IrOp::Sltu {
+            0x26 if rd != 0 => IrOp::Xor64 {
                 dst: rd,
                 lhs: rs,
                 rhs: rt,
             },
-            0x2C | 0x2D => IrOp::Add64 {
+            0x27 if rd != 0 => IrOp::Nor64 {
                 dst: rd,
                 lhs: rs,
                 rhs: rt,
             },
-            0x2E | 0x2F => IrOp::Sub64 {
+            0x2A if rd != 0 => IrOp::Slt {
                 dst: rd,
                 lhs: rs,
                 rhs: rt,
             },
-            0x3C => IrOp::DShl32 {
+            0x2B if rd != 0 => IrOp::Sltu {
+                dst: rd,
+                lhs: rs,
+                rhs: rt,
+            },
+            0x2C | 0x2D if rd != 0 => IrOp::Add64 {
+                dst: rd,
+                lhs: rs,
+                rhs: rt,
+            },
+            0x2E | 0x2F if rd != 0 => IrOp::Sub64 {
+                dst: rd,
+                lhs: rs,
+                rhs: rt,
+            },
+            0x3C if rd != 0 => IrOp::DShl32 {
                 dst: rd,
                 src: rt,
                 shamt: sa,
@@ -400,9 +688,45 @@ fn lift_simple_insn(pc: u32, word: u32) -> Option<IrOp> {
             base: rs,
             offset: simm16,
         },
+        0x20 if rt != 0 => IrOp::Lb {
+            pc,
+            dst: rt,
+            base: rs,
+            offset: simm16,
+        },
+        0x21 if rt != 0 => IrOp::Lh {
+            pc,
+            dst: rt,
+            base: rs,
+            offset: simm16,
+        },
         0x23 if rt != 0 => IrOp::Lw {
             pc,
             dst: rt,
+            base: rs,
+            offset: simm16,
+        },
+        0x24 if rt != 0 => IrOp::Lbu {
+            pc,
+            dst: rt,
+            base: rs,
+            offset: simm16,
+        },
+        0x25 if rt != 0 => IrOp::Lhu {
+            pc,
+            dst: rt,
+            base: rs,
+            offset: simm16,
+        },
+        0x28 => IrOp::Sb {
+            pc,
+            src: rt,
+            base: rs,
+            offset: simm16,
+        },
+        0x29 => IrOp::Sh {
+            pc,
+            src: rt,
             base: rs,
             offset: simm16,
         },

@@ -11,5 +11,5 @@ pub mod disasm;
 
 pub use analyzer::{AnalysisReport, ExtractedString};
 pub use cfg::{BasicBlock, FunctionInfo, build_function_cfg, populate_xrefs};
-pub use decompile::decompile_function;
+pub use decompile::{decompile_function, decompile_function_with_strings};
 pub use disasm::{DecodedInsn, InsnCategory, decode_insn, hw_register_name};

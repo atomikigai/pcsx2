@@ -19,6 +19,16 @@ fn rname(idx: usize) -> &'static str {
 
 /// Decompiles a discovered function into structured C-like pseudocode.
 pub fn decompile_function(func: &FunctionInfo, symbols: &BTreeMap<u32, String>) -> String {
+    let empty_strings = BTreeMap::new();
+    decompile_function_with_strings(func, symbols, &empty_strings)
+}
+
+/// Decompiles a discovered function with inline string literal resolution for `LUI + ADDIU/ORI` addresses.
+pub fn decompile_function_with_strings(
+    func: &FunctionInfo,
+    symbols: &BTreeMap<u32, String>,
+    strings: &BTreeMap<u32, String>,
+) -> String {
     let mut out = String::with_capacity(2048);
 
     let _ = writeln!(
@@ -108,7 +118,16 @@ pub fn decompile_function(func: &FunctionInfo, symbols: &BTreeMap<u32, String>) 
                     } else if let Some(base) = known_const[rs] {
                         let v = (base as i32).wrapping_add(simm16 as i32) as i64 as u64;
                         known_const[rt] = Some(v);
-                        let _ = writeln!(out, "{indent}{} = 0x{:08X};", rname(rt), v as u32);
+                        let addr32 = v as u32;
+                        if let Some(s) = strings.get(&addr32) {
+                            let _ =
+                                writeln!(out, "{indent}{} = {:?}; // 0x{addr32:08X}", rname(rt), s);
+                        } else if let Some(hw) = hw_register_name(addr32) {
+                            let _ =
+                                writeln!(out, "{indent}{} = &{hw}; // 0x{addr32:08X}", rname(rt));
+                        } else {
+                            let _ = writeln!(out, "{indent}{} = 0x{addr32:08X};", rname(rt));
+                        }
                     } else {
                         known_const[rt] = None;
                         if simm16 >= 0 {
@@ -129,15 +148,15 @@ pub fn decompile_function(func: &FunctionInfo, symbols: &BTreeMap<u32, String>) 
                     if let Some(base) = known_const[rs] {
                         let v = base | (imm16 as u64);
                         known_const[rt] = Some(v);
-                        if let Some(hw) = hw_register_name(v as u32) {
-                            let _ = writeln!(
-                                out,
-                                "{indent}{} = &{hw}; // 0x{:08X}",
-                                rname(rt),
-                                v as u32
-                            );
+                        let addr32 = v as u32;
+                        if let Some(s) = strings.get(&addr32) {
+                            let _ =
+                                writeln!(out, "{indent}{} = {:?}; // 0x{addr32:08X}", rname(rt), s);
+                        } else if let Some(hw) = hw_register_name(addr32) {
+                            let _ =
+                                writeln!(out, "{indent}{} = &{hw}; // 0x{addr32:08X}", rname(rt));
                         } else {
-                            let _ = writeln!(out, "{indent}{} = 0x{:X};", rname(rt), v);
+                            let _ = writeln!(out, "{indent}{} = 0x{v:X};", rname(rt));
                         }
                     } else {
                         known_const[rt] = None;
