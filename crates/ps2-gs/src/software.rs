@@ -317,13 +317,32 @@ impl GsState {
     }
 
     /// Decodes a GS VRAM texture described by `tex0` into linear RGBA8888 (`width * height * 4`).
-    /// Supports `PSMCT32` (`0x00`) and `PSMT8` 8-bit indexed palette (`0x13`) with `PSMCT32` CLUT!
+    /// Supports `PSMCT32` (`0x00`), `PSMCT16` (`0x02` RGBA5551), `PSMT8` (`0x13` + CLUT),
+    /// and `PSMT4` (`0x14` 4-bit 2-texels/byte + 16-entry CLUT).
     pub fn decode_texture_rgba(&self, tex0: &Tex0State) -> Vec<u8> {
         let w = tex0.width.clamp(1, 256) as usize;
         let h = tex0.height.clamp(1, 256) as usize;
         let mut out = vec![0xFFu8; w * h * 4];
 
         match tex0.psm {
+            0x02 => {
+                // PSMCT16: 16-bit RGBA5551 -> RGBA8888
+                let stride = tex0.tbw_px.max(w as u32) as usize;
+                for y in 0..h {
+                    for x in 0..w {
+                        let src = tex0.tbp0_bytes + (y * stride + x) * 2;
+                        let dst = (y * w + x) * 4;
+                        if src + 2 <= self.vram.len() {
+                            let px = u16::from_le_bytes([self.vram[src], self.vram[src + 1]]);
+                            let r = ((px & 0x1F) as u8) << 3;
+                            let g = (((px >> 5) & 0x1F) as u8) << 3;
+                            let b = (((px >> 10) & 0x1F) as u8) << 3;
+                            let a = if (px & 0x8000) != 0 { 0xFF } else { 0x80 };
+                            out[dst..dst + 4].copy_from_slice(&[r, g, b, a]);
+                        }
+                    }
+                }
+            }
             0x13 => {
                 // PSMT8: 8-bit palette index -> 256-entry PSMCT32 CLUT at `cbp_bytes`
                 let stride = tex0.tbw_px.max(w as u32) as usize;
@@ -331,6 +350,22 @@ impl GsState {
                     for x in 0..w {
                         let idx_off = tex0.tbp0_bytes + y * stride + x;
                         let pal_idx = self.vram.get(idx_off).copied().unwrap_or(0) as usize;
+                        let clut_off = tex0.cbp_bytes + pal_idx * 4;
+                        let dst = (y * w + x) * 4;
+                        if clut_off + 4 <= self.vram.len() {
+                            out[dst..dst + 4].copy_from_slice(&self.vram[clut_off..clut_off + 4]);
+                        }
+                    }
+                }
+            }
+            0x14 => {
+                // PSMT4: 4-bit palette index (2 texels per byte) -> 16-entry PSMCT32 CLUT
+                let stride_bytes = (tex0.tbw_px.max(w as u32) as usize) / 2;
+                for y in 0..h {
+                    for x in 0..w {
+                        let byte_off = tex0.tbp0_bytes + y * stride_bytes + (x >> 1);
+                        let byte = self.vram.get(byte_off).copied().unwrap_or(0);
+                        let pal_idx = if (x & 1) == 0 { byte & 0x0F } else { byte >> 4 } as usize;
                         let clut_off = tex0.cbp_bytes + pal_idx * 4;
                         let dst = (y * w + x) * 4;
                         if clut_off + 4 <= self.vram.len() {
@@ -354,6 +389,42 @@ impl GsState {
             }
         }
         out
+    }
+
+    /// Computes a fast 64-bit FNV-1a content hash for GPU texture-cache invalidation.
+    pub fn texture_content_hash(&self, tex0: &Tex0State) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(&mut h, tex0.tbp0_bytes as u64);
+        mix(&mut h, tex0.cbp_bytes as u64);
+        mix(&mut h, tex0.psm as u64);
+        mix(&mut h, ((tex0.width as u64) << 16) | (tex0.height as u64));
+
+        let w = tex0.width.clamp(1, 256) as usize;
+        let h_px = tex0.height.clamp(1, 256) as usize;
+        let tex_span = match tex0.psm {
+            0x02 => w * h_px * 2,
+            0x13 => (tex0.tbw_px.max(w as u32) as usize) * h_px,
+            0x14 => ((tex0.tbw_px.max(w as u32) as usize) / 2) * h_px,
+            _ => (tex0.tbw_px.max(w as u32) as usize) * h_px * 4,
+        }
+        .min(64 * 1024);
+
+        let end = (tex0.tbp0_bytes + tex_span).min(self.vram.len());
+        for chunk in self.vram[tex0.tbp0_bytes..end].as_chunks::<8>().0 {
+            mix(&mut h, u64::from_le_bytes(*chunk));
+        }
+        if matches!(tex0.psm, 0x13 | 0x14) {
+            let clut_len = if tex0.psm == 0x14 { 16 * 4 } else { 256 * 4 };
+            let c_end = (tex0.cbp_bytes + clut_len).min(self.vram.len());
+            for chunk in self.vram[tex0.cbp_bytes..c_end].as_chunks::<8>().0 {
+                mix(&mut h, u64::from_le_bytes(*chunk));
+            }
+        }
+        h
     }
 
     /// Draw calls captured during the current frame.

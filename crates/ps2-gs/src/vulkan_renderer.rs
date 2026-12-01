@@ -37,6 +37,7 @@ pub struct VulkanRendererStats {
     pub frames_submitted: u64,
     pub gpu_triangles_drawn: u64,
     pub texture_uploads: u64,
+    pub texture_cache_hits: u64,
     pub last_submit_us: u64,
     pub vram_bytes_allocated: u64,
 }
@@ -69,6 +70,7 @@ pub struct VulkanGsRenderer {
     tex_staging_mem: vk::DeviceMemory,
     tex_staging_mapped: *mut u8,
     tex_initialized: bool,
+    last_tex_hash: Option<u64>,
 
     // Descriptors & Graphics Pipeline
     desc_set_layout: vk::DescriptorSetLayout,
@@ -477,6 +479,7 @@ impl VulkanGsRenderer {
             tex_staging_mem,
             tex_staging_mapped,
             tex_initialized: false,
+            last_tex_hash: None,
             desc_set_layout,
             desc_pool,
             desc_set,
@@ -498,6 +501,7 @@ impl VulkanGsRenderer {
                 frames_submitted: 0,
                 gpu_triangles_drawn: 0,
                 texture_uploads: 0,
+                texture_cache_hits: 0,
                 last_submit_us: 0,
                 vram_bytes_allocated: color_bytes
                     + depth_bytes
@@ -643,8 +647,8 @@ impl VulkanGsRenderer {
         Ok(())
     }
 
-    /// Renders an entire `GsState` scene: uploads any active `TEX0_1` VRAM/CLUT texture
-    /// to GPU and rasterizes all captured draw calls via `vkCmdDraw`.
+    /// Renders an entire `GsState` scene: checks FNV-1a VRAM/CLUT texture hash cache
+    /// (skipping redundant GPU uploads on cache hit!) and rasterizes via `vkCmdDraw`.
     pub fn render_scene(
         &mut self,
         gs: &GsState,
@@ -652,8 +656,14 @@ impl VulkanGsRenderer {
     ) -> Result<u32, String> {
         let calls = gs.captured_draw_calls();
         if let Some(tex_dc) = calls.iter().find(|d| d.textured) {
-            let decoded = gs.decode_texture_rgba(&tex_dc.tex0);
-            self.upload_texture_rgba(tex_dc.tex0.width, tex_dc.tex0.height, &decoded)?;
+            let hash = gs.texture_content_hash(&tex_dc.tex0);
+            if self.last_tex_hash == Some(hash) {
+                self.stats.texture_cache_hits += 1;
+            } else {
+                let decoded = gs.decode_texture_rgba(&tex_dc.tex0);
+                self.upload_texture_rgba(tex_dc.tex0.width, tex_dc.tex0.height, &decoded)?;
+                self.last_tex_hash = Some(hash);
+            }
         }
         self.render_draw_calls(calls, out_rgba)
     }

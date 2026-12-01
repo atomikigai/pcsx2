@@ -551,4 +551,83 @@ impl X86Emitter {
         self.emit(0xEF);
         self.modrm(3, dst & 7, src & 7);
     }
+
+    // === 128-bit SSE FP32 vector instructions (PS2 VU0/VU1 native VLIW JIT) ===
+
+    /// `movups xmm, [base + disp32]`
+    pub fn movups_load(&mut self, xmm: u8, base: Reg64, disp: i32) {
+        self.rex(false, (xmm >> 3) & 1, 0, base.hi());
+        self.emit(0x0F);
+        self.emit(0x10);
+        self.emit_mem_disp32(xmm & 7, base, disp);
+    }
+
+    /// `movups [base + disp32], xmm`
+    pub fn movups_store(&mut self, base: Reg64, disp: i32, xmm: u8) {
+        self.rex(false, (xmm >> 3) & 1, 0, base.hi());
+        self.emit(0x0F);
+        self.emit(0x11);
+        self.emit_mem_disp32(xmm & 7, base, disp);
+    }
+
+    /// `movups xmm, [base + index]`
+    pub fn movups_load_indexed(&mut self, xmm: u8, base: Reg64, index: Reg64) {
+        self.rex(false, (xmm >> 3) & 1, index.hi(), base.hi());
+        self.emit(0x0F);
+        self.emit(0x10);
+        self.emit_mem_base_index(xmm & 7, base, index);
+    }
+
+    /// `movups [base + index], xmm`
+    pub fn movups_store_indexed(&mut self, base: Reg64, index: Reg64, xmm: u8) {
+        self.rex(false, (xmm >> 3) & 1, index.hi(), base.hi());
+        self.emit(0x0F);
+        self.emit(0x11);
+        self.emit_mem_base_index(xmm & 7, base, index);
+    }
+
+    /// `addps xmm_dst, xmm_src` (4×FP32 add)
+    pub fn addps_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0x0F);
+        self.emit(0x58);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `subps xmm_dst, xmm_src` (4×FP32 sub)
+    pub fn subps_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0x0F);
+        self.emit(0x5C);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `mulps xmm_dst, xmm_src` (4×FP32 mul)
+    pub fn mulps_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0x0F);
+        self.emit(0x59);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `shufps xmm_dst, xmm_src, imm8` (lane broadcast for VU `.x/.y/.z/.w` ops)
+    pub fn shufps_rri(&mut self, dst: u8, src: u8, imm8: u8) {
+        self.emit(0x0F);
+        self.emit(0xC6);
+        self.modrm(3, dst & 7, src & 7);
+        self.emit(imm8);
+    }
+
+    /// `movzx dst32, word ptr [base + disp32]` (loads 16-bit VU VI register)
+    pub fn load16_zx(&mut self, dst: Reg64, base: Reg64, disp: i32) {
+        self.rex(false, dst.hi(), 0, base.hi());
+        self.emit(0x0F);
+        self.emit(0xB7);
+        self.emit_mem_disp32(dst.lo(), base, disp);
+    }
+
+    /// `mov word ptr [base + disp32], src16` (stores 16-bit VU VI register)
+    pub fn store16(&mut self, base: Reg64, disp: i32, src: Reg64) {
+        self.emit(0x66);
+        self.rex(false, src.hi(), 0, base.hi());
+        self.emit(0x89);
+        self.emit_mem_disp32(src.lo(), base, disp);
+    }
 }

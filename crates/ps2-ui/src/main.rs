@@ -2,9 +2,12 @@
 
 #![forbid(unsafe_code)]
 
+mod audio;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use audio::HostAudioOut;
 use gpui_kit::assets::{AllAssets, IconName as LucideIcon};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::status_bar::StatusBar;
@@ -14,7 +17,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{actions, prelude::FluentBuilder as _, *};
 use image::{Frame, RgbaImage};
-use ps2_core::{GPR_NAMES, Ps2Machine, ee::cop0};
+use ps2_core::{GPR_NAMES, Ps2Machine, ee::cop0, pad_button};
 use ps2_gs::{VulkanBackendInfo, VulkanGsRenderer, probe_vulkan};
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 use ps2_jit::NativeJit;
@@ -74,6 +77,8 @@ enum EngineMode {
 }
 
 struct Ps2Studio {
+    focus_handle: FocusHandle,
+    audio_out: HostAudioOut,
     machine: Ps2Machine,
     jit_cache: BlockCache,
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -173,7 +178,11 @@ impl Ps2Studio {
         #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
         let initial_engine = EngineMode::MicroIrJit;
 
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
         let mut studio = Self {
+            focus_handle,
+            audio_out: HostAudioOut::new(),
             machine,
             jit_cache: BlockCache::new(),
             #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -295,6 +304,11 @@ impl Ps2Studio {
             }
         }
         self.refresh_framebuffer_image();
+        // Mix 1 NTSC frame of 48 kHz stereo SPU2 audio (48000 / 60 = 800 samples)
+        if self.machine.spu2.active_voice_count() > 0 && !self.audio_out.muted {
+            let pcm = self.machine.spu2.mix_samples(800);
+            self.audio_out.push_stereo(pcm);
+        }
         self.frames_in_window += 1;
         let dt = self.last_fps_sample.elapsed().as_secs_f32();
         if dt >= 0.5 {
@@ -323,6 +337,53 @@ impl Ps2Studio {
         }
         self.machine.run_frame();
         self.refresh_framebuffer_image();
+    }
+
+    fn map_key_to_pad(key: &str) -> Option<u16> {
+        match key {
+            "up" | "w" => Some(pad_button::UP),
+            "down" | "s" => Some(pad_button::DOWN),
+            "left" | "a" => Some(pad_button::LEFT),
+            "right" | "d" => Some(pad_button::RIGHT),
+            "z" | "k" => Some(pad_button::CROSS),
+            "x" | "l" => Some(pad_button::CIRCLE),
+            "c" | "j" => Some(pad_button::SQUARE),
+            "v" | "i" => Some(pad_button::TRIANGLE),
+            "enter" => Some(pad_button::START),
+            "backspace" => Some(pad_button::SELECT),
+            "q" => Some(pad_button::L1),
+            "e" => Some(pad_button::R1),
+            "1" => Some(pad_button::L2),
+            "3" => Some(pad_button::R2),
+            _ => None,
+        }
+    }
+
+    fn format_pressed_buttons(&self) -> String {
+        let pressed = !self.machine.sio2.pad0.buttons;
+        if pressed == 0 {
+            return "IDLE".to_string();
+        }
+        let mut names = Vec::new();
+        for (mask, label) in [
+            (pad_button::UP, "UP"),
+            (pad_button::DOWN, "DN"),
+            (pad_button::LEFT, "LT"),
+            (pad_button::RIGHT, "RT"),
+            (pad_button::CROSS, "X"),
+            (pad_button::CIRCLE, "O"),
+            (pad_button::SQUARE, "SQ"),
+            (pad_button::TRIANGLE, "TR"),
+            (pad_button::START, "ST"),
+            (pad_button::SELECT, "SL"),
+            (pad_button::L1, "L1"),
+            (pad_button::R1, "R1"),
+        ] {
+            if (pressed & mask) != 0 {
+                names.push(label);
+            }
+        }
+        names.join("+")
     }
 
     fn select_function(&mut self, idx: usize) {
@@ -457,6 +518,21 @@ impl Ps2Studio {
                                     this.use_vulkan_submit = !this.use_vulkan_submit;
                                     cx.notify();
                                 }
+                            })),
+                    )
+                    .child(
+                        Button::new("btn-audio")
+                            .small()
+                            .ghost()
+                            .tooltip(format!("SPU2 Host Audio ({})", self.audio_out.backend_name))
+                            .label(if self.audio_out.muted {
+                                "Audio: Off"
+                            } else {
+                                "Audio: 48kHz"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.audio_out.muted = !this.audio_out.muted;
+                                cx.notify();
                             })),
                     ),
             )
@@ -1117,9 +1193,9 @@ impl Ps2Studio {
                                     .child("SPU2 / PAD0"),
                             )
                             .child(div().text_color(theme.foreground).child(format!(
-                                "{}v · {:04X}",
+                                "{}v · {}",
                                 self.machine.spu2.active_voice_count(),
-                                self.machine.sio2.pad0.buttons
+                                self.format_pressed_buttons()
                             ))),
                     ),
             )
@@ -1185,6 +1261,20 @@ impl Render for Ps2Studio {
         let right_registers = self.render_right_registers(cx);
 
         v_flex()
+            .id("ps2-studio-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if let Some(mask) = Self::map_key_to_pad(ev.keystroke.key.as_str()) {
+                    this.machine.sio2.pad0.set_button(mask, true);
+                    cx.notify();
+                }
+            }))
+            .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _, cx| {
+                if let Some(mask) = Self::map_key_to_pad(ev.keystroke.key.as_str()) {
+                    this.machine.sio2.pad0.set_button(mask, false);
+                    cx.notify();
+                }
+            }))
             .size_full()
             .bg(bg)
             .text_color(fg)

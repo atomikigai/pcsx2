@@ -8,6 +8,8 @@ pub mod host;
 pub mod ir;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 pub mod native;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub mod vu_jit;
 pub mod vu_simd;
 pub mod x86_emitter;
 
@@ -17,4 +19,6 @@ pub use host::HostCpuCaps;
 pub use ir::{CompiledBlock, IrOp, compile_block};
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 pub use native::{NativeJit, NativeJitStats};
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub use vu_jit::{Vu1NativeJit, VuJitStats};
 pub use vu_simd::{transform_vertices_fast, transform_vertices_scalar};

@@ -916,3 +916,121 @@ fn vu_avx2_fma_cross_block_chaining_and_structured_decompiler_work() {
         "decompiler must reconstruct structured do/while loop:\n{vblank_c}"
     );
 }
+
+#[test]
+fn gs_psmt4_psmct16_texture_cache_and_native_vu1_sse2_jit_parity() {
+    use ps2_core::VuUnit;
+    use ps2_gs::{GsState, VulkanGsRenderer, probe_vulkan, software::reg as gs_reg};
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    use ps2_jit::Vu1NativeJit;
+
+    // 1. Test PSMT4 (4-bit 2-texels/byte + 16-entry CLUT) & FNV-1a GPU Texture Cache Hit!
+    let mut gs = GsState::new();
+    let tbp0 = 2048u64;
+    let cbp = 2112u64;
+    let tbp_bytes = (tbp0 as usize) * 256;
+    let cbp_bytes = (cbp as usize) * 256;
+    // CLUT[2] = gold (#F59E0B), CLUT[3] = violet (#A855F7)
+    gs.vram_mut()[cbp_bytes + 8..cbp_bytes + 12].copy_from_slice(&[0xF5, 0x9E, 0x0B, 0xFF]);
+    gs.vram_mut()[cbp_bytes + 12..cbp_bytes + 16].copy_from_slice(&[0xA8, 0x55, 0xF7, 0xFF]);
+    // Pack even pixel = index 2 (low nibble), odd pixel = index 3 (high nibble) -> 0x32
+    for y in 0..8 {
+        for x_byte in 0..4 {
+            gs.vram_mut()[tbp_bytes + y * 32 + x_byte] = 0x32;
+        }
+    }
+    let tex0 = tbp0 | (1u64 << 14) | (0x14u64 << 20) | (3u64 << 26) | (3u64 << 30) | (cbp << 37);
+    gs.write_internal_reg(gs_reg::TEX0_1, tex0);
+    let decoded = gs.decode_texture_rgba(&gs.tex0_1);
+    assert_eq!(
+        &decoded[0..4],
+        &[0xF5, 0x9E, 0x0B, 0xFF],
+        "even PSMT4 texel must decode CLUT[2]"
+    );
+    assert_eq!(
+        &decoded[4..8],
+        &[0xA8, 0x55, 0xF7, 0xFF],
+        "odd PSMT4 texel must decode CLUT[3]"
+    );
+
+    if probe_vulkan().available {
+        gs.write_internal_reg(gs_reg::PRIM, 6 | (1 << 4)); // SPRITE | TME
+        gs.write_internal_reg(gs_reg::RGBAQ, 0x80FF_FFFF);
+        gs.write_internal_reg(gs_reg::UV, 0);
+        gs.write_internal_reg(gs_reg::XYZ2, 0);
+        gs.write_internal_reg(gs_reg::UV, (8 * 16) | ((8 * 16) << 16));
+        gs.write_internal_reg(gs_reg::XYZ2, (64 * 16) | ((64 * 16) << 16));
+
+        let mut vk = VulkanGsRenderer::new(320, 224).expect("Vulkan init");
+        vk.render_scene(&gs, None).expect("first textured frame");
+        let uploads_after_1 = vk.stats.texture_uploads;
+        vk.render_scene(&gs, None).expect("second textured frame");
+        assert_eq!(
+            vk.stats.texture_uploads, uploads_after_1,
+            "second identical frame must hit FNV-1a GPU texture cache without re-uploading"
+        );
+        assert_eq!(vk.stats.texture_cache_hits, 1);
+    }
+
+    // 2. Test Native x86_64/SSE2 VU1 Microcode JIT 1:1 parity vs VU1 interpreter on 4x4 matrix transform!
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    {
+        let mut vu_ref = VuUnit::new_vu1();
+        let mut vu_jit = VuUnit::new_vu1();
+
+        let vu_nop_upper: u32 = 0x0000_02FF;
+        let vu_nop_lower: u32 = 0x8000_033C;
+        let vu_lq = |ft: u32, imm: u32| -> u32 { (0xF << 21) | (ft << 16) | (imm & 0x7FF) };
+        let vu_sq =
+            |fs: u32, imm: u32| -> u32 { (0x01 << 25) | (0xF << 21) | (fs << 11) | (imm & 0x7FF) };
+        let vu_mula_bc = |fs: u32, ft: u32, bc: u32| -> u32 {
+            let sub = 0x18 + bc;
+            (0xF << 21) | (ft << 16) | (fs << 11) | ((sub >> 2) << 6) | 0x3C | (sub & 3)
+        };
+        let vu_madda_bc = |fs: u32, ft: u32, bc: u32| -> u32 {
+            let sub = 0x08 + bc;
+            (0xF << 21) | (ft << 16) | (fs << 11) | ((sub >> 2) << 6) | 0x3C | (sub & 3)
+        };
+        let vu_madd_bc = |fd: u32, fs: u32, ft: u32, bc: u32| -> u32 {
+            (0xF << 21) | (ft << 16) | (fs << 11) | (fd << 6) | (0x08 + bc)
+        };
+
+        let micro: [(u32, u32); 10] = [
+            (vu_lq(1, 0), vu_nop_upper),
+            (vu_lq(2, 1), vu_nop_upper),
+            (vu_lq(3, 2), vu_nop_upper),
+            (vu_lq(4, 3), vu_nop_upper),
+            (vu_lq(5, 4), vu_nop_upper),
+            (vu_nop_lower, vu_mula_bc(1, 5, 0)),
+            (vu_nop_lower, vu_madda_bc(2, 5, 1)),
+            (vu_nop_lower, vu_madda_bc(3, 5, 2)),
+            (vu_nop_lower, vu_madd_bc(6, 4, 5, 3) | (1 << 30)), // E-bit
+            (vu_sq(6, 10), vu_nop_upper),                       // delay slot
+        ];
+
+        for vu in [&mut vu_ref, &mut vu_jit] {
+            vu.write_data_vec4(0, [2.0, 0.0, 0.0, 0.0]);
+            vu.write_data_vec4(1, [0.0, 3.0, 0.0, 0.0]);
+            vu.write_data_vec4(2, [0.0, 0.0, 4.0, 0.0]);
+            vu.write_data_vec4(3, [10.0, 20.0, 30.0, 1.0]);
+            vu.write_data_vec4(4, [5.0, 6.0, 7.0, 1.0]);
+            for (i, &(lo, hi)) in micro.iter().enumerate() {
+                vu.code_mem_mut()[i * 8..i * 8 + 4].copy_from_slice(&lo.to_le_bytes());
+                vu.code_mem_mut()[i * 8 + 4..i * 8 + 8].copy_from_slice(&hi.to_le_bytes());
+            }
+        }
+
+        vu_ref.run_microprogram(0, None, 256);
+        let mut vu_compiler = Vu1NativeJit::new(256 * 1024).expect("VU1 code cache");
+        let ran = vu_compiler
+            .run_native(&mut vu_jit, 0)
+            .expect("VU1 native x86_64/SSE2 compilation must succeed");
+        assert_eq!(ran, 10);
+        assert_eq!(vu_jit.read_data_vec4(10), [20.0, 38.0, 58.0, 1.0]);
+        assert_eq!(
+            vu_jit.read_data_vec4(10),
+            vu_ref.read_data_vec4(10),
+            "Native VU1 SSE2 JIT output must match VU1 interpreter bit-for-bit"
+        );
+    }
+}
