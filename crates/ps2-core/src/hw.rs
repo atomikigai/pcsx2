@@ -119,7 +119,7 @@ impl Intc {
 }
 
 /// Aggregate EE hardware registers outside DMAC.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct EeHw {
     pub timers: [EeTimer; 4],
     pub intc: Intc,
@@ -127,12 +127,33 @@ pub struct EeHw {
     pub mch_ricm: u32,
     pub mch_drd: u32,
     rdram_sdevid: u32,
+    mch_regs: [u32; 64],
+    pub dmac_enable: u32,
     pub gif_ctrl: u32,
     pub gif_mode: u32,
     /// Captured EE BIOS/SDK serial console output (`0x1000_F180` `KPUTCHAR`).
     pub ee_stdout: String,
     /// Captured EE BIOS boot progress codes (`0x1000_F130` POST).
     pub ee_post_codes: Vec<u8>,
+}
+
+impl Default for EeHw {
+    fn default() -> Self {
+        Self {
+            timers: [EeTimer::default(); 4],
+            intc: Intc::default(),
+            sif: SifBridge::default(),
+            mch_ricm: 0,
+            mch_drd: 0,
+            rdram_sdevid: 0,
+            mch_regs: [0; 64],
+            dmac_enable: 0x1201,
+            gif_ctrl: 0,
+            gif_mode: 0,
+            ee_stdout: String::new(),
+            ee_post_codes: Vec::new(),
+        }
+    }
 }
 
 impl EeHw {
@@ -191,21 +212,32 @@ impl EeHw {
             0xF000 => self.intc.stat,
             0xF010 => self.intc.mask,
             // SIF
+            0xF240 => self.sif.ee_read32(0x40) | 0xF000_0102,
             0xF200..=0xF260 => self.sif.ee_read32(offset - 0xF200),
             // MCH_RICM / MCH_DRD (RDRAM init sequence used by PS2 BIOS)
-            0xF430 => 0,
+            0xF410 | 0xF430 => 0,
             0xF440 => {
-                if ((self.mch_ricm >> 6) & 0xF) == 1 && ((self.mch_ricm >> 16) & 0xFFF) == 0x21 {
-                    if self.rdram_sdevid < 2 {
-                        self.rdram_sdevid += 1;
-                        0x1F
-                    } else {
-                        0
+                if ((self.mch_ricm >> 6) & 0xF) == 0 {
+                    match (self.mch_ricm >> 16) & 0xFFF {
+                        0x21 => {
+                            if self.rdram_sdevid < 2 {
+                                self.rdram_sdevid += 1;
+                                0x1F
+                            } else {
+                                0
+                            }
+                        }
+                        0x23 => 0x0D0D,               // CNFGA
+                        0x24 => 0x0090,               // CNFGB
+                        0x40 => self.mch_ricm & 0x1F, // DEVID
+                        _ => 0,
                     }
                 } else {
-                    self.mch_drd
+                    0
                 }
             }
+            0xF400..=0xF4FF => self.mch_regs[((offset - 0xF400) >> 2) & 63],
+            0xF520 | 0xF590 => self.dmac_enable,
             _ => 0,
         }
     }
@@ -229,12 +261,17 @@ impl EeHw {
             0xF130 | 0xF180 => self.write8(offset, val as u8),
             0xF200..=0xF260 => self.sif.ee_write32(offset - 0xF200, val),
             0xF430 => {
-                if ((val >> 16) & 0xFFF) == 0x21 {
+                if ((val >> 16) & 0xFFF) == 0x21
+                    && ((val >> 6) & 0xF) == 1
+                    && ((self.mch_drd >> 7) & 1) == 0
+                {
                     self.rdram_sdevid = 0;
                 }
                 self.mch_ricm = val & !0x8000_0000;
             }
             0xF440 => self.mch_drd = val,
+            0xF400..=0xF4FF => self.mch_regs[((offset - 0xF400) >> 2) & 63] = val,
+            0xF590 => self.dmac_enable = val,
             _ => {}
         }
     }

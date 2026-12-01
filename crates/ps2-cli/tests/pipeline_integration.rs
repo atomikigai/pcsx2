@@ -1760,7 +1760,7 @@ fn ee_kernel_hle_threads_semaphores_sif_and_cop0_intc_hardware_irq_dispatch() {
         w32(&mut m, base + i * 4, w);
     }
 
-    // Real R5900 COP0 interrupt handler at 0x8000_0180 (physical RAM 0x0000_0180)
+    // Real R5900 COP0 interrupt handler at 0x8000_0200 (physical RAM 0x0000_0200)
     let handler: &[u32] = &[
         i_type(0x0F, 0, 26, 0x1000),
         i_type(0x0D, 26, 26, 0xF000u16 as i16),
@@ -1770,7 +1770,7 @@ fn ee_kernel_hle_threads_semaphores_sif_and_cop0_intc_hardware_irq_dispatch() {
         0x4200_0018, // ERET
     ];
     for (i, &w) in handler.iter().enumerate() {
-        w32(&mut m, 0x0000_0180 + i * 4, w);
+        w32(&mut m, 0x0000_0200 + i * 4, w);
     }
 
     m.ee.reset_for_elf(base as u32);
@@ -2603,4 +2603,168 @@ fn vulkan_dual_sampler_tex1_nearest_vs_bilinear_and_ee_stdout_boot_probe() {
             "NEAREST right expected blue, got {near_r:?}"
         );
     }
+}
+
+#[test]
+fn bios_sif_chain_cop2_macro_and_gs_fbmsk_context2_integration() {
+    let mut m = Ps2Machine::new();
+
+    // 1. Bidirectional SIF1 (EE ch6 chain -> IOP ch10 chain + DICR2) & SIF0 (IOP ch9 chain -> EE ch5 chain)
+    let ee_payload = [0xCAFE_BABEu32, 0x1122_3344, 0x5566_7788, 0x99AA_BBCC];
+    // EE SIF1 chain packet at 0x0010_0000: END tag (qwc=2):
+    //   QW0 = IOP dest tag: w0 = 0x8001_2000 (madr=0x12000 | END), w1 = 4 words
+    //   QW1 = payload
+    let w32_ee = |m: &mut Ps2Machine, addr: usize, v: u32| {
+        m.mem.ram_mut()[addr..addr + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    w32_ee(&mut m, 0x0010_0000, 0x7000_0002); // EE END tag, qwc=2
+    w32_ee(&mut m, 0x0010_0004, 0);
+    w32_ee(&mut m, 0x0010_0010, 0x8001_2000); // IOP SIF1 tag: dest=0x12000, END
+    w32_ee(&mut m, 0x0010_0014, 4); // 4 words
+    for (i, &w) in ee_payload.iter().enumerate() {
+        w32_ee(&mut m, 0x0010_0020 + i * 4, w);
+    }
+    // Arm IOP DMA ch10 (SIF1 chain receiver: 0x4100_0300) and unmask DICR2
+    m.iop.write32(
+        0x1F80_1574,
+        0x00FF_0000,
+        &mut m.mem,
+        &mut m.hw.sif,
+        &mut m.spu2,
+        &mut m.sio2,
+        &mut m.cdvd,
+    );
+    m.iop.write32(
+        0x1F80_1538,
+        0x4100_0300,
+        &mut m.mem,
+        &mut m.hw.sif,
+        &mut m.spu2,
+        &mut m.sio2,
+        &mut m.cdvd,
+    );
+    assert_ne!(
+        m.iop.dma_sif1.chcr & (1 << 24),
+        0,
+        "IOP SIF1 chain channel must stay armed while FIFO is empty"
+    );
+    // Fire EE DMAC ch6 (SIF1 chain mode: MOD=1, STR=1 -> 0x104)
+    m.dmac.write32(
+        0xC430,
+        0x0010_0000,
+        &mut m.mem,
+        &mut m.gs,
+        &mut m.hw.sif,
+        &mut m.vif0,
+        &mut m.vif1,
+        &mut m.vu0,
+        &mut m.vu1,
+    );
+    m.dmac.write32(
+        0xC400,
+        0x0000_0104,
+        &mut m.mem,
+        &mut m.gs,
+        &mut m.hw.sif,
+        &mut m.vif0,
+        &mut m.vif1,
+        &mut m.vu0,
+        &mut m.vu1,
+    );
+    m.pump_events();
+    assert_eq!(
+        m.iop.dma_sif1.chcr & (1 << 24),
+        0,
+        "IOP SIF1 chain must finish"
+    );
+    assert_ne!(m.iop.dicr2 & (1 << 27), 0, "DICR2 ch10 flag must be raised");
+    for (i, &exp) in ee_payload.iter().enumerate() {
+        let off = 0x0001_2000 + i * 4;
+        let got = u32::from_le_bytes(m.mem.iop_ram()[off..off + 4].try_into().unwrap());
+        assert_eq!(got, exp);
+    }
+
+    // Arm EE DMAC ch5 (SIF0 chain receiver) and send 1 QW back from IOP ch9 (0x4100_0301)
+    m.dmac.write32(
+        0xC000,
+        0x0000_0104,
+        &mut m.mem,
+        &mut m.gs,
+        &mut m.hw.sif,
+        &mut m.vif0,
+        &mut m.vif1,
+        &mut m.vu0,
+        &mut m.vu1,
+    );
+    assert_ne!(m.dmac.channels[5].chcr & (1 << 8), 0);
+    let w32_iop = |m: &mut Ps2Machine, addr: usize, v: u32| {
+        m.mem.iop_ram_mut()[addr..addr + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    // IOP ch9 tag at 0x0001_3000: src=0x12000 | END, words=4, EE tag=(END qwc=1, madr=0x0012_0000)
+    w32_iop(&mut m, 0x0001_3000, 0x8001_2000);
+    w32_iop(&mut m, 0x0001_3004, 4);
+    w32_iop(&mut m, 0x0001_3008, 0x7000_0001);
+    w32_iop(&mut m, 0x0001_300C, 0x0012_0000);
+    m.iop.write32(
+        0x1F80_152C,
+        0x0001_3000,
+        &mut m.mem,
+        &mut m.hw.sif,
+        &mut m.spu2,
+        &mut m.sio2,
+        &mut m.cdvd,
+    );
+    m.iop.write32(
+        0x1F80_1528,
+        0x4100_0301,
+        &mut m.mem,
+        &mut m.hw.sif,
+        &mut m.spu2,
+        &mut m.sio2,
+        &mut m.cdvd,
+    );
+    m.pump_events();
+    assert_eq!(
+        m.dmac.channels[5].chcr & (1 << 8),
+        0,
+        "EE SIF0 chain must finish"
+    );
+    assert_ne!(m.dmac.d_stat & (1 << 5), 0, "EE DMAC CIS5 must be set");
+    for (i, &exp) in ee_payload.iter().enumerate() {
+        let off = 0x0012_0000 + i * 4;
+        let got = u32::from_le_bytes(m.mem.ram()[off..off + 4].try_into().unwrap());
+        assert_eq!(got, exp);
+    }
+
+    // 2. VU0 COP2 Macro Mode VDIV + VMOVE (perspective division used by OSDSYS 3D towers!)
+    m.vu0.vf[1] = [10.0, 20.0, 30.0, 2.0];
+    m.vu0.vf[2] = [0.0, 0.0, 0.0, 4.0];
+    // VDIV Q, vf1.x, vf2.w: op=0x12, rs=0x1F (fsf=0, ftf=3 -> bits 21..25 = 0b11000 | 0x10), ft=2, fs=1, sub=0x38 (fd=0x0E, op6=0x3C)
+    let vdiv = (0x12 << 26) | (0x1C << 21) | (2 << 16) | (1 << 11) | (0x0E << 6) | 0x3C;
+    m.vu0.exec_macro(vdiv);
+    assert!(
+        (m.vu0.q - 2.5).abs() < 1e-5,
+        "COP2 VDIV 10.0/4.0 must set Q=2.5"
+    );
+
+    // 3. GS FBMSK protection (Z-clear sprite with FBMSK=0xFFFF_FFFF must preserve existing color!)
+    m.gs.write_internal_reg(0x4C, 5u64 << 16); // FRAME_1: fbp=0, fbw=5 (320px), fbmsk=0
+    m.gs.write_internal_reg(0x00, 0x0006); // Sprite
+    m.gs.write_internal_reg(0x01, 0x80EE_4422); // RGB=(0x22, 0x44, 0xEE)
+    let xyz = |x: u64, y: u64| -> u64 { ((x << 4) & 0xFFFF) | (((y << 4) & 0xFFFF) << 16) };
+    m.gs.write_internal_reg(0x05, xyz(0, 0));
+    m.gs.write_internal_reg(0x05, xyz(32, 32));
+    // Now set FBMSK=0xFFFF_FFFF and draw a black sprite over (0..32, 0..32)
+    m.gs.write_internal_reg(0x4C, (5u64 << 16) | (0xFFFF_FFFFu64 << 32));
+    m.gs.write_internal_reg(0x01, 0x8000_0000);
+    m.gs.write_internal_reg(0x05, xyz(0, 0));
+    m.gs.write_internal_reg(0x05, xyz(32, 32));
+    let mut rgba = Vec::new();
+    m.gs.scanout_rgba(&mut rgba);
+    let idx = (16 * 320 + 16) * 4;
+    assert_eq!(
+        &rgba[idx..idx + 3],
+        &[0x22, 0x44, 0xEE],
+        "GS FBMSK=0xFFFF_FFFF must preserve color pixels during Z-clear passes"
+    );
 }

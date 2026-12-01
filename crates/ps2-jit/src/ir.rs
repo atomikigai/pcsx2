@@ -1070,11 +1070,6 @@ pub fn compile_block(mem: &MemoryMap, start_pc: u32, max_insns: usize) -> Compil
             exit = BlockExit::SlowControlFlow;
             ops.push(IrOp::InterpretOne { pc });
             pc = pc.wrapping_add(4);
-            if !(op == 0x00 && matches!(funct, 0x0C | 0x0D)) {
-                ops.push(IrOp::InterpretOne { pc });
-                guest_insns += 1;
-                pc = pc.wrapping_add(4);
-            }
             break;
         }
 

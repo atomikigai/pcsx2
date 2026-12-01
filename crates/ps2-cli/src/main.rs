@@ -100,6 +100,12 @@ enum Command {
         /// Maximum EE cycles to execute during the boot probe.
         #[arg(long, default_value_t = 500_000)]
         cycles: u64,
+        /// Use reference interpreter instead of Native x86_64 JIT.
+        #[arg(long, default_value_t = false)]
+        interp: bool,
+        /// Optional path to dump the final GS framebuffer as a PPM image.
+        #[arg(long)]
+        dump_ppm: Option<PathBuf>,
     },
 }
 
@@ -500,15 +506,23 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 );
             }
         }
-        Command::BootProbe { file, cycles } => {
+        Command::BootProbe {
+            file,
+            cycles,
+            interp,
+            dump_ppm,
+        } => {
             let (mut machine, report) = load_machine_and_report(file.as_ref())?;
             let t0 = Instant::now();
             #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-            let jit_report = {
-                let mut jit = NativeJit::new(4 * 1024 * 1024)?;
+            let jit_report = if interp {
+                machine.run_cycles(cycles);
+                None
+            } else {
+                let mut jit = NativeJit::new(16 * 1024 * 1024)?;
                 let mut ran = 0u64;
                 while ran < cycles && !machine.ee.halted {
-                    let step = jit.execute_block(&mut machine) as u64;
+                    let step = jit.execute_budget(&mut machine, 65_536) as u64;
                     if step == 0 {
                         break;
                     }
@@ -543,6 +557,95 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             if !machine.hw.ee_stdout.is_empty() {
                 println!("EE stdout: {:?}", machine.hw.ee_stdout);
             }
+            println!(
+                "EE regs: $a0=0x{:08X} $v0=0x{:08X} $ra=0x{:08X} $sp=0x{:08X} COP0.SR=0x{:08X} COP0.CAUSE=0x{:08X} EPC=0x{:08X} INTC.MASK=0x{:08X}",
+                machine.ee.gpr_u32(4),
+                machine.ee.gpr_u32(2),
+                machine.ee.gpr_u32(31),
+                machine.ee.gpr_u32(29),
+                machine.ee.cop0[12],
+                machine.ee.cop0[13],
+                machine.ee.cop0[14],
+                machine.hw.intc.mask,
+            );
+            println!(
+                "SIF/DMA: ee_dstat=0x{:08X} ee_sif0_chcr=0x{:08X} ee_sif1_chcr=0x{:08X} iop_sif0_chcr=0x{:08X} iop_sif1_chcr=0x{:08X} dicr2=0x{:08X} iop_irqs={} sif0_q={} sif1_q={} w(ee->iop={} iop->ee={})",
+                machine.dmac.d_stat,
+                machine.dmac.channels[5].chcr,
+                machine.dmac.channels[6].chcr,
+                machine.iop.dma_sif0.chcr,
+                machine.iop.dma_sif1.chcr,
+                machine.iop.dicr2,
+                machine.iop.irqs_delivered,
+                machine.hw.sif.sif0_fifo.len(),
+                machine.hw.sif.sif1_fifo.len(),
+                machine.hw.sif.ee_to_iop_words,
+                machine.hw.sif.iop_to_ee_words,
+            );
+            println!("EE @ PC:");
+            let ee_base = (machine.ee.pc & !3).wrapping_sub(64);
+            for i in 0..24u32 {
+                let addr = ee_base.wrapping_add(i * 4);
+                let insn = decode_insn(addr, machine.mem.fetch_u32(addr));
+                let mark = if addr == (machine.ee.pc & !3) {
+                    "=>"
+                } else {
+                    "  "
+                };
+                println!("{mark}{}", insn.format_line());
+            }
+            let ra = machine.ee.gpr_u32(31) & !3;
+            if ra != 0 {
+                println!("EE @ $ra (0x{ra:08X}):");
+                let ra_base = ra.wrapping_sub(48);
+                for i in 0..24u32 {
+                    let addr = ra_base.wrapping_add(i * 4);
+                    let insn = decode_insn(addr, machine.mem.fetch_u32(addr));
+                    let mark = if addr == ra { "=>" } else { "  " };
+                    println!("{mark}{}", insn.format_line());
+                }
+            }
+            // Also peek at JAL target if the current EE instruction is JAL
+            let cur_w = machine.mem.fetch_u32(machine.ee.pc & !3);
+            if (cur_w >> 26) == 0x03 {
+                let target = ((machine.ee.pc & 0xF000_0000) | ((cur_w & 0x03FF_FFFF) << 2)) & !3;
+                println!("EE @ JAL target 0x{target:08X}:");
+                for i in 0..10u32 {
+                    let addr = target.wrapping_add(i * 4);
+                    let insn = decode_insn(addr, machine.mem.fetch_u32(addr));
+                    println!("  {}", insn.format_line());
+                }
+            }
+            println!(
+                "IOP regs: $v0=0x{:08X} $v1=0x{:08X} $a0=0x{:08X} SR=0x{:08X} I_STAT=0x{:08X} I_MASK=0x{:08X} SIF(ms=0x{:X} sm=0x{:X})",
+                machine.iop.gpr[2],
+                machine.iop.gpr[3],
+                machine.iop.gpr[4],
+                machine.iop.cop0[12],
+                machine.iop.i_stat,
+                machine.iop.i_mask,
+                machine.hw.sif.msflg,
+                machine.hw.sif.smflg,
+            );
+            println!("IOP @ PC:");
+            let iop_base = (machine.iop.pc & !3).saturating_sub(64);
+            for i in 0..24u32 {
+                let addr = iop_base.wrapping_add(i * 4);
+                let paddr = addr & 0x1FFF_FFFF;
+                let w = if paddr < 0x0080_0000 {
+                    let o = (paddr as usize) & (machine.mem.iop_ram().len() - 4);
+                    u32::from_le_bytes(machine.mem.iop_ram()[o..o + 4].try_into().unwrap())
+                } else {
+                    machine.mem.fetch_u32(addr)
+                };
+                let insn = decode_insn(addr, w);
+                let mark = if addr == (machine.iop.pc & !3) {
+                    "=>"
+                } else {
+                    "  "
+                };
+                println!("{mark}{}", insn.format_line());
+            }
             if let Some(bios) = &report.bios_info {
                 println!(
                     "BIOS: {} ({}) · ROMDIR modules: {}",
@@ -562,6 +665,48 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     total_ops,
                     st.self_chained_loops,
                     st.cache_hits
+                );
+            }
+            println!(
+                "GS: fb={}x{} fbp=0x{:X} disp={:?} pmode=0x{:X} dispfb1=0x{:X} dispfb2=0x{:X} scissor={:?} xyoff={:?} draws={} pixels={} gif_qwords={} vu1_mscal={} vu1_xgkicks={} vu1_insns={} frames={} · CDVD s_cmds={:02X?}",
+                machine.gs.fb_width,
+                machine.gs.fb_height,
+                machine.gs.fb_base_bytes,
+                machine.gs.disp_base_bytes,
+                machine.gs.priv_regs.pmode,
+                machine.gs.priv_regs.dispfb1,
+                machine.gs.priv_regs.dispfb2,
+                machine.gs.scissor,
+                machine.gs.xy_offset,
+                machine.gs.stats.draw_calls,
+                machine.gs.stats.pixels_rasterized,
+                machine.gs.stats.qwords_received,
+                machine.vif1.mscal_launches,
+                machine.vu1.xgkick_count,
+                machine.vu1.insns_executed,
+                machine.gs.stats.frames_presented,
+                machine.cdvd.last_s_cmds,
+            );
+            println!("Recent DMA:");
+            for ev in machine.dmac.recent_transfers().iter().rev().take(12) {
+                println!(
+                    "  ch={} mode={} addr=0x{:08X} qw={}",
+                    ev.channel.name(),
+                    ev.mode,
+                    ev.start_addr,
+                    ev.qwords_transferred
+                );
+            }
+            if let Some(ppm_path) = dump_ppm {
+                let mut rgba = Vec::new();
+                machine.gs.scanout_rgba(&mut rgba);
+                write_ppm(&ppm_path, machine.gs.fb_width, machine.gs.fb_height, &rgba)
+                    .map_err(|e| format!("failed to write PPM {}: {e}", ppm_path.display()))?;
+                println!(
+                    "Saved {}x{} framebuffer to {}",
+                    machine.gs.fb_width,
+                    machine.gs.fb_height,
+                    ppm_path.display()
                 );
             }
         }

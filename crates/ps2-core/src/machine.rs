@@ -215,6 +215,10 @@ impl Ps2Machine {
             self.ee.reset_for_elf(elf.entry_point);
         } else {
             self.ee.reset_boot_state();
+            if self.loaded_bios.is_some() {
+                // Let the real IOP BIOS drive SIFMAN/SIFCMD boot flags (0x20000 / 0x40000) naturally.
+                self.hw.sif.smflg = 0;
+            }
         }
     }
 
@@ -276,6 +280,7 @@ impl Ps2Machine {
         }
 
         self.hw.tick_timers(cycles as u32);
+        self.iop.pump_sif1_dma(&mut self.mem, &mut self.hw.sif);
         self.iop.sync_ee_cycles(
             cycles,
             &mut self.mem,
@@ -284,9 +289,51 @@ impl Ps2Machine {
             &mut self.sio2,
             &mut self.cdvd,
         );
+        self.dmac.pump_sif0_dma(&mut self.mem, &mut self.hw.sif);
         self.scheduler.advance(cycles);
         self.process_due_events();
 
+        if self.ee.halted {
+            StopReason::Halted
+        } else {
+            StopReason::CycleBudgetReached
+        }
+    }
+
+    /// Executes one EE instruction on the JIT slow-path without taking asynchronous external IRQs mid-block.
+    pub fn step_jit_slow(&mut self) -> StopReason {
+        if self.ee.halted {
+            return StopReason::Halted;
+        }
+        let cycles = self.ee.step_no_irq(
+            &mut self.mem,
+            &mut self.dmac,
+            &mut self.hw,
+            &mut self.gs,
+            &mut self.vif0,
+            &mut self.vif1,
+            &mut self.vu0,
+            &mut self.vu1,
+        );
+        if let Some(ev) = self.ee.last_syscall.take() {
+            if self.syscall_log.len() >= MAX_SYSCALL_LOG {
+                self.syscall_log.remove(0);
+            }
+            self.syscall_log.push(ev);
+        }
+        self.hw.tick_timers(cycles as u32);
+        self.iop.pump_sif1_dma(&mut self.mem, &mut self.hw.sif);
+        self.iop.sync_ee_cycles(
+            cycles,
+            &mut self.mem,
+            &mut self.hw.sif,
+            &mut self.spu2,
+            &mut self.sio2,
+            &mut self.cdvd,
+        );
+        self.dmac.pump_sif0_dma(&mut self.mem, &mut self.hw.sif);
+        self.scheduler.advance(cycles);
+        self.process_due_events();
         if self.ee.halted {
             StopReason::Halted
         } else {
@@ -362,6 +409,7 @@ impl Ps2Machine {
             };
 
             self.hw.tick_timers(cycles as u32);
+            self.iop.pump_sif1_dma(&mut self.mem, &mut self.hw.sif);
             self.iop.sync_ee_cycles(
                 cycles,
                 &mut self.mem,
@@ -370,6 +418,7 @@ impl Ps2Machine {
                 &mut self.sio2,
                 &mut self.cdvd,
             );
+            self.dmac.pump_sif0_dma(&mut self.mem, &mut self.hw.sif);
             self.scheduler.advance(advance);
             self.process_due_events();
             steps += 1;
@@ -384,10 +433,18 @@ impl Ps2Machine {
         StopReason::FrameComplete
     }
 
+    /// Fires any scheduler events (HBlank, VBlank) and pumps armed EE↔IOP SIF DMA channels.
+    pub fn pump_events(&mut self) {
+        self.iop.pump_sif1_dma(&mut self.mem, &mut self.hw.sif);
+        self.dmac.pump_sif0_dma(&mut self.mem, &mut self.hw.sif);
+        self.process_due_events();
+    }
+
     fn process_due_events(&mut self) {
         while let Some(ev) = self.scheduler.pop_due() {
             match ev.kind {
                 EventKind::HBlank => {
+                    self.gs.begin_hblank();
                     self.hw.tick_hblank();
                     self.scheduler
                         .schedule(CYCLES_PER_HBLANK, EventKind::HBlank);

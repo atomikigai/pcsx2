@@ -125,8 +125,10 @@ impl Ps2Studio {
             let _ = machine.load_builtin_demo();
         }
 
-        // Render initial frame so viewport immediately displays live GS output on boot.
-        machine.run_frame();
+        // Render initial frame for ELFs; let BIOS boot cleanly with exact 295 MHz JIT timing.
+        if machine.loaded_bios.is_none() {
+            machine.run_frame();
+        }
 
         let report = Self::build_report(&machine);
         let selected_fn_idx = report
@@ -386,13 +388,16 @@ impl Ps2Studio {
             bgra_buf.reserve(expected_len - bgra_buf.len());
         }
 
-        // Native GPU `B8G8R8A8_UNORM` rasterization: 0 CPU RGBA->BGRA swizzle, 0 intermediate buffer!
+        // Native GPU `B8G8R8A8_UNORM` rasterization for ELF scenes; real BIOS uses full-VRAM GS scanout
+        // (supports dynamic resolution changes like 640x256 interlaced OSDSYS & Context 2 double buffering).
         let used_gpu_raster = self.use_vulkan_submit
+            && self.machine.loaded_bios.is_none()
             && self.vulkan_renderer.as_mut().is_some_and(|vk| {
                 !self.machine.gs.captured_draw_calls().is_empty()
                     && vk
                         .render_scene(&self.machine.gs, Some(&mut bgra_buf))
                         .is_ok()
+                    && bgra_buf.len() == expected_len
             });
 
         if !used_gpu_raster {
@@ -430,17 +435,30 @@ impl Ps2Studio {
                 let start_frame = self.machine.gs.stats.frames_presented;
                 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
                 if let Some(native) = &mut self.native_jit {
-                    for _ in 0..120 {
-                        if self.machine.ee.halted
-                            || self.machine.gs.stats.frames_presented != start_frame
-                        {
-                            break;
+                    if self.machine.loaded_bios.is_some() {
+                        // Run 1 real-time PS2 frame (~4.9M EE cycles @ 295 MHz / 60 Hz) per UI tick
+                        self.machine.gs.clear_frame_capture();
+                        let mut ran = 0u64;
+                        while ran < 4_915_200 && !self.machine.ee.halted {
+                            let step = native.execute_budget(&mut self.machine, 65_536) as u64;
+                            if step == 0 {
+                                break;
+                            }
+                            ran += step;
                         }
-                        native.execute_block(&mut self.machine);
+                    } else {
+                        for _ in 0..120 {
+                            if self.machine.ee.halted
+                                || self.machine.gs.stats.frames_presented != start_frame
+                            {
+                                break;
+                            }
+                            native.execute_block(&mut self.machine);
+                        }
+                        if self.machine.gs.stats.frames_presented == start_frame {
+                            self.machine.run_frame();
+                        }
                     }
-                }
-                if self.machine.gs.stats.frames_presented == start_frame {
-                    self.machine.run_frame();
                 }
             }
         }
@@ -941,7 +959,7 @@ impl Ps2Studio {
             .child(
                 div()
                     .w_full()
-                    .h(px(270.))
+                    .h(px(320.))
                     .rounded_md()
                     .bg(rgb(0x070B14))
                     .border_1()
@@ -951,12 +969,54 @@ impl Ps2Studio {
                     .justify_center()
                     .overflow_hidden()
                     .map(|this| {
-                        if let Some(frame) = &self.frame_image {
+                        if gs.stats.draw_calls == 0 && !self.machine.hw.ee_stdout.is_empty() {
+                            let bios_hdr = self
+                                .machine
+                                .loaded_bios
+                                .as_ref()
+                                .map(|b| {
+                                    format!(
+                                        "PS2 BIOS {} ({}) · {} ROMDIR modules · IOP POST2: {:?}",
+                                        b.version_str,
+                                        b.region,
+                                        b.modules.len(),
+                                        self.machine.iop.post_codes
+                                    )
+                                })
+                                .unwrap_or_else(|| "EE Serial Console (0x1000_F180)".to_string());
+                            let lines: Vec<String> = self
+                                .machine
+                                .hw
+                                .ee_stdout
+                                .lines()
+                                .map(|l| l.trim_end_matches('\r').to_string())
+                                .filter(|l| !l.is_empty())
+                                .collect();
+                            this.items_start().justify_start().p_3().child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_0p5()
+                                    .font_family("monospace")
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .text_color(rgb(0x38BDF8))
+                                            .font_semibold()
+                                            .pb_1()
+                                            .child(bios_hdr),
+                                    )
+                                    .children(
+                                        lines.into_iter().take(15).map(|line| {
+                                            div().text_color(rgb(0x86EFAC)).child(line)
+                                        }),
+                                    ),
+                            )
+                        } else if let Some(frame) = &self.frame_image {
                             this.child(
                                 img(frame.clone())
-                                    .w(px(384.))
-                                    .h(px(268.))
-                                    .object_fit(ObjectFit::Contain),
+                                    .w(px(416.))
+                                    .h(px(312.))
+                                    .object_fit(ObjectFit::Fill),
                             )
                         } else {
                             this.child(

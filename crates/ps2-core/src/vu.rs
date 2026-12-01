@@ -244,6 +244,43 @@ impl VuUnit {
         self.running = false;
     }
 
+    /// Executes an EE COP2 (VU0 Macro Mode, `rs = 0x10..=0x1F`) instruction, covering both
+    /// Upper FP vector ops and Lower Special2 ops (`VMOVE`, `VMR32`, `VDIV`, `VSQRT`, `VRSQRT`,
+    /// `VLQI`/`VSQI`, `VMTIR`/`VMFIR`, `VRNEXT`, `VIADD`/`VISUB`, `VCALLMS`).
+    pub fn exec_macro(&mut self, word: u32) {
+        let op6 = word & 0x3F;
+        match op6 {
+            0x30..=0x35 => {
+                // VIADD / VISUB / VIADDI / VIAND / VIOR (identical bit layout to Lower Special `top == 0x40`)
+                let lower = (0x40 << 25) | (word & 0x01FF_FFFF);
+                let _ = self.exec_lower(lower, 0, None);
+            }
+            0x38 => {
+                // VCALLMS imm15 (bits 6..21)
+                let start_pc = ((word >> 6) & 0x7FFF) as u16;
+                self.run_microprogram(start_pc, None, 4096);
+            }
+            0x39 => {
+                // VCALLMSR (from CMSAR0 — uses current pc if set)
+                let pc = self.pc;
+                self.run_microprogram(pc, None, 4096);
+            }
+            0x3C..=0x3F => {
+                let sub = ((word >> 6) & 0x1F) << 2 | (op6 & 3);
+                if sub >= 0x30 {
+                    // VMOVE/VMR32/VLQI/VSQI/VDIV/VSQRT/VRSQRT/VMTIR/VMFIR/VRNEXT/etc.
+                    let lower = (0x40 << 25) | (word & 0x01FF_FFFF);
+                    let _ = self.exec_lower(lower, 0, None);
+                } else {
+                    self.exec_upper(word);
+                }
+            }
+            _ => self.exec_upper(word),
+        }
+        self.vf[0] = [0.0, 0.0, 0.0, 1.0];
+        self.vi[0] = 0;
+    }
+
     /// Executes a 32-bit VU upper floating-point vector instruction (also used by EE COP2 macro mode!).
     pub fn exec_upper(&mut self, upper: u32) {
         let dest = ((upper >> 21) & 0xF) as u8;
@@ -296,27 +333,125 @@ impl VuUnit {
                     ],
                 );
             }
+            // MAXbc (0x10..=0x13) / MINIbc (0x14..=0x17)
+            0x10..=0x13 => {
+                let bc = t[(op6 & 3) as usize];
+                self.write_vf_masked(
+                    fd,
+                    dest,
+                    [s[0].max(bc), s[1].max(bc), s[2].max(bc), s[3].max(bc)],
+                );
+            }
+            0x14..=0x17 => {
+                let bc = t[(op6 & 3) as usize];
+                self.write_vf_masked(
+                    fd,
+                    dest,
+                    [s[0].min(bc), s[1].min(bc), s[2].min(bc), s[3].min(bc)],
+                );
+            }
             // MULbc
             0x18..=0x1B => {
                 let bc = t[(op6 & 3) as usize];
                 self.write_vf_masked(fd, dest, [s[0] * bc, s[1] * bc, s[2] * bc, s[3] * bc]);
             }
-            // ADDq / SUBq / MADDq / MULq
+            // MULq / MAXi / MULi / MINIi
+            0x1C => {
+                let q = self.q;
+                self.write_vf_masked(fd, dest, [s[0] * q, s[1] * q, s[2] * q, s[3] * q]);
+            }
+            0x1D => {
+                let i = self.i_reg;
+                self.write_vf_masked(
+                    fd,
+                    dest,
+                    [s[0].max(i), s[1].max(i), s[2].max(i), s[3].max(i)],
+                );
+            }
+            0x1E => {
+                let i = self.i_reg;
+                self.write_vf_masked(fd, dest, [s[0] * i, s[1] * i, s[2] * i, s[3] * i]);
+            }
+            0x1F => {
+                let i = self.i_reg;
+                self.write_vf_masked(
+                    fd,
+                    dest,
+                    [s[0].min(i), s[1].min(i), s[2].min(i), s[3].min(i)],
+                );
+            }
+            // ADDq / MADDq / ADDi / MADDi / SUBq / MSUBq / SUBi / MSUBi
             0x20 => {
                 let q = self.q;
                 self.write_vf_masked(fd, dest, [s[0] + q, s[1] + q, s[2] + q, s[3] + q]);
+            }
+            0x21 => {
+                let q = self.q;
+                let a = self.acc;
+                self.write_vf_masked(
+                    fd,
+                    dest,
+                    [
+                        a[0] + s[0] * q,
+                        a[1] + s[1] * q,
+                        a[2] + s[2] * q,
+                        a[3] + s[3] * q,
+                    ],
+                );
             }
             0x22 => {
                 let i = self.i_reg;
                 self.write_vf_masked(fd, dest, [s[0] + i, s[1] + i, s[2] + i, s[3] + i]);
             }
+            0x23 => {
+                let i = self.i_reg;
+                let a = self.acc;
+                self.write_vf_masked(
+                    fd,
+                    dest,
+                    [
+                        a[0] + s[0] * i,
+                        a[1] + s[1] * i,
+                        a[2] + s[2] * i,
+                        a[3] + s[3] * i,
+                    ],
+                );
+            }
             0x24 => {
                 let q = self.q;
                 self.write_vf_masked(fd, dest, [s[0] - q, s[1] - q, s[2] - q, s[3] - q]);
             }
+            0x25 => {
+                let q = self.q;
+                let a = self.acc;
+                self.write_vf_masked(
+                    fd,
+                    dest,
+                    [
+                        a[0] - s[0] * q,
+                        a[1] - s[1] * q,
+                        a[2] - s[2] * q,
+                        a[3] - s[3] * q,
+                    ],
+                );
+            }
             0x26 => {
                 let i = self.i_reg;
                 self.write_vf_masked(fd, dest, [s[0] - i, s[1] - i, s[2] - i, s[3] - i]);
+            }
+            0x27 => {
+                let i = self.i_reg;
+                let a = self.acc;
+                self.write_vf_masked(
+                    fd,
+                    dest,
+                    [
+                        a[0] - s[0] * i,
+                        a[1] - s[1] * i,
+                        a[2] - s[2] * i,
+                        a[3] - s[3] * i,
+                    ],
+                );
             }
             0x28 => self.write_vf_masked(
                 fd,
@@ -393,20 +528,20 @@ impl VuUnit {
                     s[3].min(t[3]),
                 ],
             ),
-            // MULq / MULi
-            0x1C => {
-                let q = self.q;
-                self.write_vf_masked(fd, dest, [s[0] * q, s[1] * q, s[2] * q, s[3] * q]);
-            }
-            0x1E => {
-                let i = self.i_reg;
-                self.write_vf_masked(fd, dest, [s[0] * i, s[1] * i, s[2] * i, s[3] * i]);
-            }
             // Special2 (op6 = 0x3C..0x3F): ACC ops, FTOI/ITOF, ABS, CLIP, NOP
             0x3C..=0x3F => {
                 let sub = ((upper >> 6) & 0x1F) << 2 | (op6 & 3);
                 match sub {
-                    // MADDAbc (0x08..0x0B -> sub 0x08..0x0B)
+                    // ADDAbc (0x00..=0x03) / SUBAbc (0x04..=0x07)
+                    0x00..=0x03 => {
+                        let bc = t[(sub & 3) as usize];
+                        self.write_acc_masked(dest, [s[0] + bc, s[1] + bc, s[2] + bc, s[3] + bc]);
+                    }
+                    0x04..=0x07 => {
+                        let bc = t[(sub & 3) as usize];
+                        self.write_acc_masked(dest, [s[0] - bc, s[1] - bc, s[2] - bc, s[3] - bc]);
+                    }
+                    // MADDAbc (0x08..=0x0B) / MSUBAbc (0x0C..=0x0F)
                     0x08..=0x0B => {
                         let bc = t[(sub & 3) as usize];
                         let a = self.acc;
@@ -420,59 +555,76 @@ impl VuUnit {
                             ],
                         );
                     }
-                    // MULAbc (0x18..0x1B)
+                    0x0C..=0x0F => {
+                        let bc = t[(sub & 3) as usize];
+                        let a = self.acc;
+                        self.write_acc_masked(
+                            dest,
+                            [
+                                a[0] - s[0] * bc,
+                                a[1] - s[1] * bc,
+                                a[2] - s[2] * bc,
+                                a[3] - s[3] * bc,
+                            ],
+                        );
+                    }
+                    // ITOF0 / ITOF4 / ITOF12 / ITOF15
+                    0x10..=0x13 => {
+                        let div = match sub {
+                            0x10 => 1.0f32,
+                            0x11 => 16.0f32,
+                            0x12 => 4096.0f32,
+                            _ => 32768.0f32,
+                        };
+                        self.write_vf_masked(
+                            ft,
+                            dest,
+                            [
+                                ((s[0].to_bits() as i32) as f32) / div,
+                                ((s[1].to_bits() as i32) as f32) / div,
+                                ((s[2].to_bits() as i32) as f32) / div,
+                                ((s[3].to_bits() as i32) as f32) / div,
+                            ],
+                        );
+                    }
+                    // FTOI0 / FTOI4 / FTOI12 / FTOI15
+                    0x14..=0x17 => {
+                        let mul = match sub {
+                            0x14 => 1.0f32,
+                            0x15 => 16.0f32,
+                            0x16 => 4096.0f32,
+                            _ => 32768.0f32,
+                        };
+                        self.write_vf_masked(
+                            ft,
+                            dest,
+                            [
+                                f32::from_bits(((s[0] * mul) as i32) as u32),
+                                f32::from_bits(((s[1] * mul) as i32) as u32),
+                                f32::from_bits(((s[2] * mul) as i32) as u32),
+                                f32::from_bits(((s[3] * mul) as i32) as u32),
+                            ],
+                        );
+                    }
+                    // MULAbc (0x18..=0x1B) / MULAq (0x1C) / MULAi (0x1E)
                     0x18..=0x1B => {
                         let bc = t[(sub & 3) as usize];
                         self.write_acc_masked(dest, [s[0] * bc, s[1] * bc, s[2] * bc, s[3] * bc]);
                     }
-                    // ITOF0 / ITOF4 / ITOF12 / ITOF15
-                    0x10 => self.write_vf_masked(
-                        ft,
-                        dest,
-                        [
-                            (s[0].to_bits() as i32) as f32,
-                            (s[1].to_bits() as i32) as f32,
-                            (s[2].to_bits() as i32) as f32,
-                            (s[3].to_bits() as i32) as f32,
-                        ],
-                    ),
-                    0x11 => self.write_vf_masked(
-                        ft,
-                        dest,
-                        [
-                            ((s[0].to_bits() as i32) as f32) / 16.0,
-                            ((s[1].to_bits() as i32) as f32) / 16.0,
-                            ((s[2].to_bits() as i32) as f32) / 16.0,
-                            ((s[3].to_bits() as i32) as f32) / 16.0,
-                        ],
-                    ),
-                    // FTOI0 / FTOI4 (crucial for GS 12.4 fixed-point XYZ2 vertex generation!)
-                    0x14 => self.write_vf_masked(
-                        ft,
-                        dest,
-                        [
-                            f32::from_bits((s[0] as i32) as u32),
-                            f32::from_bits((s[1] as i32) as u32),
-                            f32::from_bits((s[2] as i32) as u32),
-                            f32::from_bits((s[3] as i32) as u32),
-                        ],
-                    ),
-                    0x15 => self.write_vf_masked(
-                        ft,
-                        dest,
-                        [
-                            f32::from_bits(((s[0] * 16.0) as i32) as u32),
-                            f32::from_bits(((s[1] * 16.0) as i32) as u32),
-                            f32::from_bits(((s[2] * 16.0) as i32) as u32),
-                            f32::from_bits(((s[3] * 16.0) as i32) as u32),
-                        ],
-                    ),
-                    // ABS
+                    0x1C => {
+                        let q = self.q;
+                        self.write_acc_masked(dest, [s[0] * q, s[1] * q, s[2] * q, s[3] * q]);
+                    }
+                    // ABS (0x1D)
                     0x1D => self.write_vf_masked(
                         ft,
                         dest,
                         [s[0].abs(), s[1].abs(), s[2].abs(), s[3].abs()],
                     ),
+                    0x1E => {
+                        let i = self.i_reg;
+                        self.write_acc_masked(dest, [s[0] * i, s[1] * i, s[2] * i, s[3] * i]);
+                    }
                     // CLIPw.xyz
                     0x1F => {
                         let w = t[3].abs();
@@ -497,7 +649,76 @@ impl VuUnit {
                         }
                         self.clip_flags = ((self.clip_flags << 6) | bits) & 0x00FF_FFFF;
                     }
-                    // ADDA / MADDA / MULA / SUBA / OPMULA
+                    // ADDAq / MADDAq / ADDAi / MADDAi / SUBAq / MSUBAq / SUBAi / MSUBAi
+                    0x20 => {
+                        let q = self.q;
+                        self.write_acc_masked(dest, [s[0] + q, s[1] + q, s[2] + q, s[3] + q]);
+                    }
+                    0x21 => {
+                        let q = self.q;
+                        let a = self.acc;
+                        self.write_acc_masked(
+                            dest,
+                            [
+                                a[0] + s[0] * q,
+                                a[1] + s[1] * q,
+                                a[2] + s[2] * q,
+                                a[3] + s[3] * q,
+                            ],
+                        );
+                    }
+                    0x22 => {
+                        let i = self.i_reg;
+                        self.write_acc_masked(dest, [s[0] + i, s[1] + i, s[2] + i, s[3] + i]);
+                    }
+                    0x23 => {
+                        let i = self.i_reg;
+                        let a = self.acc;
+                        self.write_acc_masked(
+                            dest,
+                            [
+                                a[0] + s[0] * i,
+                                a[1] + s[1] * i,
+                                a[2] + s[2] * i,
+                                a[3] + s[3] * i,
+                            ],
+                        );
+                    }
+                    0x24 => {
+                        let q = self.q;
+                        self.write_acc_masked(dest, [s[0] - q, s[1] - q, s[2] - q, s[3] - q]);
+                    }
+                    0x25 => {
+                        let q = self.q;
+                        let a = self.acc;
+                        self.write_acc_masked(
+                            dest,
+                            [
+                                a[0] - s[0] * q,
+                                a[1] - s[1] * q,
+                                a[2] - s[2] * q,
+                                a[3] - s[3] * q,
+                            ],
+                        );
+                    }
+                    0x26 => {
+                        let i = self.i_reg;
+                        self.write_acc_masked(dest, [s[0] - i, s[1] - i, s[2] - i, s[3] - i]);
+                    }
+                    0x27 => {
+                        let i = self.i_reg;
+                        let a = self.acc;
+                        self.write_acc_masked(
+                            dest,
+                            [
+                                a[0] - s[0] * i,
+                                a[1] - s[1] * i,
+                                a[2] - s[2] * i,
+                                a[3] - s[3] * i,
+                            ],
+                        );
+                    }
+                    // ADDA / MADDA / MULA / SUBA / MSUBA / OPMULA
                     0x28 => self.write_acc_masked(
                         dest,
                         [s[0] + t[0], s[1] + t[1], s[2] + t[2], s[3] + t[3]],
@@ -522,6 +743,18 @@ impl VuUnit {
                         dest,
                         [s[0] - t[0], s[1] - t[1], s[2] - t[2], s[3] - t[3]],
                     ),
+                    0x2D => {
+                        let a = self.acc;
+                        self.write_acc_masked(
+                            dest,
+                            [
+                                a[0] - s[0] * t[0],
+                                a[1] - s[1] * t[1],
+                                a[2] - s[2] * t[2],
+                                a[3] - s[3] * t[3],
+                            ],
+                        );
+                    }
                     0x2E => self.write_acc_masked(
                         dest,
                         [s[1] * t[2], s[2] * t[0], s[0] * t[1], self.acc[3]],
@@ -586,6 +819,63 @@ impl VuUnit {
                 let imm15 = ((lower & 0x7FF) | (((lower >> 21) & 0xF) << 11)) as u16;
                 self.set_vi(it & 15, self.vi[is & 15].wrapping_sub(imm15));
             }
+            0x10 => {
+                // FCEQ vi01, imm24
+                let imm24 = lower & 0x00FF_FFFF;
+                self.set_vi(1, u16::from((self.clip_flags & 0x00FF_FFFF) == imm24));
+            }
+            0x11 => {
+                // FCSET imm24
+                self.clip_flags = lower & 0x00FF_FFFF;
+            }
+            0x12 => {
+                // FCAND vi01, imm24
+                let imm24 = lower & 0x00FF_FFFF;
+                self.set_vi(1, u16::from((self.clip_flags & imm24) != 0));
+            }
+            0x13 => {
+                // FCOR vi01, imm24
+                let imm24 = lower & 0x00FF_FFFF;
+                self.set_vi(
+                    1,
+                    u16::from(((self.clip_flags | imm24) & 0x00FF_FFFF) == 0x00FF_FFFF),
+                );
+            }
+            0x14 => {
+                // FSEQ it, imm12
+                let imm12 = (lower & 0xFFF) as u16;
+                self.set_vi(it & 15, u16::from((self.status_flags & 0xFFF) == imm12));
+            }
+            0x15 => {
+                // FSSET imm12
+                self.status_flags = (lower & 0xFFF) as u16;
+            }
+            0x16 => {
+                // FSAND it, imm12
+                let imm12 = (lower & 0xFFF) as u16;
+                self.set_vi(it & 15, self.status_flags & imm12);
+            }
+            0x17 => {
+                // FSOR it, imm12
+                let imm12 = (lower & 0xFFF) as u16;
+                self.set_vi(it & 15, self.status_flags | imm12);
+            }
+            0x18 => {
+                // FMEQ it, is
+                self.set_vi(it & 15, u16::from(self.mac_flags == self.vi[is & 15]));
+            }
+            0x1A => {
+                // FMAND it, is
+                self.set_vi(it & 15, self.mac_flags & self.vi[is & 15]);
+            }
+            0x1B => {
+                // FMOR it, is
+                self.set_vi(it & 15, self.mac_flags | self.vi[is & 15]);
+            }
+            0x1C => {
+                // FCGET it
+                self.set_vi(it & 15, (self.clip_flags & 0xFFF) as u16);
+            }
             0x20 => return Some(next_seq.wrapping_add(imm11 as u16)), // B
             0x21 => {
                 self.set_vi(it & 15, next_seq.wrapping_add(1));
@@ -615,6 +905,16 @@ impl VuUnit {
             0x2D => {
                 if (self.vi[is & 15] as i16) > 0 {
                     return Some(next_seq.wrapping_add(imm11 as u16)); // IBGTZ
+                }
+            }
+            0x2E => {
+                if (self.vi[is & 15] as i16) <= 0 {
+                    return Some(next_seq.wrapping_add(imm11 as u16)); // IBLEZ
+                }
+            }
+            0x2F => {
+                if (self.vi[is & 15] as i16) >= 0 {
+                    return Some(next_seq.wrapping_add(imm11 as u16)); // IBGEZ
                 }
             }
             // Lower Special (`top == 0x40`)
@@ -698,6 +998,61 @@ impl VuUnit {
                                     self.vf[is][fsf] / den
                                 };
                             }
+                            0x3C => {
+                                // MTIR it, fs[fsf]
+                                let fsf = ((lower >> 21) & 3) as usize;
+                                self.set_vi(it & 15, self.vf[is][fsf].to_bits() as u16);
+                            }
+                            0x3D => {
+                                // MFIR ft, is (sign-extended 16-bit integer into vf lanes)
+                                let v = f32::from_bits((self.vi[is & 15] as i16) as i32 as u32);
+                                self.write_vf_masked(it, dest, [v; 4]);
+                            }
+                            0x3E => {
+                                // ILWR it, (is)
+                                let addr = self.vi[is & 15];
+                                let v = self.read_data_vec4(addr);
+                                let lane = match dest {
+                                    8 => 0,
+                                    4 => 1,
+                                    2 => 2,
+                                    _ => 3,
+                                };
+                                self.set_vi(it & 15, v[lane].to_bits() as u16);
+                            }
+                            0x3F => {
+                                // ISWR is, (it)
+                                let addr = self.vi[it & 15];
+                                let mut cur = self.read_data_vec4(addr);
+                                let val = f32::from_bits(self.vi[is & 15] as u32);
+                                apply_mask(&mut cur, [val; 4], dest);
+                                self.write_data_vec4(addr, cur);
+                            }
+                            0x40 => {
+                                // RNEXT ft
+                                let x = (self.r_reg >> 4) & 1;
+                                let y = (self.r_reg >> 22) & 1;
+                                self.r_reg =
+                                    0x3F80_0000 | (((self.r_reg << 1) | (x ^ y)) & 0x7F_FFFF);
+                                let f = f32::from_bits(self.r_reg);
+                                self.write_vf_masked(it, dest, [f; 4]);
+                            }
+                            0x41 => {
+                                // RGET ft
+                                let f = f32::from_bits(self.r_reg);
+                                self.write_vf_masked(it, dest, [f; 4]);
+                            }
+                            0x42 => {
+                                // RINIT fs[fsf]
+                                let fsf = ((lower >> 21) & 3) as usize;
+                                self.r_reg = 0x3F80_0000 | (self.vf[is][fsf].to_bits() & 0x7F_FFFF);
+                            }
+                            0x43 => {
+                                // RXOR fs[fsf]
+                                let fsf = ((lower >> 21) & 3) as usize;
+                                self.r_reg = 0x3F80_0000
+                                    | ((self.r_reg ^ self.vf[is][fsf].to_bits()) & 0x7F_FFFF);
+                            }
                             0x64 => {
                                 // MFP ft
                                 self.write_vf_masked(it, dest, [self.p; 4]);
@@ -715,6 +1070,76 @@ impl VuUnit {
                                 if let Some(gs) = gs {
                                     self.execute_xgkick(self.vi[is & 15], gs);
                                 }
+                            }
+                            // VU1 Elementary Function Unit (EFU -> P register)
+                            0x70 => {
+                                // ESADD
+                                let s = self.vf[is];
+                                self.p = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
+                            }
+                            0x71 => {
+                                // ERSADD
+                                let s = self.vf[is];
+                                let d = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
+                                self.p = if d == 0.0 { f32::MAX } else { 1.0 / d };
+                            }
+                            0x72 => {
+                                // ELENG
+                                let s = self.vf[is];
+                                self.p = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+                            }
+                            0x73 => {
+                                // ERLENG
+                                let s = self.vf[is];
+                                let d = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+                                self.p = if d == 0.0 { f32::MAX } else { 1.0 / d };
+                            }
+                            0x74 => {
+                                // EATANxy
+                                let s = self.vf[is];
+                                self.p = s[1].atan2(s[0]);
+                            }
+                            0x75 => {
+                                // EATANxz
+                                let s = self.vf[is];
+                                self.p = s[2].atan2(s[0]);
+                            }
+                            0x76 => {
+                                // ESUM
+                                let s = self.vf[is];
+                                self.p = s[0] + s[1] + s[2] + s[3];
+                            }
+                            0x78 => {
+                                // ERCPR
+                                let fsf = ((lower >> 21) & 3) as usize;
+                                let d = self.vf[is][fsf];
+                                self.p = if d == 0.0 { f32::MAX } else { 1.0 / d };
+                            }
+                            0x79 => {
+                                // ESQRT
+                                let fsf = ((lower >> 21) & 3) as usize;
+                                self.p = self.vf[is][fsf].abs().sqrt();
+                            }
+                            0x7A => {
+                                // ERSQRT
+                                let fsf = ((lower >> 21) & 3) as usize;
+                                let d = self.vf[is][fsf].abs().sqrt();
+                                self.p = if d == 0.0 { f32::MAX } else { 1.0 / d };
+                            }
+                            0x7C => {
+                                // ESIN
+                                let fsf = ((lower >> 21) & 3) as usize;
+                                self.p = self.vf[is][fsf].sin();
+                            }
+                            0x7D => {
+                                // EATAN
+                                let fsf = ((lower >> 21) & 3) as usize;
+                                self.p = self.vf[is][fsf].atan();
+                            }
+                            0x7E => {
+                                // EEXP
+                                let fsf = ((lower >> 21) & 3) as usize;
+                                self.p = (-self.vf[is][fsf]).exp();
                             }
                             _ => {}
                         }

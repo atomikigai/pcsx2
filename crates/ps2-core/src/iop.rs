@@ -18,6 +18,7 @@ pub mod iop_irq {
     pub const TIMER0: u32 = 1 << 4;
     pub const TIMER1: u32 = 1 << 5;
     pub const TIMER2: u32 = 1 << 6;
+    pub const SPU2: u32 = 1 << 9;
     pub const VBLANK_END: u32 = 1 << 11;
     pub const TIMER3: u32 = 1 << 14;
     pub const TIMER4: u32 = 1 << 15;
@@ -62,15 +63,13 @@ impl IopTimer {
 
     /// Advances the timer by `iop_cycles`. Returns `true` if an IRQ was triggered.
     pub fn tick(&mut self, iop_cycles: u32, idx: usize) -> bool {
-        // Prescaler selection based on timer index & mode bits 8..9 / 13..14
+        // Prescaler / clock source selection (PS2 IOP root counters T0..T5):
+        //   T1 & T3 bit 8 = 1: HBlank clock (~15.734 kHz = 1 tick per 2343 IOP cycles)
+        //   T2 bit 9 = 1: SysClock / 8
+        //   T4 & T5 bits 13..14: 0=SysClock, 1=/8, 2=/16, 3=/256
         let div = match idx {
-            2 => {
-                if (self.mode & (1 << 9)) != 0 {
-                    8
-                } else {
-                    1
-                }
-            }
+            1 | 3 if (self.mode & (1 << 8)) != 0 => 2343,
+            2 if (self.mode & (1 << 9)) != 0 => 8,
             4 | 5 => match (self.mode >> 13) & 3 {
                 1 => 8,
                 2 => 16,
@@ -160,10 +159,23 @@ pub struct IopCpu {
     // IOP Hardware Timers T0..T5 (T0..T2 = 16-bit, T3..T5 = 32-bit)
     pub timers: [IopTimer; 6],
 
-    // IOP DMA channels (ch3 = CDVD, ch9 = SIF0, ch10 = SIF1)
+    // IOP DMA global control/interrupt registers (0x1F80_10F0/F4 & 0x1F80_1570/74/78)
+    pub dpcr: u32,
+    pub dicr: u32,
+    pub dpcr2: u32,
+    pub dicr2: u32,
+    pub dmacen: u32,
+
+    // IOP DMA channels (ch3 = CDVD, ch4 = SPU2 c0, ch7 = SPU2 c1, ch9 = SIF0, ch10 = SIF1, ch11/12 = SIO2)
     pub dma_cdvd: IopDmaChannel,
+    pub dma_spu0: IopDmaChannel,
+    pub dma_spu1: IopDmaChannel,
     pub dma_sif0: IopDmaChannel,
     pub dma_sif1: IopDmaChannel,
+    pub dma_sio2_in: IopDmaChannel,
+    pub dma_sio2_out: IopDmaChannel,
+    pub(crate) sif1_rem_words: u32,
+    pub(crate) sif1_end: bool,
 
     pub enabled: bool,
     pub halted: bool,
@@ -202,9 +214,20 @@ impl IopCpu {
                 IopTimer::new(true),
                 IopTimer::new(true),
             ],
+            dpcr: 0x0765_4321,
+            dicr: 0,
+            dpcr2: 0x0765_4321,
+            dicr2: 0,
+            dmacen: 1,
             dma_cdvd: IopDmaChannel::default(),
+            dma_spu0: IopDmaChannel::default(),
+            dma_spu1: IopDmaChannel::default(),
             dma_sif0: IopDmaChannel::default(),
             dma_sif1: IopDmaChannel::default(),
+            dma_sio2_in: IopDmaChannel::default(),
+            dma_sio2_out: IopDmaChannel::default(),
+            sif1_rem_words: 0,
+            sif1_end: false,
             enabled: false,
             halted: false,
             insns_executed: 0,
@@ -230,6 +253,13 @@ impl IopCpu {
         self.i_stat = 0;
         self.i_mask = 0;
         self.i_ctrl = 0;
+        self.dpcr = 0x0765_4321;
+        self.dicr = 0;
+        self.dpcr2 = 0x0765_4321;
+        self.dicr2 = 0;
+        self.dmacen = 1;
+        self.sif1_rem_words = 0;
+        self.sif1_end = false;
         self.timers = [
             IopTimer::new(false),
             IopTimer::new(false),
@@ -660,8 +690,8 @@ impl IopCpu {
         cdvd: &mut CdvdController,
     ) -> u8 {
         let paddr = vaddr & 0x1FFF_FFFF;
-        if paddr < IOP_RAM_SIZE as u32 {
-            mem.iop_ram()[paddr as usize]
+        if paddr < 0x0080_0000 {
+            mem.iop_ram()[(paddr as usize) & (IOP_RAM_SIZE - 1)]
         } else if (0x1FC0_0000..0x2000_0000).contains(&paddr) {
             mem.bios()[(paddr - 0x1FC0_0000) as usize]
         } else if (0x1F80_0000..0x1F80_0400).contains(&paddr) {
@@ -708,8 +738,8 @@ impl IopCpu {
         cdvd: &mut CdvdController,
     ) -> u32 {
         let paddr = vaddr & 0x1FFF_FFFF;
-        if paddr + 4 <= IOP_RAM_SIZE as u32 {
-            let off = paddr as usize;
+        if paddr < 0x0080_0000 {
+            let off = (paddr as usize) & (IOP_RAM_SIZE - 4);
             let b = &mem.iop_ram()[off..off + 4];
             u32::from_le_bytes([b[0], b[1], b[2], b[3]])
         } else if (0x1FC0_0000..0x2000_0000).contains(&paddr) {
@@ -746,6 +776,14 @@ impl IopCpu {
                 0x1F80_10B0 => self.dma_cdvd.madr,
                 0x1F80_10B4 => self.dma_cdvd.bcr,
                 0x1F80_10B8 => self.dma_cdvd.chcr,
+                0x1F80_10C0 => self.dma_spu0.madr,
+                0x1F80_10C4 => self.dma_spu0.bcr,
+                0x1F80_10C8 => self.dma_spu0.chcr,
+                0x1F80_10F0 => self.dpcr,
+                0x1F80_10F4 => self.dicr,
+                0x1F80_1500 => self.dma_spu1.madr,
+                0x1F80_1504 => self.dma_spu1.bcr,
+                0x1F80_1508 => self.dma_spu1.chcr,
                 0x1F80_1520 => self.dma_sif0.madr,
                 0x1F80_1524 => self.dma_sif0.bcr,
                 0x1F80_1528 => self.dma_sif0.chcr,
@@ -754,6 +792,15 @@ impl IopCpu {
                 0x1F80_1534 => self.dma_sif1.bcr,
                 0x1F80_1538 => self.dma_sif1.chcr,
                 0x1F80_153C => self.dma_sif1.tadr,
+                0x1F80_1540 => self.dma_sio2_in.madr,
+                0x1F80_1544 => self.dma_sio2_in.bcr,
+                0x1F80_1548 => self.dma_sio2_in.chcr,
+                0x1F80_1550 => self.dma_sio2_out.madr,
+                0x1F80_1554 => self.dma_sio2_out.bcr,
+                0x1F80_1558 => self.dma_sio2_out.chcr,
+                0x1F80_1570 => self.dpcr2,
+                0x1F80_1574 => self.dicr2,
+                0x1F80_1578 => self.dmacen,
                 _ => 0,
             }
         }
@@ -770,9 +817,13 @@ impl IopCpu {
         sio2: &mut Sio2,
         cdvd: &mut CdvdController,
     ) {
+        // MIPS R3000A COP0.STATUS.IsC (bit 16): Isolate Cache suppresses RAM writes during cache flush!
+        if (self.cop0[12] & 0x0001_0000) != 0 {
+            return;
+        }
         let paddr = vaddr & 0x1FFF_FFFF;
-        if paddr < IOP_RAM_SIZE as u32 {
-            mem.iop_ram_mut()[paddr as usize] = val;
+        if paddr < 0x0080_0000 {
+            mem.iop_ram_mut()[(paddr as usize) & (IOP_RAM_SIZE - 1)] = val;
         } else if (0x1F80_0000..0x1F80_0400).contains(&paddr) {
             self.scratchpad[(paddr - 0x1F80_0000) as usize] = val;
         } else if (0x1F40_2000..=0x1F40_201F).contains(&paddr) {
@@ -830,9 +881,13 @@ impl IopCpu {
         sio2: &mut Sio2,
         cdvd: &mut CdvdController,
     ) {
+        // MIPS R3000A COP0.STATUS.IsC (bit 16): Isolate Cache suppresses RAM writes during cache flush!
+        if (self.cop0[12] & 0x0001_0000) != 0 {
+            return;
+        }
         let paddr = vaddr & 0x1FFF_FFFF;
-        if paddr + 4 <= IOP_RAM_SIZE as u32 {
-            let off = paddr as usize;
+        if paddr < 0x0080_0000 {
+            let off = (paddr as usize) & (IOP_RAM_SIZE - 4);
             mem.iop_ram_mut()[off..off + 4].copy_from_slice(&val.to_le_bytes());
         } else if (0x1F80_0000..0x1F80_03FC).contains(&paddr) {
             let off = (paddr - 0x1F80_0000) as usize;
@@ -871,6 +926,39 @@ impl IopCpu {
                         self.exec_cdvd_dma(mem, cdvd);
                     }
                 }
+                0x1F80_10C0 => self.dma_spu0.madr = val & 0x001F_FFFC,
+                0x1F80_10C4 => self.dma_spu0.bcr = val,
+                0x1F80_10C8 => {
+                    self.dma_spu0.chcr = val;
+                    if (val & (1 << 24)) != 0 {
+                        self.exec_spu_dma(0, mem, spu2);
+                    }
+                }
+                0x1F80_10F0 => self.dpcr = val,
+                0x1F80_10F4 => {
+                    let mut next = (self.dicr & 0xFF00_0000) | (val & 0x00FF_FFFF);
+                    next &= !(val & 0x7F00_0000);
+                    let force = (next & (1 << 15)) != 0;
+                    let master = (next & (1 << 23)) != 0;
+                    let active = (((next & 0x7F00_0000) >> 8) & (next & 0x007F_0000)) != 0;
+                    if force || (master && active) {
+                        next |= 0x8000_0000;
+                    } else {
+                        next &= !0x8000_0000;
+                    }
+                    self.dicr = next;
+                    if force || active {
+                        self.raise_irq(iop_irq::DMA);
+                    }
+                }
+                0x1F80_1500 => self.dma_spu1.madr = val & 0x001F_FFFC,
+                0x1F80_1504 => self.dma_spu1.bcr = val,
+                0x1F80_1508 => {
+                    self.dma_spu1.chcr = val;
+                    if (val & (1 << 24)) != 0 {
+                        self.exec_spu_dma(1, mem, spu2);
+                    }
+                }
                 0x1F80_1520 => self.dma_sif0.madr = val & 0x001F_FFFC,
                 0x1F80_1524 => self.dma_sif0.bcr = val,
                 0x1F80_1528 => {
@@ -885,13 +973,85 @@ impl IopCpu {
                 0x1F80_1538 => {
                     self.dma_sif1.chcr = val;
                     if (val & (1 << 24)) != 0 {
+                        self.sif1_rem_words = 0;
+                        self.sif1_end = false;
                         self.exec_sif1_dma(mem, sif);
                     }
                 }
                 0x1F80_153C => self.dma_sif1.tadr = val & 0x001F_FFFC,
+                0x1F80_1540 => self.dma_sio2_in.madr = val & 0x001F_FFFC,
+                0x1F80_1544 => self.dma_sio2_in.bcr = val,
+                0x1F80_1548 => {
+                    self.dma_sio2_in.chcr = val;
+                    if (val & (1 << 24)) != 0 {
+                        self.exec_sio2_in_dma(mem, sio2);
+                    }
+                }
+                0x1F80_1550 => self.dma_sio2_out.madr = val & 0x001F_FFFC,
+                0x1F80_1554 => self.dma_sio2_out.bcr = val,
+                0x1F80_1558 => {
+                    self.dma_sio2_out.chcr = val;
+                    if (val & (1 << 24)) != 0 {
+                        self.exec_sio2_out_dma(mem, sio2);
+                    }
+                }
+                0x1F80_1570 => self.dpcr2 = val,
+                0x1F80_1574 => {
+                    let mut next = (self.dicr2 & 0xFF00_0000) | (val & 0x00FF_FFFF);
+                    next &= !(val & 0x7F00_0000);
+                    let force = (next & (1 << 15)) != 0;
+                    let master = (next & (1 << 23)) != 0;
+                    let active = (((next & 0x7F00_0000) >> 8) & (next & 0x007F_0000)) != 0;
+                    let sif_active = (next & ((1 << 26) | (1 << 27))) != 0;
+                    if force || (master && active) {
+                        next |= 0x8000_0000;
+                    } else {
+                        next &= !0x8000_0000;
+                    }
+                    self.dicr2 = next;
+                    if force || active || sif_active {
+                        self.raise_irq(iop_irq::DMA);
+                    }
+                }
+                0x1F80_1578 => self.dmacen = val,
                 _ => {}
             }
         }
+    }
+
+    fn raise_dma_irq(&mut self, ch: u32) {
+        if (self.dicr & (1 << (16 + ch))) != 0 {
+            self.dicr |= 1 << (24 + ch);
+            if (self.dicr & (1 << 23)) != 0 {
+                self.dicr |= 0x8000_0000;
+            }
+            self.raise_irq(iop_irq::DMA);
+        }
+    }
+
+    fn raise_dma_irq2(&mut self, idx: u32) {
+        // On PS2 IOP hardware, SIF0 (idx=2 / ch9) and SIF1 (idx=3 / ch10) tag/end IRQs always fire.
+        let fire = idx == 2 || idx == 3 || (self.dicr2 & (1 << (16 + idx))) != 0;
+        if fire {
+            self.dicr2 |= 1 << (24 + idx);
+            if (self.dicr2 & (1 << 23)) != 0 {
+                self.dicr2 |= 0x8000_0000;
+            }
+            self.raise_irq(iop_irq::DMA);
+        }
+    }
+
+    #[inline]
+    fn read_iop_ram_u32(mem: &MemoryMap, addr: u32) -> u32 {
+        let off = (addr as usize) & (IOP_RAM_SIZE - 4);
+        let b = &mem.iop_ram()[off..off + 4];
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    }
+
+    #[inline]
+    fn write_iop_ram_u32(mem: &mut MemoryMap, addr: u32, val: u32) {
+        let off = (addr as usize) & (IOP_RAM_SIZE - 4);
+        mem.iop_ram_mut()[off..off + 4].copy_from_slice(&val.to_le_bytes());
     }
 
     /// Executes IOP DMA ch3 (`CDVD`: CDVD sector read buffer → IOP RAM).
@@ -905,33 +1065,147 @@ impl IopCpu {
             let Some(w) = cdvd.pop_dma_word() else {
                 break;
             };
-            let off = addr as usize;
-            if off + 4 <= mem.iop_ram_mut().len() {
-                mem.iop_ram_mut()[off..off + 4].copy_from_slice(&w.to_le_bytes());
-            }
+            Self::write_iop_ram_u32(mem, addr, w);
             addr = (addr + 4) & 0x001F_FFFC;
         }
         self.dma_cdvd.madr = addr;
         self.dma_cdvd.chcr &= !(1 << 24);
         self.dma_transfers += 1;
+        self.raise_dma_irq(3);
         self.raise_irq(iop_irq::DMA);
     }
 
-    /// Executes IOP DMA ch9 (`SIF0`: IOP RAM → SIF0 FIFO → EE).
+    /// Executes IOP DMA ch4 (`SPU2 Core 0`) or ch7 (`SPU2 Core 1`).
+    fn exec_spu_dma(&mut self, core_idx: usize, mem: &mut MemoryMap, spu2: &mut Spu2) {
+        let ch = if core_idx == 0 {
+            &mut self.dma_spu0
+        } else {
+            &mut self.dma_spu1
+        };
+        let bs = ch.bcr & 0xFFFF;
+        let ba = (ch.bcr >> 16) & 0xFFFF;
+        let words = bs.saturating_mul(ba);
+        let to_spu = (ch.chcr & 1) != 0;
+        let mut addr = ch.madr & 0x001F_FFFC;
+
+        if matches!(ch.chcr, 0x0100_0201 | 0x0100_0200) && words > 0 {
+            for _ in 0..words {
+                if to_spu {
+                    let w = Self::read_iop_ram_u32(mem, addr);
+                    spu2.write_dma_word(core_idx, w);
+                } else {
+                    let w = spu2.read_dma_word(core_idx);
+                    Self::write_iop_ram_u32(mem, addr, w);
+                }
+                addr = (addr + 4) & 0x001F_FFFC;
+            }
+            ch.madr = addr;
+        }
+        ch.chcr &= !(1 << 24);
+        self.dma_transfers += 1;
+        if core_idx == 0 {
+            self.raise_dma_irq(4);
+        } else {
+            self.raise_dma_irq2(0);
+        }
+    }
+
+    /// Executes IOP DMA ch11 (`SIO2in`: IOP RAM → SIO2 FIFO_IN).
+    fn exec_sio2_in_dma(&mut self, mem: &MemoryMap, sio2: &mut Sio2) {
+        let bs = self.dma_sio2_in.bcr & 0xFFFF;
+        let ba = (self.dma_sio2_in.bcr >> 16) & 0xFFFF;
+        let bytes = bs.saturating_mul(ba).saturating_mul(4);
+        let mut addr = self.dma_sio2_in.madr & 0x001F_FFFF;
+
+        if self.dma_sio2_in.chcr == 0x0100_0201 && bytes > 0 {
+            for _ in 0..bytes {
+                let b = mem.iop_ram()[(addr as usize) & (IOP_RAM_SIZE - 1)];
+                sio2.write8(0x60, b);
+                addr = addr.wrapping_add(1) & 0x001F_FFFF;
+            }
+            self.dma_sio2_in.madr = addr;
+        }
+        self.dma_sio2_in.chcr &= !(1 << 24);
+        self.dma_transfers += 1;
+        self.raise_dma_irq2(4);
+    }
+
+    /// Executes IOP DMA ch12 (`SIO2out`: SIO2 FIFO_OUT → IOP RAM).
+    fn exec_sio2_out_dma(&mut self, mem: &mut MemoryMap, sio2: &mut Sio2) {
+        let bs = self.dma_sio2_out.bcr & 0xFFFF;
+        let ba = (self.dma_sio2_out.bcr >> 16) & 0xFFFF;
+        let bytes = bs.saturating_mul(ba).saturating_mul(4);
+        let mut addr = self.dma_sio2_out.madr & 0x001F_FFFF;
+
+        if self.dma_sio2_out.chcr == 0x4100_0200 && bytes > 0 {
+            for _ in 0..bytes {
+                let b = sio2.read8(0x64);
+                mem.iop_ram_mut()[(addr as usize) & (IOP_RAM_SIZE - 1)] = b;
+                addr = addr.wrapping_add(1) & 0x001F_FFFF;
+            }
+            self.dma_sio2_out.madr = addr;
+        }
+        self.dma_sio2_out.chcr &= !(1 << 24);
+        self.dma_transfers += 1;
+        self.raise_dma_irq2(5);
+    }
+
+    /// Executes IOP DMA ch9 (`SIF0`: IOP RAM → SIF0 FIFO → EE) in Normal or Chain mode.
     fn exec_sif0_dma(&mut self, mem: &MemoryMap, sif: &mut SifBridge) {
+        let is_chain = (self.dma_sif0.chcr & 0x4000_0400) != 0;
+        if is_chain {
+            // Chain mode: each 16-byte IOP descriptor at TADR contains:
+            //   w0: madr (bits 0..23) | end/irq (bits 30..31)
+            //   w1: word count (bits 0..19)
+            //   w2..w3 (+ 2 next words): 4-word EE destination DMAtag sent first into SIF0 FIFO.
+            let mut tadr = self.dma_sif0.tadr & 0x001F_FFFC;
+            let mut steps = 0u32;
+            while steps < 4096 {
+                steps += 1;
+                let w0 = Self::read_iop_ram_u32(mem, tadr);
+                let w1 = Self::read_iop_ram_u32(mem, tadr.wrapping_add(4));
+                // Push 4-word EE dest tag starting at tadr + 8 (exact PS2 hardware SIF0 framing)
+                for i in 0..4u32 {
+                    let tw = Self::read_iop_ram_u32(mem, tadr.wrapping_add(8 + i * 4));
+                    sif.push_sif0_word(tw);
+                }
+                tadr = tadr.wrapping_add(16) & 0x001F_FFFC;
+
+                let mut madr = w0 & 0x00FF_FFFF;
+                let words = w1 & 0x000F_FFFF;
+                let end = (w0 & 0xC000_0000) != 0;
+
+                for _ in 0..words {
+                    let w = Self::read_iop_ram_u32(mem, madr);
+                    sif.push_sif0_word(w);
+                    madr = madr.wrapping_add(4);
+                }
+                // Pad to 128-bit qword boundary (4 words) as required by EE SIF0 FIFO
+                let pad = (4 - (words & 3)) & 3;
+                for _ in 0..pad {
+                    sif.push_sif0_word(0);
+                }
+                self.dma_sif0.madr = madr;
+                self.dma_sif0.tadr = tadr;
+
+                if end {
+                    break;
+                }
+            }
+            self.dma_sif0.chcr &= !(1 << 24);
+            sif.sif0_transfers += 1;
+            self.dma_transfers += 1;
+            self.raise_dma_irq2(2);
+            return;
+        }
+
         let bs = (self.dma_sif0.bcr & 0xFFFF).max(1);
         let ba = ((self.dma_sif0.bcr >> 16) & 0xFFFF).max(1);
         let words = bs.saturating_mul(ba);
         let mut addr = self.dma_sif0.madr & 0x001F_FFFC;
 
         for _ in 0..words {
-            let off = addr as usize;
-            let w = if off + 4 <= mem.iop_ram().len() {
-                let b = &mem.iop_ram()[off..off + 4];
-                u32::from_le_bytes([b[0], b[1], b[2], b[3]])
-            } else {
-                0
-            };
+            let w = Self::read_iop_ram_u32(mem, addr);
             sif.push_sif0_word(w);
             addr = (addr + 4) & 0x001F_FFFC;
         }
@@ -939,10 +1213,18 @@ impl IopCpu {
         self.dma_sif0.chcr &= !(1 << 24);
         sif.sif0_transfers += 1;
         self.dma_transfers += 1;
+        self.raise_dma_irq2(2);
     }
 
-    /// Executes IOP DMA ch10 (`SIF1`: EE → SIF1 FIFO → IOP RAM).
+    /// Executes IOP DMA ch10 (`SIF1`: EE → SIF1 FIFO → IOP RAM) in Normal or Chain mode.
     fn exec_sif1_dma(&mut self, mem: &mut MemoryMap, sif: &mut SifBridge) {
+        let is_chain = (self.dma_sif1.chcr & 0x4000_0400) != 0;
+        if is_chain {
+            // Chain mode stays armed (`CHCR.STR = 1`) until SIF1 FIFO delivers an end-tagged packet.
+            self.pump_sif1_dma(mem, sif);
+            return;
+        }
+
         let bs = (self.dma_sif1.bcr & 0xFFFF).max(1);
         let ba = ((self.dma_sif1.bcr >> 16) & 0xFFFF).max(1);
         let words = bs.saturating_mul(ba);
@@ -952,15 +1234,68 @@ impl IopCpu {
             let Some(w) = sif.pop_sif1_word() else {
                 break;
             };
-            let off = addr as usize;
-            if off + 4 <= mem.iop_ram_mut().len() {
-                mem.iop_ram_mut()[off..off + 4].copy_from_slice(&w.to_le_bytes());
-            }
+            Self::write_iop_ram_u32(mem, addr, w);
             addr = (addr + 4) & 0x001F_FFFC;
         }
         self.dma_sif1.madr = addr;
         self.dma_sif1.chcr &= !(1 << 24);
         sif.sif1_transfers += 1;
         self.dma_transfers += 1;
+        self.raise_dma_irq2(3);
+    }
+
+    /// Pumps an armed IOP DMA ch10 (`SIF1`) chain receiver whenever EE pushes data into `sif1_fifo`.
+    pub fn pump_sif1_dma(&mut self, mem: &mut MemoryMap, sif: &mut SifBridge) {
+        if (self.dma_sif1.chcr & (1 << 24)) == 0 || (self.dma_sif1.chcr & 0x4000_0400) == 0 {
+            return;
+        }
+
+        let mut steps = 0u32;
+        while steps < 4096 {
+            steps += 1;
+            if self.sif1_rem_words == 0 {
+                if self.sif1_end {
+                    self.sif1_end = false;
+                    self.dma_sif1.chcr &= !(1 << 24);
+                    sif.sif1_transfers += 1;
+                    self.dma_transfers += 1;
+                    self.raise_dma_irq2(3);
+                    return;
+                }
+                if sif.sif1_fifo.len() < 4 {
+                    // Stay armed waiting for EE SIF1 DMA to push the next tag
+                    return;
+                }
+                let w0 = sif.pop_sif1_word().unwrap_or(0);
+                let w1 = sif.pop_sif1_word().unwrap_or(0);
+                let _w2 = sif.pop_sif1_word().unwrap_or(0);
+                let _w3 = sif.pop_sif1_word().unwrap_or(0);
+
+                self.dma_sif1.madr = w0 & 0x00FF_FFFF;
+                self.sif1_rem_words = w1 & 0x000F_FFFC;
+                self.sif1_end = (w0 & 0xC000_0000) != 0;
+
+                if self.sif1_rem_words == 0 && self.sif1_end {
+                    self.sif1_end = false;
+                    self.dma_sif1.chcr &= !(1 << 24);
+                    sif.sif1_transfers += 1;
+                    self.dma_transfers += 1;
+                    self.raise_dma_irq2(3);
+                    return;
+                }
+            }
+
+            let mut madr = self.dma_sif1.madr;
+            while self.sif1_rem_words > 0 {
+                let Some(w) = sif.pop_sif1_word() else {
+                    self.dma_sif1.madr = madr;
+                    return;
+                };
+                Self::write_iop_ram_u32(mem, madr, w);
+                madr = madr.wrapping_add(4);
+                self.sif1_rem_words -= 1;
+            }
+            self.dma_sif1.madr = madr;
+        }
     }
 }

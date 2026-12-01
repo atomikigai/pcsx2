@@ -126,6 +126,7 @@ pub struct EeCpu {
     pub exceptions_taken: u64,
     pub(crate) pending_exception_pc: Option<u32>,
     pub halted: bool,
+    pub icache_invalidated: bool,
     pub last_syscall: Option<SyscallEvent>,
     pub kernel: EeKernel,
 }
@@ -156,6 +157,7 @@ impl EeCpu {
             exceptions_taken: 0,
             pending_exception_pc: None,
             halted: false,
+            icache_invalidated: false,
             last_syscall: None,
             kernel: EeKernel::new(),
         };
@@ -238,25 +240,9 @@ impl EeCpu {
         }
     }
 
-    /// Executes exactly one R5900 instruction and returns EE cycles consumed.
-    #[allow(clippy::too_many_arguments)]
-    pub fn step(
-        &mut self,
-        mem: &mut MemoryMap,
-        dmac: &mut Dmac,
-        hw: &mut EeHw,
-        gs: &mut GsState,
-        vif0: &mut VifUnit,
-        vif1: &mut VifUnit,
-        vu0: &mut VuUnit,
-        vu1: &mut VuUnit,
-    ) -> u64 {
-        if self.halted {
-            return 1;
-        }
-
-        // Reflect live INTC (IP2) and DMAC (IP3) interrupt lines into COP0.CAUSE and dispatch
-        // when IE=1, EIE=1, EXL=0, ERL=0, and the matching IM bit is unmasked in COP0.STATUS.
+    /// Reflects live INTC (IP2) and DMAC (IP3) interrupt lines into `COP0.CAUSE` and dispatches
+    /// an external interrupt exception if unmasked and not in a delay slot. Returns `true` if taken.
+    pub fn check_interrupts(&mut self, dmac: &Dmac, hw: &EeHw) -> bool {
         let intc_bit = if hw.intc.pending() { 1 << 10 } else { 0 };
         let dmac_bit = if ((dmac.d_stat & 0x3FF) & ((dmac.d_stat >> 16) & 0x3FF)) != 0 {
             1 << 11
@@ -271,6 +257,62 @@ impl EeCpu {
             && ((self.cop0[cop0::CAUSE] & status) & 0x0C00) != 0
         {
             self.pc = self.raise_exception(0, self.pc, None, false);
+            return true;
+        }
+        false
+    }
+
+    /// Executes exactly one R5900 instruction and returns EE cycles consumed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(
+        &mut self,
+        mem: &mut MemoryMap,
+        dmac: &mut Dmac,
+        hw: &mut EeHw,
+        gs: &mut GsState,
+        vif0: &mut VifUnit,
+        vif1: &mut VifUnit,
+        vu0: &mut VuUnit,
+        vu1: &mut VuUnit,
+    ) -> u64 {
+        self.step_inner(mem, dmac, hw, gs, vif0, vif1, vu0, vu1, true)
+    }
+
+    /// Executes one R5900 instruction without taking asynchronous external IRQs (for mid-block JIT slow calls).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_no_irq(
+        &mut self,
+        mem: &mut MemoryMap,
+        dmac: &mut Dmac,
+        hw: &mut EeHw,
+        gs: &mut GsState,
+        vif0: &mut VifUnit,
+        vif1: &mut VifUnit,
+        vu0: &mut VuUnit,
+        vu1: &mut VuUnit,
+    ) -> u64 {
+        self.step_inner(mem, dmac, hw, gs, vif0, vif1, vu0, vu1, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_inner(
+        &mut self,
+        mem: &mut MemoryMap,
+        dmac: &mut Dmac,
+        hw: &mut EeHw,
+        gs: &mut GsState,
+        vif0: &mut VifUnit,
+        vif1: &mut VifUnit,
+        vu0: &mut VuUnit,
+        vu1: &mut VuUnit,
+        check_irq: bool,
+    ) -> u64 {
+        if self.halted {
+            return 1;
+        }
+
+        if check_irq {
+            self.check_interrupts(dmac, hw);
         }
 
         let pc = self.pc;
@@ -788,7 +830,13 @@ impl EeCpu {
                 );
             }
             // CACHE / PREF (no-op in architectural model)
-            0x2F | 0x33 => {}
+            0x2F => {
+                // CACHE instruction: signal JIT code cache invalidation on I-cache ops (0x07/0x0B/0x0C)
+                if matches!(rt, 0x07 | 0x0B | 0x0C) {
+                    self.icache_invalidated = true;
+                }
+            }
+            0x33 => {}
             // LWC1 / SWC1
             0x31 => {
                 let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
@@ -930,11 +978,19 @@ impl EeCpu {
         }
         self.exceptions_taken += 1;
 
-        match (bev, is_tlb_refill && !in_exl) {
-            (true, true) => 0xBFC0_0200,
-            (true, false) => 0xBFC0_0380,
-            (false, true) => 0x8000_0000,
-            (false, false) => 0x8000_0180,
+        // PS2 R5900 Level-1 exception vectors:
+        //   Interrupt (ExcCode == 0): 0x8000_0200 (BEV=0) / 0xBFC0_0400 (BEV=1)
+        //   TLB Refill (EXL=0):       0x8000_0000 (BEV=0) / 0xBFC0_0200 (BEV=1)
+        //   General (SYSCALL/etc.):   0x8000_0180 (BEV=0) / 0xBFC0_0380 (BEV=1)
+        if exc_code == 0 {
+            if bev { 0xBFC0_0400 } else { 0x8000_0200 }
+        } else {
+            match (bev, is_tlb_refill && !in_exl) {
+                (true, true) => 0xBFC0_0200,
+                (true, false) => 0xBFC0_0380,
+                (false, true) => 0x8000_0000,
+                (false, false) => 0x8000_0180,
+            }
         }
     }
 
@@ -1074,9 +1130,8 @@ impl EeCpu {
                 }
             }
             0x10..=0x1F => {
-                // Macro vector arithmetic shares exact upper VU encoding!
-                vu0.exec_upper(word);
-                vu0.vf[0] = [0.0, 0.0, 0.0, 1.0];
+                // Macro vector arithmetic + Lower Special2 (VMOVE, VDIV, VSQRT, VRSQRT, VCALLMS, etc.)
+                vu0.exec_macro(word);
             }
             _ => {}
         }
@@ -1094,6 +1149,24 @@ impl EeCpu {
     /// Executes R5900 128-bit MMI SIMD instructions (`opcode = 0x1C`).
     fn exec_mmi(&mut self, rs: usize, rt: usize, rd: usize, sa: u32, funct: u32) {
         match funct {
+            0x00 => {
+                // MADD: (hi:lo) += i32(rs) * i32(rt); rd = lo
+                let acc = ((self.hi as i32 as i64) << 32) | (self.lo as u32 as u64 as i64);
+                let prod = (self.gpr_i32(rs) as i64).wrapping_mul(self.gpr_i32(rt) as i64);
+                let res = acc.wrapping_add(prod);
+                self.lo = (res as i32) as i64 as u64;
+                self.hi = ((res >> 32) as i32) as i64 as u64;
+                self.set_gpr_u64(rd, self.lo);
+            }
+            0x01 => {
+                // MADDU
+                let acc = ((self.hi as u32 as u64) << 32) | (self.lo as u32 as u64);
+                let prod = (self.gpr_u32(rs) as u64).wrapping_mul(self.gpr_u32(rt) as u64);
+                let res = acc.wrapping_add(prod);
+                self.lo = (res as i32) as i64 as u64;
+                self.hi = ((res >> 32) as i32) as i64 as u64;
+                self.set_gpr_u64(rd, self.lo);
+            }
             0x04 => {
                 // PLZCW: count leading sign bits per 32-bit half of lower 64 bits
                 let w0 = self.gpr_u32(rs);
@@ -1122,8 +1195,86 @@ impl EeCpu {
                 self.hi1 = ((prod >> 32) as i32) as i64 as u64;
                 self.set_gpr_u64(rd, self.lo1);
             }
+            0x1A => {
+                // DIV1
+                let num = self.gpr_i32(rs);
+                let den = self.gpr_i32(rt);
+                if den == 0 {
+                    self.lo1 = if num >= 0 { u64::MAX } else { 1 };
+                    self.hi1 = (num as i64) as u64;
+                } else if num == i32::MIN && den == -1 {
+                    self.lo1 = (i32::MIN as i64) as u64;
+                    self.hi1 = 0;
+                } else {
+                    self.lo1 = (num.wrapping_div(den) as i64) as u64;
+                    self.hi1 = (num.wrapping_rem(den) as i64) as u64;
+                }
+            }
+            0x1B => {
+                // DIVU1
+                let num = self.gpr_u32(rs);
+                let den = self.gpr_u32(rt);
+                if let Some(q) = num.checked_div(den) {
+                    self.lo1 = (q as i32 as i64) as u64;
+                    self.hi1 = ((num % den) as i32 as i64) as u64;
+                } else {
+                    self.lo1 = u64::MAX;
+                    self.hi1 = (num as i32 as i64) as u64;
+                }
+            }
+            0x20 => {
+                // MADD1
+                let acc = ((self.hi1 as i32 as i64) << 32) | (self.lo1 as u32 as u64 as i64);
+                let prod = (self.gpr_i32(rs) as i64).wrapping_mul(self.gpr_i32(rt) as i64);
+                let res = acc.wrapping_add(prod);
+                self.lo1 = (res as i32) as i64 as u64;
+                self.hi1 = ((res >> 32) as i32) as i64 as u64;
+                self.set_gpr_u64(rd, self.lo1);
+            }
+            0x21 => {
+                // MADDU1
+                let acc = ((self.hi1 as u32 as u64) << 32) | (self.lo1 as u32 as u64);
+                let prod = (self.gpr_u32(rs) as u64).wrapping_mul(self.gpr_u32(rt) as u64);
+                let res = acc.wrapping_add(prod);
+                self.lo1 = (res as i32) as i64 as u64;
+                self.hi1 = ((res >> 32) as i32) as i64 as u64;
+                self.set_gpr_u64(rd, self.lo1);
+            }
             0x28 => self.exec_mmi1(rs, rt, rd, sa),
             0x29 => self.exec_mmi3(rs, rt, rd, sa),
+            0x34 | 0x36 | 0x37 => {
+                // PSLLH / PSRLH / PSRAH (8×16-bit shift by sa & 0xF)
+                let sh = sa & 0xF;
+                let b = self.gpr[rt].to_le_bytes();
+                let mut out = [0u8; 16];
+                for i in 0..8 {
+                    let v = u16::from_le_bytes([b[i * 2], b[i * 2 + 1]]);
+                    let r = match funct {
+                        0x34 => v.wrapping_shl(sh),
+                        0x36 => v.wrapping_shr(sh),
+                        _ => ((v as i16).wrapping_shr(sh)) as u16,
+                    };
+                    out[i * 2..i * 2 + 2].copy_from_slice(&r.to_le_bytes());
+                }
+                self.set_gpr_u128(rd, u128::from_le_bytes(out));
+            }
+            0x3C | 0x3E | 0x3F => {
+                // PSLLW / PSRLW / PSRAW (4×32-bit shift by sa & 0x1F)
+                let sh = sa & 0x1F;
+                let b = self.gpr[rt].to_le_bytes();
+                let mut out = [0u8; 16];
+                for i in 0..4 {
+                    let v =
+                        u32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]);
+                    let r = match funct {
+                        0x3C => v.wrapping_shl(sh),
+                        0x3E => v.wrapping_shr(sh),
+                        _ => ((v as i32).wrapping_shr(sh)) as u32,
+                    };
+                    out[i * 4..i * 4 + 4].copy_from_slice(&r.to_le_bytes());
+                }
+                self.set_gpr_u128(rd, u128::from_le_bytes(out));
+            }
             _ => {}
         }
     }
@@ -1133,25 +1284,67 @@ impl EeCpu {
         let b = self.gpr[rt].to_le_bytes();
         let mut out = [0u8; 16];
         match sa {
-            0x00 => {
-                // PADDW: 4×32-bit lane add
+            0x00 | 0x01 | 0x02 | 0x03 | 0x10 | 0x11 => {
                 for i in 0..4 {
                     let av =
                         u32::from_le_bytes([a[i * 4], a[i * 4 + 1], a[i * 4 + 2], a[i * 4 + 3]]);
                     let bv =
                         u32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]);
-                    out[i * 4..i * 4 + 4].copy_from_slice(&av.wrapping_add(bv).to_le_bytes());
+                    let r = match sa {
+                        0x00 => av.wrapping_add(bv),
+                        0x01 => av.wrapping_sub(bv),
+                        0x02 => {
+                            if (av as i32) > (bv as i32) {
+                                u32::MAX
+                            } else {
+                                0
+                            }
+                        }
+                        0x03 => (av as i32).max(bv as i32) as u32,
+                        0x10 => (av as i32).saturating_add(bv as i32) as u32,
+                        _ => (av as i32).saturating_sub(bv as i32) as u32,
+                    };
+                    out[i * 4..i * 4 + 4].copy_from_slice(&r.to_le_bytes());
                 }
                 self.set_gpr_u128(rd, u128::from_le_bytes(out));
             }
-            0x01 => {
-                // PSUBW: 4×32-bit lane sub
-                for i in 0..4 {
-                    let av =
-                        u32::from_le_bytes([a[i * 4], a[i * 4 + 1], a[i * 4 + 2], a[i * 4 + 3]]);
-                    let bv =
-                        u32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]);
-                    out[i * 4..i * 4 + 4].copy_from_slice(&av.wrapping_sub(bv).to_le_bytes());
+            0x04 | 0x05 | 0x06 | 0x07 | 0x14 | 0x15 => {
+                for i in 0..8 {
+                    let av = u16::from_le_bytes([a[i * 2], a[i * 2 + 1]]);
+                    let bv = u16::from_le_bytes([b[i * 2], b[i * 2 + 1]]);
+                    let r = match sa {
+                        0x04 => av.wrapping_add(bv),
+                        0x05 => av.wrapping_sub(bv),
+                        0x06 => {
+                            if (av as i16) > (bv as i16) {
+                                u16::MAX
+                            } else {
+                                0
+                            }
+                        }
+                        0x07 => (av as i16).max(bv as i16) as u16,
+                        0x14 => (av as i16).saturating_add(bv as i16) as u16,
+                        _ => (av as i16).saturating_sub(bv as i16) as u16,
+                    };
+                    out[i * 2..i * 2 + 2].copy_from_slice(&r.to_le_bytes());
+                }
+                self.set_gpr_u128(rd, u128::from_le_bytes(out));
+            }
+            0x08 | 0x09 | 0x0A | 0x18 | 0x19 => {
+                for i in 0..16 {
+                    out[i] = match sa {
+                        0x08 => a[i].wrapping_add(b[i]),
+                        0x09 => a[i].wrapping_sub(b[i]),
+                        0x0A => {
+                            if (a[i] as i8) > (b[i] as i8) {
+                                0xFF
+                            } else {
+                                0
+                            }
+                        }
+                        0x18 => (a[i] as i8).saturating_add(b[i] as i8) as u8,
+                        _ => (a[i] as i8).saturating_sub(b[i] as i8) as u8,
+                    };
                 }
                 self.set_gpr_u128(rd, u128::from_le_bytes(out));
             }
@@ -1163,6 +1356,46 @@ impl EeCpu {
                 out[12..16].copy_from_slice(&a[4..8]);
                 self.set_gpr_u128(rd, u128::from_le_bytes(out));
             }
+            0x13 => {
+                // PPACW: pack lower 32-bit of each 64-bit lane from rt then rs
+                out[0..4].copy_from_slice(&b[0..4]);
+                out[4..8].copy_from_slice(&b[8..12]);
+                out[8..12].copy_from_slice(&a[0..4]);
+                out[12..16].copy_from_slice(&a[8..12]);
+                self.set_gpr_u128(rd, u128::from_le_bytes(out));
+            }
+            0x16 => {
+                // PEXTLH: interleave lower 4×16-bit halfwords
+                for i in 0..4 {
+                    out[i * 4..i * 4 + 2].copy_from_slice(&b[i * 2..i * 2 + 2]);
+                    out[i * 4 + 2..i * 4 + 4].copy_from_slice(&a[i * 2..i * 2 + 2]);
+                }
+                self.set_gpr_u128(rd, u128::from_le_bytes(out));
+            }
+            0x17 => {
+                // PPACH: pack lower 16-bit of each 32-bit word from rt then rs
+                for i in 0..4 {
+                    out[i * 2..i * 2 + 2].copy_from_slice(&b[i * 4..i * 4 + 2]);
+                    out[8 + i * 2..8 + i * 2 + 2].copy_from_slice(&a[i * 4..i * 4 + 2]);
+                }
+                self.set_gpr_u128(rd, u128::from_le_bytes(out));
+            }
+            0x1A => {
+                // PEXTLB: interleave lower 8 bytes
+                for i in 0..8 {
+                    out[i * 2] = b[i];
+                    out[i * 2 + 1] = a[i];
+                }
+                self.set_gpr_u128(rd, u128::from_le_bytes(out));
+            }
+            0x1B => {
+                // PPACB: pack lower 8-bit of each 16-bit halfword from rt then rs
+                for i in 0..8 {
+                    out[i] = b[i * 2];
+                    out[8 + i] = a[i * 2];
+                }
+                self.set_gpr_u128(rd, u128::from_le_bytes(out));
+            }
             _ => {}
         }
     }
@@ -1171,17 +1404,108 @@ impl EeCpu {
         let a = self.gpr[rs].to_le_bytes();
         let b = self.gpr[rt].to_le_bytes();
         let mut out = [0u8; 16];
-        if sa == 0x12 {
-            // PEXTUW: interleave upper 2×32-bit words of rt and rs
-            out[0..4].copy_from_slice(&b[8..12]);
-            out[4..8].copy_from_slice(&a[8..12]);
-            out[8..12].copy_from_slice(&b[12..16]);
-            out[12..16].copy_from_slice(&a[12..16]);
-            self.set_gpr_u128(rd, u128::from_le_bytes(out));
+        match sa {
+            0x01 | 0x02 | 0x03 | 0x10 | 0x11 => {
+                for i in 0..4 {
+                    let av =
+                        u32::from_le_bytes([a[i * 4], a[i * 4 + 1], a[i * 4 + 2], a[i * 4 + 3]]);
+                    let bv =
+                        u32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]);
+                    let r = match sa {
+                        0x01 => (bv as i32).saturating_abs() as u32, // PABSW
+                        0x02 => {
+                            if av == bv {
+                                u32::MAX
+                            } else {
+                                0
+                            }
+                        } // PCEQW
+                        0x03 => (av as i32).min(bv as i32) as u32,   // PMINW
+                        0x10 => av.saturating_add(bv),               // PADDUW
+                        _ => av.saturating_sub(bv),                  // PSUBUW
+                    };
+                    out[i * 4..i * 4 + 4].copy_from_slice(&r.to_le_bytes());
+                }
+                self.set_gpr_u128(rd, u128::from_le_bytes(out));
+            }
+            0x05 | 0x06 | 0x07 | 0x14 | 0x15 => {
+                for i in 0..8 {
+                    let av = u16::from_le_bytes([a[i * 2], a[i * 2 + 1]]);
+                    let bv = u16::from_le_bytes([b[i * 2], b[i * 2 + 1]]);
+                    let r = match sa {
+                        0x05 => (bv as i16).saturating_abs() as u16, // PABSH
+                        0x06 => {
+                            if av == bv {
+                                u16::MAX
+                            } else {
+                                0
+                            }
+                        } // PCEQH
+                        0x07 => (av as i16).min(bv as i16) as u16,   // PMINH
+                        0x14 => av.saturating_add(bv),               // PADDUH
+                        _ => av.saturating_sub(bv),                  // PSUBUH
+                    };
+                    out[i * 2..i * 2 + 2].copy_from_slice(&r.to_le_bytes());
+                }
+                self.set_gpr_u128(rd, u128::from_le_bytes(out));
+            }
+            0x0A | 0x18 | 0x19 => {
+                for i in 0..16 {
+                    out[i] = match sa {
+                        0x0A => {
+                            if a[i] == b[i] {
+                                0xFF
+                            } else {
+                                0
+                            }
+                        } // PCEQB
+                        0x18 => a[i].saturating_add(b[i]), // PADDUB
+                        _ => a[i].saturating_sub(b[i]),    // PSUBUB
+                    };
+                }
+                self.set_gpr_u128(rd, u128::from_le_bytes(out));
+            }
+            0x12 => {
+                // PEXTUW: interleave upper 2×32-bit words of rt and rs
+                out[0..4].copy_from_slice(&b[8..12]);
+                out[4..8].copy_from_slice(&a[8..12]);
+                out[8..12].copy_from_slice(&b[12..16]);
+                out[12..16].copy_from_slice(&a[12..16]);
+                self.set_gpr_u128(rd, u128::from_le_bytes(out));
+            }
+            0x16 => {
+                // PEXTUH: interleave upper 4×16-bit halfwords
+                for i in 0..4 {
+                    out[i * 4..i * 4 + 2].copy_from_slice(&b[8 + i * 2..8 + i * 2 + 2]);
+                    out[i * 4 + 2..i * 4 + 4].copy_from_slice(&a[8 + i * 2..8 + i * 2 + 2]);
+                }
+                self.set_gpr_u128(rd, u128::from_le_bytes(out));
+            }
+            0x1A => {
+                // PEXTUB: interleave upper 8 bytes
+                for i in 0..8 {
+                    out[i * 2] = b[8 + i];
+                    out[i * 2 + 1] = a[8 + i];
+                }
+                self.set_gpr_u128(rd, u128::from_le_bytes(out));
+            }
+            0x1B => {
+                // QFSRV: extract 128 bits starting at bit offset `self.sa` from 256-bit (rs:rt)
+                let sh = self.sa & 0x7F;
+                let res = if sh == 0 {
+                    self.gpr[rt]
+                } else {
+                    (self.gpr[rt] >> sh) | (self.gpr[rs] << (128 - sh))
+                };
+                self.set_gpr_u128(rd, res);
+            }
+            _ => {}
         }
     }
 
     fn exec_mmi2(&mut self, rs: usize, rt: usize, rd: usize, sa: u32) {
+        let b = self.gpr[rt].to_le_bytes();
+        let mut out = [0u8; 16];
         match sa {
             0x0E => {
                 // PCPYLD: [rs[0..64], rt[0..64]]
@@ -1191,11 +1515,48 @@ impl EeCpu {
             }
             0x12 => self.set_gpr_u128(rd, self.gpr[rs] & self.gpr[rt]), // PAND
             0x13 => self.set_gpr_u128(rd, self.gpr[rs] ^ self.gpr[rt]), // PXOR
+            0x1A => {
+                // PEXEH: exchange even halfwords (0<->2, 4<->6)
+                out.copy_from_slice(&b);
+                out[0..2].copy_from_slice(&b[4..6]);
+                out[4..6].copy_from_slice(&b[0..2]);
+                out[8..10].copy_from_slice(&b[12..14]);
+                out[12..14].copy_from_slice(&b[8..10]);
+                self.set_gpr_u128(rd, u128::from_le_bytes(out));
+            }
+            0x1B => {
+                // PREVH: reverse halfwords within each 64-bit lane
+                for lane in 0..2 {
+                    let base = lane * 8;
+                    for i in 0..4 {
+                        let src = base + (3 - i) * 2;
+                        out[base + i * 2..base + i * 2 + 2].copy_from_slice(&b[src..src + 2]);
+                    }
+                }
+                self.set_gpr_u128(rd, u128::from_le_bytes(out));
+            }
+            0x1E => {
+                // PEXEW: exchange words 0<->2
+                out.copy_from_slice(&b);
+                out[0..4].copy_from_slice(&b[8..12]);
+                out[8..12].copy_from_slice(&b[0..4]);
+                self.set_gpr_u128(rd, u128::from_le_bytes(out));
+            }
+            0x1F => {
+                // PROT3W: rotate lower 3 words (0<-1, 1<-2, 2<-0, 3<-3)
+                out[0..4].copy_from_slice(&b[4..8]);
+                out[4..8].copy_from_slice(&b[8..12]);
+                out[8..12].copy_from_slice(&b[0..4]);
+                out[12..16].copy_from_slice(&b[12..16]);
+                self.set_gpr_u128(rd, u128::from_le_bytes(out));
+            }
             _ => {}
         }
     }
 
     fn exec_mmi3(&mut self, rs: usize, rt: usize, rd: usize, sa: u32) {
+        let b = self.gpr[rt].to_le_bytes();
+        let mut out = [0u8; 16];
         match sa {
             0x0E => {
                 // PCPYUD: [rt[64..128], rs[64..128]]
@@ -1205,6 +1566,30 @@ impl EeCpu {
             }
             0x12 => self.set_gpr_u128(rd, self.gpr[rs] | self.gpr[rt]), // POR
             0x13 => self.set_gpr_u128(rd, !(self.gpr[rs] | self.gpr[rt])), // PNOR
+            0x1A => {
+                // PEXCH: exchange center halfwords (1<->2, 5<->6)
+                out.copy_from_slice(&b);
+                out[2..4].copy_from_slice(&b[4..6]);
+                out[4..6].copy_from_slice(&b[2..4]);
+                out[10..12].copy_from_slice(&b[12..14]);
+                out[12..14].copy_from_slice(&b[10..12]);
+                self.set_gpr_u128(rd, u128::from_le_bytes(out));
+            }
+            0x1B => {
+                // PCPYH: replicate halfword 0 into 0..3 and halfword 4 into 4..7
+                for i in 0..4 {
+                    out[i * 2..i * 2 + 2].copy_from_slice(&b[0..2]);
+                    out[8 + i * 2..8 + i * 2 + 2].copy_from_slice(&b[8..10]);
+                }
+                self.set_gpr_u128(rd, u128::from_le_bytes(out));
+            }
+            0x1E => {
+                // PEXCW: exchange center words (1<->2)
+                out.copy_from_slice(&b);
+                out[4..8].copy_from_slice(&b[8..12]);
+                out[8..12].copy_from_slice(&b[4..8]);
+                self.set_gpr_u128(rd, u128::from_le_bytes(out));
+            }
             _ => {}
         }
     }
@@ -1271,6 +1656,10 @@ impl EeCpu {
         hw: &mut EeHw,
         gs: &GsState,
     ) -> u16 {
+        // PS2 DVE (Digital Video Encoder) status at 0x1A00_0006: bit 1 = ready
+        if (addr & 0x1FFF_FFFF) == 0x1A00_0006 {
+            return 2;
+        }
         let resolved = self.translate_vaddr(addr, false);
         match resolved.region {
             MemRegion::EeIo => {

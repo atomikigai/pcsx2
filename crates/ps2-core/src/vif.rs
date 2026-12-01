@@ -30,10 +30,12 @@ enum VifTransfer {
     StCol {
         idx: usize,
     },
+    StMask,
     Unpack {
         dest_qword: u16,
         format: u8,
         usn: bool,
+        masked: bool,
         qwords_remaining: usize,
         cycle_written: u16,
         byte_acc: [u8; 16],
@@ -56,6 +58,7 @@ pub struct VifUnit {
     pub top: u16,
     /// Active unpack double-buffer target qword address (`TOPS`, flipped on `MSCAL`/`MSCNT`).
     pub tops: u16,
+    pub mask: u32,
     pub row: [u32; 4],
     pub col: [u32; 4],
     pub packets_processed: u64,
@@ -82,6 +85,7 @@ impl VifUnit {
             itop: 0,
             top: 0,
             tops: 0,
+            mask: 0,
             row: [0; 4],
             col: [0; 4],
             packets_processed: 0,
@@ -138,6 +142,10 @@ impl VifUnit {
                     self.transfer = VifTransfer::Idle;
                 }
             }
+            VifTransfer::StMask => {
+                self.mask = word;
+                self.transfer = VifTransfer::Idle;
+            }
             VifTransfer::Direct {
                 qwords_remaining,
                 word_acc,
@@ -170,12 +178,14 @@ impl VifUnit {
         let cl = (self.cycle & 0xFF) as u16;
         let wl = ((self.cycle >> 8) & 0xFF) as u16;
         let mode = self.mode;
+        let mask_reg = self.mask;
 
         while cursor < 4 {
             let VifTransfer::Unpack {
                 dest_qword,
                 format,
                 usn,
+                masked,
                 qwords_remaining,
                 cycle_written,
                 byte_acc,
@@ -198,14 +208,37 @@ impl VifUnit {
             }
 
             let mut lanes = unpack_vector_lanes(*format, *usn, byte_acc);
-            if mode == 1 {
-                for i in 0..4 {
-                    lanes[i] = lanes[i].wrapping_add(self.row[i]);
-                }
-            } else if mode == 2 {
-                for i in 0..4 {
-                    lanes[i] = lanes[i].wrapping_add(self.row[i]);
-                    self.row[i] = lanes[i];
+            let cycle_idx = (*cycle_written).min(3) as u32;
+            let existing = if *masked {
+                let b = vu.read_data_qword(*dest_qword).to_le_bytes();
+                [
+                    u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                    u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                    u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+                    u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+                ]
+            } else {
+                [0; 4]
+            };
+
+            for i in 0..4usize {
+                let m = if *masked {
+                    (mask_reg >> (cycle_idx * 8 + (i as u32) * 2)) & 3
+                } else {
+                    0
+                };
+                match m {
+                    0 => {
+                        if mode == 1 {
+                            lanes[i] = lanes[i].wrapping_add(self.row[i]);
+                        } else if mode == 2 {
+                            lanes[i] = lanes[i].wrapping_add(self.row[i]);
+                            self.row[i] = lanes[i];
+                        }
+                    }
+                    1 => lanes[i] = self.row[i],
+                    2 => lanes[i] = self.col[cycle_idx as usize],
+                    _ => lanes[i] = existing[i],
                 }
             }
 
@@ -272,6 +305,7 @@ impl VifUnit {
                 let pc = vu.pc;
                 self.launch_vu(pc, vu, gs);
             }
+            0x20 => self.transfer = VifTransfer::StMask,
             0x30 => self.transfer = VifTransfer::StRow { idx: 0 },
             0x31 => self.transfer = VifTransfer::StCol { idx: 0 },
             0x4A => {
@@ -295,6 +329,7 @@ impl VifUnit {
                 // UNPACK: vn/vl in low 4 bits (`cmd & 0xF`), `num` vectors (0 = 256)
                 // imm bit 15 = FLG (add TOPS), bit 14 = USN (1=unsigned, 0=signed)
                 let format = cmd & 0xF;
+                let masked = (cmd & 0x10) != 0;
                 let count = if num == 0 { 256 } else { num };
                 let flg = (imm & 0x8000) != 0;
                 let usn = (imm & 0x4000) != 0;
@@ -319,6 +354,7 @@ impl VifUnit {
                     dest_qword: addr,
                     format,
                     usn,
+                    masked,
                     qwords_remaining: count,
                     cycle_written: 0,
                     byte_acc: [0; 16],

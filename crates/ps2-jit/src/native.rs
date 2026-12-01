@@ -55,7 +55,12 @@ extern "C" fn jit_interpret_one(machine: *mut Ps2Machine, pc: u32) {
     // SAFETY: `machine` is a live `&mut Ps2Machine` owned synchronously by `NativeJit`.
     let m = unsafe { &mut *machine };
     m.ee.pc = pc;
-    m.step();
+    m.step_jit_slow();
+    // If a slow branch/jump (e.g. BEQL taken, BLTZAL) armed a non-nullified delay slot,
+    // execute that delay slot immediately so control returns to the JIT cleanly at the target PC!
+    if m.ee.delay_slot_target.is_some() {
+        m.step_jit_slow();
+    }
 }
 
 /// Telemetry counters for the Tier-2 native bare-metal x86_64 Dynarec.
@@ -331,6 +336,18 @@ impl NativeJit {
     }
 
     fn execute_native_slice(&mut self, machine: &mut Ps2Machine, budget: u32) -> u32 {
+        // Invalidate compiled blocks when EE flushes I-cache (`CACHE` instruction / `FlushCache`).
+        if machine.ee.icache_invalidated {
+            machine.ee.icache_invalidated = false;
+            machine.dmac.ram_code_dirty = false;
+            self.blocks.clear();
+            self.l1_lut.fill(None);
+            self.code_cache.reset();
+        }
+
+        // Check pending EE INTC / DMAC hardware interrupts cleanly at block boundary.
+        machine.ee.check_interrupts(&machine.dmac, &machine.hw);
+
         let start_pc = machine.ee.pc & !3;
         let entry = self.lookup_or_compile(machine, start_pc);
 
@@ -349,7 +366,7 @@ impl NativeJit {
             fastmem_limit,
             next_pc: entry.end_pc,
             executed_insns: 0,
-            budget: budget.max(1),
+            budget: budget.clamp(1, 1024),
             fpr_ptr: machine.ee.fpr.as_mut_ptr(),
             hi_ptr: std::ptr::from_mut(&mut machine.ee.hi),
             lo_ptr: std::ptr::from_mut(&mut machine.ee.lo),
@@ -370,6 +387,7 @@ impl NativeJit {
 
         if native_insns > 0 {
             machine.ee.insns_executed += native_insns;
+            machine.ee.cop0[9] = machine.ee.cop0[9].wrapping_add(native_insns as u32);
             machine.hw.tick_timers(native_insns as u32);
             machine.iop.sync_ee_cycles(
                 native_insns,
@@ -380,6 +398,7 @@ impl NativeJit {
                 &mut machine.cdvd,
             );
             machine.scheduler.advance(native_insns);
+            machine.pump_events();
         }
 
         if entry.uses_native_next_pc {
@@ -435,7 +454,9 @@ impl NativeJit {
 
         match ir.exit {
             BlockExit::Fallthrough => {
+                uses_native_next_pc = true;
                 reg_cache.flush_all(&mut em);
+                em.store32_imm(Reg64::Rbx, 36, ir.end_pc);
             }
             BlockExit::SlowControlFlow => {
                 reg_cache.flush_all(&mut em);
@@ -465,11 +486,12 @@ impl NativeJit {
                 native_ops += 1;
 
                 // Direct native self-loop OR cross-block chaining inside W^X code cache!
-                if target_pc == start_pc {
+                if target_pc == start_pc && fallback_ops == 0 {
                     self.stats.self_chained_loops += 1;
                     em.cmp_ri32(Reg64::R15, 0);
                     em.jcc_to(Jcc::G, loop_body_pos);
                 } else if let Some(target_entry) = self.blocks.get(&target_pc)
+                    && !target_entry.ends_with_slow_cf
                     && predicted_base + em.pos() + 64 < self.code_cache.capacity_bytes()
                 {
                     self.stats.cross_block_chains += 1;
@@ -564,7 +586,7 @@ impl NativeJit {
                 native_ops += 1;
 
                 // Self-loop chaining on conditional backward branch (`bne/beq ... -> start_pc`)!
-                if taken_pc == start_pc {
+                if taken_pc == start_pc && fallback_ops == 0 {
                     self.stats.self_chained_loops += 1;
                     em.load32(Reg64::Rax, Reg64::Rbx, 36);
                     em.cmp_ri32(Reg64::Rax, start_pc);

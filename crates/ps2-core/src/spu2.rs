@@ -256,6 +256,24 @@ impl Spu2 {
         &mut self.ram
     }
 
+    /// Writes a DMA burst from IOP RAM into SPU2 Sound RAM starting at `core.transfer_addr`.
+    pub fn write_dma_word(&mut self, core_idx: usize, word: u32) {
+        let addr = (self.cores[core_idx & 1].transfer_addr as usize) & (SPU2_RAM_SIZE - 4);
+        self.ram[addr..addr + 4].copy_from_slice(&word.to_le_bytes());
+        self.cores[core_idx & 1].transfer_addr =
+            self.cores[core_idx & 1].transfer_addr.wrapping_add(4) & ((SPU2_RAM_SIZE as u32) - 1);
+    }
+
+    /// Reads a 32-bit DMA word from SPU2 Sound RAM starting at `core.transfer_addr`.
+    pub fn read_dma_word(&mut self, core_idx: usize) -> u32 {
+        let addr = (self.cores[core_idx & 1].transfer_addr as usize) & (SPU2_RAM_SIZE - 4);
+        let b = &self.ram[addr..addr + 4];
+        let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        self.cores[core_idx & 1].transfer_addr =
+            self.cores[core_idx & 1].transfer_addr.wrapping_add(4) & ((SPU2_RAM_SIZE as u32) - 1);
+        w
+    }
+
     pub fn active_voice_count(&self) -> usize {
         self.cores
             .iter()
@@ -285,7 +303,7 @@ impl Spu2 {
             0x19A => core.attr,
             0x1A8 => ((core.transfer_addr >> 17) & 0xFFFF) as u16,
             0x1AA => ((core.transfer_addr >> 1) & 0xFFFF) as u16,
-            0x344 => core.attr & 0x3F, // STATX ready
+            0x344 => (core.attr & 0x3F) | 0x0080, // STATX: DMA ready (DREQ bit 7)
             _ => 0,
         }
     }

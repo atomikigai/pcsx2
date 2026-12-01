@@ -105,7 +105,10 @@ pub struct CdvdController {
 
     pub rtc: Ps2Rtc,
     pub nvram: [u8; 1024],
-    config_block: [u8; 16],
+    config_rw: u8,
+    config_offset: u8,
+    config_num_blocks: u8,
+    config_block_idx: u8,
     config_open: bool,
 
     disc_bytes: Vec<u8>,
@@ -117,6 +120,7 @@ pub struct CdvdController {
     pub n_commands_exec: u64,
     pub s_commands_exec: u64,
     pub sectors_read: u64,
+    pub last_s_cmds: Vec<u8>,
 }
 
 impl Default for CdvdController {
@@ -140,7 +144,10 @@ impl CdvdController {
             disc_type: CdvdDiscType::NoDisc,
             rtc: Ps2Rtc::default(),
             nvram: [0u8; 1024],
-            config_block: [0u8; 16],
+            config_rw: 0,
+            config_offset: 0,
+            config_num_blocks: 0,
+            config_block_idx: 0,
             config_open: false,
             disc_bytes: Vec::new(),
             disc_sector_size: SECTOR_ISO,
@@ -150,6 +157,7 @@ impl CdvdController {
             n_commands_exec: 0,
             s_commands_exec: 0,
             sectors_read: 0,
+            last_s_cmds: Vec::new(),
         };
         ctrl.init_default_nvram();
         ctrl
@@ -157,12 +165,12 @@ impl CdvdController {
 
     fn init_default_nvram(&mut self) {
         self.nvram.fill(0);
-        // Valid OSDSYS language/timezone/video defaults (English, NTSC, 4:3, OSD initialized)
-        // Word 0x1E0..0x1EF (bytes 0x3C0..0x3DF): OSDSYS config area
+        // Standard PS2 NVRAM config1 (0x300..0x320): English, 4:3, OSD initialized (bit 7 of byte 0x312)
+        self.nvram[0x300] = 0x00;
+        self.nvram[0x301] = 0x01; // English
+        self.nvram[0x312] = 0x80; // Initialized flag (skip first-time setup wizard into 3D intro)
         self.nvram[0x3C0] = 0x00;
-        self.nvram[0x3C1] = 0x01; // English
-        self.nvram[0x3C2] = 0x00;
-        self.nvram[0x3C3] = 0x00;
+        self.nvram[0x3C1] = 0x01;
     }
 
     pub fn reset(&mut self) {
@@ -178,7 +186,12 @@ impl CdvdController {
         self.current_lba = 0;
         self.read_buffer.clear();
         self.irq_pending = false;
+        self.config_rw = 0;
+        self.config_offset = 0;
+        self.config_num_blocks = 0;
+        self.config_block_idx = 0;
         self.config_open = false;
+        self.last_s_cmds.clear();
     }
 
     /// Mounts a raw ISO9660 disc image for IOP CDVD N-command sector reads (`ReadCD`/`ReadDVD`).
@@ -347,74 +360,185 @@ impl CdvdController {
         }
     }
 
+    fn config_nvram_base(&self) -> Option<usize> {
+        let idx = self.config_block_idx as usize;
+        match self.config_offset {
+            0 if idx < 4 => Some(0x280 + idx * 16),
+            1 if idx < 2 => Some(0x300 + idx * 16),
+            2 if idx < 7 => Some(0x200 + idx * 16),
+            _ => None,
+        }
+    }
+
     fn execute_s_cmd(&mut self, cmd: u8) {
         self.s_commands_exec += 1;
+        if self.last_s_cmds.len() < 64 {
+            self.last_s_cmds.push(cmd);
+        }
         self.s_result.clear();
         let params: Vec<u8> = self.s_params.drain(..).collect();
 
         match cmd {
-            // SubCmd: 0x00 = GetMechaConVersion
+            // CdReadSubQ (0:11)
+            0x02 => self.s_result.extend([0u8; 11]),
+            // MechaCon subcommands
             0x03 => {
                 let sub = params.first().copied().unwrap_or(0);
-                if sub == 0x00 {
-                    self.s_result.extend([0x03, 0x06, 0x02, 0x00]);
-                } else {
-                    self.s_result.push_back(0x00);
+                match sub {
+                    // GetMechaConVersion (1:4): v6.02 (PS2 Slim SCPH-70004 compatible)
+                    0x00 => self.s_result.extend([0x03, 0x06, 0x02, 0x00]),
+                    // TrayCheck (1:2)
+                    0x30 => self.s_result.extend([self.status, 0x00]),
+                    // WriteConsoleID (9:1)
+                    0x44 => self.s_result.push_back(0x00),
+                    // ReadConsoleID (1:9)
+                    0x45 => self
+                        .s_result
+                        .extend([0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]),
+                    // ReadTemp (1:3)
+                    0xEF => self.s_result.extend([0x00, 0x0F, 0x05]),
+                    // ReadRenewalDate (1:6)
+                    0xFD => self.s_result.extend([0x00, 0x04, 0x12, 0x10, 0x01, 0x30]),
+                    _ => self.s_result.push_back(0x00),
                 }
             }
-            // PowerOff / Status
-            0x05 => self.s_result.push_back(0x00),
-            // ReadClock (RTC)
+            // CdTrayReqState (0:1) / CdTrayCtrl (1:1)
+            0x05 | 0x06 => {
+                self.sticky_status = 0;
+                self.s_result.push_back(0x00);
+            }
+            // ReadClock (RTC, 0:8)
             0x08 => self.s_result.extend(self.rtc.to_scmd_bytes()),
-            // WriteClock (RTC)
+            // WriteClock (RTC, 7:1)
             0x09 => {
                 self.rtc.from_scmd_params(&params);
                 self.s_result.push_back(0x00);
             }
-            // ReadNvm (2-byte BE word address → [0x00, hi, lo])
-            0x12 => {
+            // sceCdReadNVM (2:3) — 2-byte BE word address → [0x00, hi, lo] (byte-swapped LE word)
+            0x0A => {
                 let word_addr = if params.len() >= 2 {
                     u16::from_be_bytes([params[0], params[1]]) as usize
                 } else {
                     0
                 };
-                let byte_off = (word_addr * 2) & 0x3FE;
-                self.s_result
-                    .extend([0x00, self.nvram[byte_off], self.nvram[byte_off + 1]]);
-            }
-            // WriteNvm (2-byte BE word addr + 2-byte BE value)
-            0x13 => {
-                if params.len() >= 4 {
-                    let word_addr = u16::from_be_bytes([params[0], params[1]]) as usize;
-                    let byte_off = (word_addr * 2) & 0x3FE;
-                    self.nvram[byte_off] = params[2];
-                    self.nvram[byte_off + 1] = params[3];
+                if word_addr < 512 {
+                    let off = word_addr * 2;
+                    self.s_result
+                        .extend([0x00, self.nvram[off + 1], self.nvram[off]]);
+                } else {
+                    self.s_result.push_back(0xFF);
                 }
-                self.s_result.push_back(0x00);
             }
-            // ForbidDVD
+            // sceCdWriteNVM (4:1)
+            0x0B => {
+                let word_addr = if params.len() >= 4 {
+                    u16::from_be_bytes([params[0], params[1]]) as usize
+                } else {
+                    512
+                };
+                if word_addr < 512 {
+                    let off = word_addr * 2;
+                    self.nvram[off] = params[3];
+                    self.nvram[off + 1] = params[2];
+                    self.s_result.push_back(0x00);
+                } else {
+                    self.s_result.push_back(0xFF);
+                }
+            }
+            // sceCdReadILinkId (0:9)
+            0x12 => self
+                .s_result
+                .extend([0x00, 0x00, 0xAC, 0xFF, 0xFF, 0xFF, 0xFF, 0xB9, 0x86]),
+            // sceCdWriteILinkId / CdCtrlAudioDigitalOut / AutoAdjustCtrl
+            0x13 | 0x14 | 0x16 => self.s_result.push_back(0x00),
+            // sceCdForbidDVDP (0:1)
             0x15 => self.s_result.push_back(0x05),
-            // ReadModel
-            0x1E => self.s_result.extend([0x00, 0x00, 0x00]),
-            // OpenConfig (OSDSYS)
+            // CdReadModelNumber (1:9)
+            0x17 => {
+                let off = params.first().copied().unwrap_or(0);
+                let model = b"SCPH-70004\0\0\0\0\0\0";
+                let start = if off == 8 { 8 } else { 0 };
+                self.s_result.push_back(0x00);
+                self.s_result.extend(&model[start..start + 8]);
+            }
+            // CdWriteModelNumber (9:1)
+            0x18 => self.s_result.push_back(0x00),
+            // sceCdBootCertify (4:1) -> 1 = OK
+            0x1A => self.s_result.push_back(0x01),
+            // sceCdCancelPOffRdy / sceCdBlueLEDCtl
+            0x1B | 0x1C => self.s_result.push_back(0x00),
+            // sceRemote2Read (0:5)
+            0x1E => self.s_result.extend([0x00, 0x14, 0x00, 0x00, 0x00]),
+            // sceRemote2_6 (0:3)
+            0x20 => self.s_result.extend([0x00, 0x01, 0x00]),
+            // sceCdReadWakeUpTime (0:10)
+            0x22 => self.s_result.extend([0u8; 10]),
+            // sceCdRCBypassCtrl / sceCdNoticeGameStart / sceCdSetMediumRemoval
+            0x24 | 0x29 | 0x31 => self.s_result.push_back(0x00),
+            // sceCdGetMediumRemoval (0:2)
+            0x32 => self.s_result.extend([0x00, 0x00]),
+            // __sceCdReadRegionParams (0:15)
+            0x36 => {
+                self.s_result.extend([
+                    0x00, 0x08, 0x00, b'E', b'E', b'e', b'n', b'g', b'C', b'E', 0x00, 0x00, 0x00,
+                    0x00, 0x00,
+                ]);
+            }
+            // sceCdReadMAC (0:9)
+            0x37 => self
+                .s_result
+                .extend([0x00, 0x00, 0x04, 0x1F, 0x12, 0x34, 0x56, 0x00, 0x00]),
+            // sceCdWriteMAC / WriteRegionParams
+            0x38 | 0x3E => self.s_result.push_back(0x00),
+            // CdOpenConfig (3:1)
             0x40 => {
+                self.config_rw = params.first().copied().unwrap_or(0);
+                self.config_offset = params.get(1).copied().unwrap_or(0);
+                self.config_num_blocks = params.get(2).copied().unwrap_or(0);
+                self.config_block_idx = 0;
                 self.config_open = true;
                 self.s_result.push_back(0x00);
             }
-            // ReadConfig (16-byte block)
-            0x41 => self.s_result.extend(self.config_block),
-            // WriteConfig (16-byte block)
+            // CdReadConfig (0:16)
+            0x41 => {
+                let mut block = [0u8; 16];
+                if self.config_rw != 0 {
+                    block[0] = 0x80;
+                } else if self.config_block_idx < self.config_num_blocks {
+                    if let Some(base) = self.config_nvram_base() {
+                        block.copy_from_slice(&self.nvram[base..base + 16]);
+                    }
+                    self.config_block_idx = self.config_block_idx.saturating_add(1);
+                }
+                self.s_result.extend(block);
+            }
+            // CdWriteConfig (16:1)
             0x42 => {
-                for (i, &b) in params.iter().take(16).enumerate() {
-                    self.config_block[i] = b;
+                if self.config_rw == 1 && self.config_block_idx < self.config_num_blocks {
+                    if let Some(base) = self.config_nvram_base() {
+                        for (i, &b) in params.iter().take(16).enumerate() {
+                            self.nvram[base + i] = b;
+                        }
+                    }
+                    self.config_block_idx = self.config_block_idx.saturating_add(1);
                 }
                 self.s_result.push_back(0x00);
             }
-            // CloseConfig
+            // CdCloseConfig (0:1)
             0x43 => {
+                self.config_rw = 0;
+                self.config_offset = 0;
+                self.config_num_blocks = 0;
+                self.config_block_idx = 0;
                 self.config_open = false;
                 self.s_result.push_back(0x00);
             }
+            // secrman mechacon auth 0x80..0x85
+            0x80..=0x83 => self.s_result.push_back(0x00),
+            0x84 => self.s_result.extend([
+                0x00, 0x21, 0xDC, 0x31, 0x96, 0xCE, 0x72, 0xE0, 0xC8, 0x69, 0xDA, 0x34, 0x9B,
+            ]),
+            0x85 => self.s_result.extend([0u8; 13]),
             _ => self.s_result.push_back(0x00),
         }
     }

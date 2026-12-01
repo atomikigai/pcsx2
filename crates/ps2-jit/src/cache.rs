@@ -183,7 +183,9 @@ impl BlockCache {
         let ir_insns = (guest_insns as u64).saturating_sub(interpreted_insns);
         if ir_insns > 0 {
             machine.ee.insns_executed += ir_insns;
+            machine.ee.cop0[9] = machine.ee.cop0[9].wrapping_add(ir_insns as u32);
             machine.scheduler.advance(ir_insns);
+            machine.pump_events();
         }
         if !ends_with_control_flow {
             machine.ee.pc = end_pc;
@@ -555,6 +557,10 @@ fn eval_ir_op(machine: &mut Ps2Machine, op: IrOp, interpreted_insns: &mut u64) {
             machine.ee.pc = pc;
             machine.step();
             *interpreted_insns += 1;
+            if machine.ee.delay_slot_target.is_some() {
+                machine.step();
+                *interpreted_insns += 1;
+            }
         }
     }
 }
