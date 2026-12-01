@@ -170,6 +170,8 @@ pub struct IopCpu {
     pub insns_executed: u64,
     pub dma_transfers: u64,
     pub irqs_delivered: u64,
+    /// Captured IOP BIOS boot milestone codes written to `POST2` (`0x1F80_2070`).
+    pub post_codes: Vec<u8>,
     pub(crate) cycle_accum: u64,
 }
 
@@ -208,6 +210,7 @@ impl IopCpu {
             insns_executed: 0,
             dma_transfers: 0,
             irqs_delivered: 0,
+            post_codes: Vec::new(),
             cycle_accum: 0,
         };
         cpu.reset();
@@ -242,6 +245,7 @@ impl IopCpu {
         self.insns_executed = 0;
         self.dma_transfers = 0;
         self.irqs_delivered = 0;
+        self.post_codes.clear();
         self.cycle_accum = 0;
     }
 
@@ -291,7 +295,12 @@ impl IopCpu {
         }
     }
 
-    fn tick_timers(&mut self, iop_cycles: u32) {
+    #[inline]
+    pub const fn irq_ready(&self) -> bool {
+        self.i_ctrl != 0 && (self.i_stat & self.i_mask) != 0 && (self.cop0[12] & 1) != 0
+    }
+
+    pub fn tick_timers(&mut self, iop_cycles: u32) {
         const TIMER_IRQS: [u32; 6] = [
             iop_irq::TIMER0,
             iop_irq::TIMER1,
@@ -659,6 +668,8 @@ impl IopCpu {
             self.scratchpad[(paddr - 0x1F80_0000) as usize]
         } else if (0x1F40_2000..=0x1F40_201F).contains(&paddr) {
             cdvd.read8(paddr - 0x1F40_2000)
+        } else if paddr == 0x1F80_2070 {
+            self.post_codes.last().copied().unwrap_or(0)
         } else if (0x1F80_8200..=0x1F80_8283).contains(&paddr) {
             sio2.read8(paddr - 0x1F80_8200)
         } else {
@@ -713,6 +724,8 @@ impl IopCpu {
             sif.iop_read32((paddr - 0x1D00_0000) as usize)
         } else if (0x1F40_2000..=0x1F40_201F).contains(&paddr) {
             cdvd.read8(paddr - 0x1F40_2000) as u32
+        } else if paddr == 0x1F80_2070 {
+            self.post_codes.last().copied().unwrap_or(0) as u32
         } else if (0x1F80_8200..=0x1F80_8283).contains(&paddr) {
             sio2.read32(paddr - 0x1F80_8200)
         } else if (0x1F90_0000..0x1F90_0800).contains(&paddr) {
@@ -765,6 +778,10 @@ impl IopCpu {
         } else if (0x1F40_2000..=0x1F40_201F).contains(&paddr) {
             if cdvd.write8(paddr - 0x1F40_2000, val) {
                 self.raise_irq(iop_irq::CDVD);
+            }
+        } else if paddr == 0x1F80_2070 {
+            if self.post_codes.len() < 256 {
+                self.post_codes.push(val);
             }
         } else if (0x1F80_8200..=0x1F80_8283).contains(&paddr) {
             sio2.write8(paddr - 0x1F80_8200, val);
@@ -825,6 +842,10 @@ impl IopCpu {
         } else if (0x1F40_2000..=0x1F40_201F).contains(&paddr) {
             if cdvd.write8(paddr - 0x1F40_2000, val as u8) {
                 self.raise_irq(iop_irq::CDVD);
+            }
+        } else if paddr == 0x1F80_2070 {
+            if self.post_codes.len() < 256 {
+                self.post_codes.push(val as u8);
             }
         } else if (0x1F80_8200..=0x1F80_8283).contains(&paddr) {
             sio2.write32(paddr - 0x1F80_8200, val);

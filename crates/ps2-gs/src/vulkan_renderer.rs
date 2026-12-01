@@ -118,6 +118,7 @@ pub struct VulkanGsRenderer {
     tex_mem: vk::DeviceMemory,
     tex_view: vk::ImageView,
     tex_sampler: vk::Sampler,
+    tex_sampler_linear: vk::Sampler,
     tex_staging_buf: vk::Buffer,
     tex_staging_mem: vk::DeviceMemory,
     tex_staging_mapped: *mut u8,
@@ -128,6 +129,7 @@ pub struct VulkanGsRenderer {
     desc_set_layout: vk::DescriptorSetLayout,
     desc_pool: vk::DescriptorPool,
     desc_set: vk::DescriptorSet,
+    desc_set_linear: vk::DescriptorSet,
     render_pass: vk::RenderPass,
     framebuffer: vk::Framebuffer,
     pipeline_layout: vk::PipelineLayout,
@@ -285,7 +287,15 @@ impl VulkanGsRenderer {
             .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
         let tex_sampler = unsafe { device.create_sampler(&sampler_info, None) }
-            .map_err(|e| format!("vkCreateSampler: {e}"))?;
+            .map_err(|e| format!("vkCreateSampler(nearest): {e}"))?;
+        let linear_sampler_info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::LINEAR)
+            .min_filter(vk::Filter::LINEAR)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
+        let tex_sampler_linear = unsafe { device.create_sampler(&linear_sampler_info, None) }
+            .map_err(|e| format!("vkCreateSampler(linear): {e}"))?;
         let (tex_staging_buf, tex_staging_mem, tex_staging_mapped, tex_stg_bytes) =
             create_host_buffer(
                 &device,
@@ -308,35 +318,49 @@ impl VulkanGsRenderer {
         .map_err(|e| format!("vkCreateDescriptorSetLayout: {e}"))?;
         let pool_sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: 1,
+            descriptor_count: 2,
         }];
         let desc_pool = unsafe {
             device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(1)
+                    .max_sets(2)
                     .pool_sizes(&pool_sizes),
                 None,
             )
         }
         .map_err(|e| format!("vkCreateDescriptorPool: {e}"))?;
         let layouts = [desc_set_layout];
-        let desc_set = unsafe {
+        let alloc_layouts = [desc_set_layout, desc_set_layout];
+        let desc_sets = unsafe {
             device.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(desc_pool)
-                    .set_layouts(&layouts),
+                    .set_layouts(&alloc_layouts),
             )
         }
-        .map_err(|e| format!("vkAllocateDescriptorSets: {e}"))?[0];
-        let img_desc = [vk::DescriptorImageInfo::default()
+        .map_err(|e| format!("vkAllocateDescriptorSets: {e}"))?;
+        let desc_set = desc_sets[0];
+        let desc_set_linear = desc_sets[1];
+        let img_desc_nearest = [vk::DescriptorImageInfo::default()
             .sampler(tex_sampler)
             .image_view(tex_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        let write_desc = [vk::WriteDescriptorSet::default()
-            .dst_set(desc_set)
-            .dst_binding(0)
-            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .image_info(&img_desc)];
+        let img_desc_linear = [vk::DescriptorImageInfo::default()
+            .sampler(tex_sampler_linear)
+            .image_view(tex_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let write_desc = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(desc_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&img_desc_nearest),
+            vk::WriteDescriptorSet::default()
+                .dst_set(desc_set_linear)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&img_desc_linear),
+        ];
         unsafe {
             device.update_descriptor_sets(&write_desc, &[]);
         }
@@ -579,6 +603,7 @@ impl VulkanGsRenderer {
             tex_mem,
             tex_view,
             tex_sampler,
+            tex_sampler_linear,
             tex_staging_buf,
             tex_staging_mem,
             tex_staging_mapped,
@@ -587,6 +612,7 @@ impl VulkanGsRenderer {
             desc_set_layout,
             desc_pool,
             desc_set,
+            desc_set_linear,
             render_pass,
             framebuffer,
             pipeline_layout,
@@ -864,6 +890,7 @@ impl VulkanGsRenderer {
 
         struct ScissorBatch {
             scissor: vk::Rect2D,
+            linear_filter: bool,
             first_vertex: u32,
             vertex_count: u32,
         }
@@ -1000,13 +1027,16 @@ impl VulkanGsRenderer {
             let emitted = (vert_count as u32) - batch_start;
             if emitted > 0 {
                 let sc = to_scissor_rect(dc.scissor);
+                let linear = dc.textured && dc.tex1.mmag_linear;
                 if let Some(last) = batches.last_mut()
                     && last.scissor == sc
+                    && last.linear_filter == linear
                 {
                     last.vertex_count += emitted;
                 } else {
                     batches.push(ScissorBatch {
                         scissor: sc,
+                        linear_filter: linear,
                         first_vertex: batch_start,
                         vertex_count: emitted,
                     });
@@ -1088,6 +1118,19 @@ impl VulkanGsRenderer {
                 self.device
                     .cmd_bind_vertex_buffers(self.cmd_buf, 0, &[self.vbuf], &[0]);
                 for batch in &batches {
+                    let ds = if batch.linear_filter {
+                        self.desc_set_linear
+                    } else {
+                        self.desc_set
+                    };
+                    self.device.cmd_bind_descriptor_sets(
+                        self.cmd_buf,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.pipeline_layout,
+                        0,
+                        &[ds],
+                        &[],
+                    );
                     self.device
                         .cmd_set_scissor(self.cmd_buf, 0, &[batch.scissor]);
                     self.device.cmd_draw(
@@ -1288,6 +1331,7 @@ impl Drop for VulkanGsRenderer {
             self.device.unmap_memory(self.tex_staging_mem);
             self.device.destroy_buffer(self.tex_staging_buf, None);
             self.device.free_memory(self.tex_staging_mem, None);
+            self.device.destroy_sampler(self.tex_sampler_linear, None);
             self.device.destroy_sampler(self.tex_sampler, None);
             self.device.destroy_image_view(self.tex_view, None);
             self.device.destroy_image(self.tex_image, None);

@@ -268,6 +268,50 @@ fn eval_ir_op(machine: &mut Ps2Machine, op: IrOp, interpreted_insns: &mut u64) {
                 .wrapping_shl((shamt as u32) + 32);
             machine.ee.set_gpr_u64(dst as usize, v);
         }
+        IrOp::DAddI64 { dst, src, imm } => {
+            let v = machine
+                .ee
+                .gpr_u64(src as usize)
+                .wrapping_add((imm as i64) as u64);
+            machine.ee.set_gpr_u64(dst as usize, v);
+        }
+        IrOp::DShl { dst, src, shamt } => {
+            let v = machine.ee.gpr_u64(src as usize).wrapping_shl(shamt as u32);
+            machine.ee.set_gpr_u64(dst as usize, v);
+        }
+        IrOp::DShr { dst, src, shamt } => {
+            let v = machine.ee.gpr_u64(src as usize).wrapping_shr(shamt as u32);
+            machine.ee.set_gpr_u64(dst as usize, v);
+        }
+        IrOp::DSar { dst, src, shamt } => {
+            let v = machine.ee.gpr_i64(src as usize).wrapping_shr(shamt as u32) as u64;
+            machine.ee.set_gpr_u64(dst as usize, v);
+        }
+        IrOp::Div { lhs, rhs } => {
+            let num = machine.ee.gpr_i32(lhs as usize);
+            let den = machine.ee.gpr_i32(rhs as usize);
+            if den == 0 {
+                machine.ee.lo = if num >= 0 { u64::MAX } else { 1 };
+                machine.ee.hi = num as i64 as u64;
+            } else if num == i32::MIN && den == -1 {
+                machine.ee.lo = i32::MIN as i64 as u64;
+                machine.ee.hi = 0;
+            } else {
+                machine.ee.lo = (num / den) as i64 as u64;
+                machine.ee.hi = (num % den) as i64 as u64;
+            }
+        }
+        IrOp::Divu { lhs, rhs } => {
+            let num = machine.ee.gpr_u32(lhs as usize);
+            let den = machine.ee.gpr_u32(rhs as usize);
+            if let Some(q) = num.checked_div(den) {
+                machine.ee.lo = (q as i32) as i64 as u64;
+                machine.ee.hi = ((num % den) as i32) as i64 as u64;
+            } else {
+                machine.ee.lo = u64::MAX;
+                machine.ee.hi = (num as i32) as i64 as u64;
+            }
+        }
         IrOp::Paddw { dst, lhs, rhs } => {
             let a = machine.ee.gpr[lhs as usize].to_le_bytes();
             let b = machine.ee.gpr[rhs as usize].to_le_bytes();
@@ -502,6 +546,7 @@ fn eval_ir_op(machine: &mut Ps2Machine, op: IrOp, interpreted_insns: &mut u64) {
         | IrOp::Lbu { pc, .. }
         | IrOp::Lh { pc, .. }
         | IrOp::Lhu { pc, .. }
+        | IrOp::Lwu { pc, .. }
         | IrOp::Sb { pc, .. }
         | IrOp::Sh { pc, .. }
         | IrOp::Lwc1 { pc, .. }

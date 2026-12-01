@@ -129,12 +129,31 @@ pub struct EeHw {
     rdram_sdevid: u32,
     pub gif_ctrl: u32,
     pub gif_mode: u32,
+    /// Captured EE BIOS/SDK serial console output (`0x1000_F180` `KPUTCHAR`).
+    pub ee_stdout: String,
+    /// Captured EE BIOS boot progress codes (`0x1000_F130` POST).
+    pub ee_post_codes: Vec<u8>,
 }
 
 impl EeHw {
     pub fn reset(&mut self) {
         *self = Self::default();
         self.sif.reset();
+    }
+
+    pub fn write8(&mut self, offset: usize, val: u8) {
+        match offset {
+            0xF130 if self.ee_post_codes.len() < 256 => {
+                self.ee_post_codes.push(val);
+            }
+            0xF180
+                if self.ee_stdout.len() < 4096
+                    && (val.is_ascii_graphic() || matches!(val, b' ' | b'\n' | b'\r' | b'\t')) =>
+            {
+                self.ee_stdout.push(val as char);
+            }
+            _ => {}
+        }
     }
 
     pub fn tick_timers(&mut self, ee_cycles: u32) {
@@ -207,6 +226,7 @@ impl EeHw {
             0x3010 => self.gif_mode = val,
             0xF000 => self.intc.write_stat(val),
             0xF010 => self.intc.write_mask(val),
+            0xF130 | 0xF180 => self.write8(offset, val as u8),
             0xF200..=0xF260 => self.sif.ee_write32(offset - 0xF200, val),
             0xF430 => {
                 if ((val >> 16) & 0xFFF) == 0x21 {

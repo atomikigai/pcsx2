@@ -93,6 +93,14 @@ enum Command {
     },
     /// Probe host CPU SIMD extensions and native Vulkan (`ash`) devices.
     HardwareInfo,
+    /// Boot-probe a PS2 BIOS ROM, ELF, or ISO image and report POST2/stdout/JIT/HW telemetry.
+    BootProbe {
+        /// Optional path to a PS2 BIOS ROM, ELF32, or ISO9660 image (defaults to built-in demo ELF).
+        file: Option<PathBuf>,
+        /// Maximum EE cycles to execute during the boot probe.
+        #[arg(long, default_value_t = 500_000)]
+        cycles: u64,
+    },
 }
 
 fn load_machine_and_report(file: Option<&PathBuf>) -> Result<(Ps2Machine, AnalysisReport), String> {
@@ -489,6 +497,71 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     dev.vram_mib,
                     dev.graphics_queues,
                     dev.compute_queues
+                );
+            }
+        }
+        Command::BootProbe { file, cycles } => {
+            let (mut machine, report) = load_machine_and_report(file.as_ref())?;
+            let t0 = Instant::now();
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+            let jit_report = {
+                let mut jit = NativeJit::new(4 * 1024 * 1024)?;
+                let mut ran = 0u64;
+                while ran < cycles && !machine.ee.halted {
+                    let step = jit.execute_block(&mut machine) as u64;
+                    if step == 0 {
+                        break;
+                    }
+                    ran += step;
+                }
+                Some(jit.stats)
+            };
+            #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+            let jit_report: Option<()> = {
+                machine.run_cycles(cycles);
+                None
+            };
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            println!("=== PS2 Boot Probe ===");
+            println!(
+                "Elapsed: {elapsed_ms:.2} ms · EE PC=0x{:08X} · EE insns={} · IOP PC=0x{:08X} · IOP insns={}",
+                machine.ee.pc,
+                machine.ee.insns_executed,
+                machine.iop.pc,
+                machine.iop.insns_executed
+            );
+            println!(
+                "HW: syscalls={} · dma={} ({} qw) · gs_draws={} · intc_stat=0x{:08X} · iop_post={:?} · ee_post={:?}",
+                machine.syscall_log().len(),
+                machine.dmac.total_transfers,
+                machine.dmac.total_qwords,
+                machine.gs.stats.draw_calls,
+                machine.hw.intc.stat,
+                machine.iop.post_codes,
+                machine.hw.ee_post_codes,
+            );
+            if !machine.hw.ee_stdout.is_empty() {
+                println!("EE stdout: {:?}", machine.hw.ee_stdout);
+            }
+            if let Some(bios) = &report.bios_info {
+                println!(
+                    "BIOS: {} ({}) · ROMDIR modules: {}",
+                    bios.version_str,
+                    bios.region,
+                    bios.modules.len()
+                );
+            }
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+            if let Some(st) = jit_report {
+                let total_ops = (st.native_ops_emitted + st.fallback_ops_emitted).max(1);
+                let pct = (st.native_ops_emitted as f64) * 100.0 / (total_ops as f64);
+                println!(
+                    "EE Native JIT: blocks={} · native={}/{} ({pct:.1}%) · self_loops={} · cache_hits={}",
+                    st.blocks_compiled,
+                    st.native_ops_emitted,
+                    total_ops,
+                    st.self_chained_loops,
+                    st.cache_hits
                 );
             }
         }

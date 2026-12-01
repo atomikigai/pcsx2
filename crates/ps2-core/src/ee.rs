@@ -1351,11 +1351,15 @@ impl EeCpu {
         val: u8,
         mem: &mut MemoryMap,
         _dmac: &mut Dmac,
-        _hw: &mut EeHw,
+        hw: &mut EeHw,
         _gs: &mut GsState,
     ) {
         let resolved = self.translate_vaddr(addr, true);
-        mem.write_u8_raw(resolved, val);
+        if resolved.region == MemRegion::EeIo {
+            hw.write8(resolved.offset, val);
+        } else {
+            mem.write_u8_raw(resolved, val);
+        }
     }
 
     fn bus_write16(

@@ -2344,3 +2344,263 @@ fn native_x86_64_jit_cop1_madd_cvt_cmp_and_self_chained_bc1t_loop_parity() {
     assert_eq!(m_native.ee.gpr_u32(13), 99); // post-loop marker
     assert_eq!(m_native.ee.fpr[1], 20.0);
 }
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn native_x86_64_ee_jit_64bit_shifts_daddiu_lwu_and_div_divu_parity() {
+    use ps2_jit::{BlockCache, NativeJit};
+
+    let r_type = |rs: u32, rt: u32, rd: u32, sa: u32, funct: u32| -> u32 {
+        (rs << 21) | (rt << 16) | (rd << 11) | (sa << 6) | funct
+    };
+    let i_type = |op: u32, rs: u32, rt: u32, imm: i16| -> u32 {
+        (op << 26) | (rs << 21) | (rt << 16) | ((imm as u16) as u32)
+    };
+
+    let program: &[u32] = &[
+        i_type(0x0F, 0, 8, 0x0020), // lui $t0, 0x0020
+        i_type(0x19, 0, 9, -100),   // daddiu $t1, $zero, -100 (64-bit!)
+        i_type(0x09, 0, 10, 7),     // addiu $t2, $zero, 7
+        // 64-bit shifts: DSLL, DSRL, DSRA, DSLL32, DSRL32, DSRA32
+        r_type(0, 10, 11, 4, 0x38), // dsll   $t3, $t2, 4   (= 112)
+        r_type(0, 11, 12, 2, 0x3A), // dsrl   $t4, $t3, 2   (= 28)
+        r_type(0, 9, 13, 2, 0x3B),  // dsra   $t5, $t1, 2   (= -25)
+        r_type(0, 10, 14, 1, 0x3C), // dsll32 $t6, $t2, 1   (= 7 << 33)
+        r_type(0, 14, 15, 1, 0x3E), // dsrl32 $t7, $t6, 1   (= 7)
+        r_type(0, 9, 16, 0, 0x3F),  // dsra32 $s0, $t1, 0   (= -1)
+        // Fastmem LWU (zero-extended 32-bit load of 0xDEAD_BEEF)
+        i_type(0x27, 8, 17, 0), // lwu $s1, 0($t0) -> 0x0000_0000_DEAD_BEEF
+        // DIV normal: -100 / 7 -> lo = -14, hi = -2
+        r_type(9, 10, 0, 0, 0x1A), // div $t1, $t2
+        r_type(0, 0, 18, 0, 0x12), // mflo $s2 (-14)
+        r_type(0, 0, 19, 0, 0x10), // mfhi $s3 (-2)
+        // DIV by zero (positive num): 7 / 0 -> lo = -1, hi = 7
+        r_type(10, 0, 0, 0, 0x1A), // div $t2, $zero
+        r_type(0, 0, 20, 0, 0x12), // mflo $s4 (-1)
+        r_type(0, 0, 21, 0, 0x10), // mfhi $s5 (7)
+        // DIV overflow: i32::MIN / -1 -> lo = sign_ext(i32::MIN), hi = 0
+        i_type(0x0F, 0, 22, 0x8000u16 as i16), // $s6 = 0xFFFF_FFFF_8000_0000 (i32::MIN)
+        i_type(0x09, 0, 23, -1),               // $s7 = -1
+        r_type(22, 23, 0, 0, 0x1A),            // div $s6, $s7
+        r_type(0, 0, 24, 0, 0x12),             // mflo $t8
+        r_type(0, 0, 25, 0, 0x10),             // mfhi $t9 (0)
+        // DIVU normal: 0xDEAD_BEEF / 7
+        r_type(17, 10, 0, 0, 0x1B), // divu $s1, $t2
+        r_type(0, 0, 2, 0, 0x12),   // mflo $v0
+        r_type(0, 0, 3, 0, 0x10),   // mfhi $v1
+    ];
+
+    let setup = || -> Ps2Machine {
+        let mut m = Ps2Machine::new();
+        let base = 0x0010_0000usize;
+        for (i, &w) in program.iter().enumerate() {
+            m.mem.ram_mut()[base + i * 4..base + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        m.mem.ram_mut()[0x0020_0000..0x0020_0004].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        m.ee.reset_for_elf(base as u32);
+        m
+    };
+
+    let mut m_interp = setup();
+    for _ in 0..program.len() {
+        m_interp.step();
+    }
+    let mut m_ir = setup();
+    let mut ir = BlockCache::new();
+    ir.execute_block(&mut m_ir);
+    let mut m_native = setup();
+    let mut native = NativeJit::new(256 * 1024).expect("NativeJit");
+    native.execute_block(&mut m_native);
+
+    assert_eq!(
+        native.stats.fallback_ops_emitted, 0,
+        "all M10 64-bit shifts, DADDIU, LWU, and DIV/DIVU ops must compile natively with 0 fallbacks!"
+    );
+    assert_eq!(m_native.ee.gpr, m_interp.ee.gpr);
+    assert_eq!(m_native.ee.hi, m_interp.ee.hi);
+    assert_eq!(m_native.ee.lo, m_interp.ee.lo);
+    assert_eq!(m_ir.ee.gpr, m_interp.ee.gpr);
+    assert_eq!(m_native.ee.gpr_u64(17), 0x0000_0000_DEAD_BEEF); // LWU zero-extended!
+    assert_eq!(m_native.ee.gpr_i64(18), -14);
+    assert_eq!(m_native.ee.gpr_i64(19), -2);
+    assert_eq!(m_native.ee.gpr_u64(20), u64::MAX);
+    assert_eq!(m_native.ee.gpr_u64(21), 7);
+    assert_eq!(m_native.ee.gpr_i32(24), i32::MIN);
+    assert_eq!(m_native.ee.gpr_u64(25), 0);
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn native_x86_64_iop_r3000a_dynarec_fastmem_self_loop_and_mmio_post2_parity() {
+    use ps2_jit::IopNativeJit;
+
+    let i_type = |op: u32, rs: u32, rt: u32, imm: i16| -> u32 {
+        (op << 26) | (rs << 21) | (rt << 16) | ((imm as u16) as u32)
+    };
+    let r_type = |rs: u32, rt: u32, rd: u32, sa: u32, funct: u32| -> u32 {
+        (rs << 21) | (rt << 16) | (rd << 11) | (sa << 6) | funct
+    };
+
+    // IOP R3000A program @ 0x0000_1000:
+    //   - Writes POST2 codes 0x01 and 0x02 to MMIO 0x1F80_2070 (tests slow-path MMIO fallback!)
+    //   - Loops 16 times summing i*3 into $s0 and storing bytes/words to IOP RAM @ 0x0001_0000 (self-chained!)
+    let prog: &[u32] = &[
+        i_type(0x0F, 0, 8, 0x1F80),  // lui  $t0, 0x1F80
+        i_type(0x09, 0, 9, 0x01),    // $t1 = 0x01
+        i_type(0x28, 8, 9, 0x2070),  // sb   $t1, 0x2070($t0) -> IOP POST2 = 0x01
+        i_type(0x09, 0, 9, 0x02),    // $t1 = 0x02
+        i_type(0x28, 8, 9, 0x2070),  // sb   $t1, 0x2070($t0) -> IOP POST2 = 0x02
+        i_type(0x0F, 0, 10, 0x0001), // $t2 = 0x0001_0000 (IOP RAM buffer)
+        i_type(0x09, 0, 11, 16),     // $t3 = counter 16
+        i_type(0x09, 0, 16, 0),      // $s0 = accumulator 0
+        // Self-chained loop @ index 8 (0x0000_1020):
+        r_type(16, 11, 16, 0, 0x21), // addu $s0, $s0, $t3
+        i_type(0x28, 10, 11, 0),     // sb   $t3, 0($t2)
+        i_type(0x09, 10, 10, 1),     // addiu $t2, $t2, 1
+        i_type(0x09, 11, 11, -1),    // addiu $t3, $t3, -1
+        i_type(0x05, 11, 0, -5),     // bne  $t3, $zero, -5 (back to addu!)
+        0x0000_0000,                 // nop delay slot
+        // Post-loop verify load via LBU & SW @ index 14 (0x0000_1038):
+        i_type(0x0F, 0, 12, 0x0001), // $t4 = 0x0001_0000
+        i_type(0x24, 12, 17, 0),     // lbu  $s1, 0($t4) (= 16)
+        i_type(0x2B, 12, 16, 0x40),  // sw   $s0, 0x40($t4) (= 136)
+    ];
+
+    let setup = || -> Ps2Machine {
+        let mut m = Ps2Machine::new();
+        let base = 0x0000_1000usize;
+        for (i, &w) in prog.iter().enumerate() {
+            m.mem.iop_ram_mut()[base + i * 4..base + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        m.iop.enabled = true;
+        m.iop.pc = base as u32;
+        m
+    };
+
+    let end_pc = 0x0000_1000u32 + (prog.len() as u32) * 4;
+
+    let mut m_interp = setup();
+    while m_interp.iop.pc < end_pc {
+        m_interp.iop.step(
+            &mut m_interp.mem,
+            &mut m_interp.hw.sif,
+            &mut m_interp.spu2,
+            &mut m_interp.sio2,
+            &mut m_interp.cdvd,
+        );
+    }
+
+    let mut m_jit = setup();
+    let mut iop_jit = IopNativeJit::new(256 * 1024).expect("IopNativeJit");
+    while m_jit.iop.pc < end_pc {
+        iop_jit.execute_block(&mut m_jit, 256);
+    }
+
+    assert_eq!(iop_jit.stats.fallback_ops_emitted, 0);
+    assert!(
+        iop_jit.stats.self_chained_loops >= 1,
+        "IOP backward BNE loop must self-chain natively"
+    );
+    assert_eq!(m_jit.iop.gpr, m_interp.iop.gpr);
+    assert_eq!(m_jit.iop.gpr[16], 136); // sum 1..=16 = 136
+    assert_eq!(m_jit.iop.gpr[17], 16);
+    assert_eq!(m_jit.iop.post_codes, vec![0x01, 0x02]);
+    assert_eq!(
+        u32::from_le_bytes(
+            m_jit.mem.iop_ram()[0x0001_0040..0x0001_0044]
+                .try_into()
+                .unwrap()
+        ),
+        136
+    );
+}
+
+#[test]
+fn vulkan_dual_sampler_tex1_nearest_vs_bilinear_and_ee_stdout_boot_probe() {
+    use ps2_gs::{GsState, VulkanGsRenderer};
+
+    // 1. EE BIOS KPUTCHAR stdout (0x1000_F180) + EE POST code (0x1000_F130)
+    let mut m = Ps2Machine::new();
+    let i_type = |op: u32, rs: u32, rt: u32, imm: i16| -> u32 {
+        (op << 26) | (rs << 21) | (rt << 16) | ((imm as u16) as u32)
+    };
+    let mut prog = vec![i_type(0x0F, 0, 8, 0x1000)]; // lui $t0, 0x1000
+    prog.push(i_type(0x09, 0, 9, 0xAA));
+    prog.push(i_type(0x28, 8, 9, 0xF130u16 as i16)); // sb $t1, -0x0ED0($t0)? Wait: use ORI for 0xF130/0xF180!
+    prog.clear();
+    prog.push(i_type(0x0F, 0, 8, 0x1000)); // $t0 = 0x1000_0000
+    prog.push(i_type(0x0D, 8, 10, 0xF130u16 as i16)); // $t2 = 0x1000_F130 (POST)
+    prog.push(i_type(0x0D, 8, 11, 0xF180u16 as i16)); // $t3 = 0x1000_F180 (KPUTCHAR)
+    prog.push(i_type(0x09, 0, 9, 0xAA));
+    prog.push(i_type(0x28, 10, 9, 0)); // sb 0xAA -> EE POST
+    for &ch in b"PS2-M10" {
+        prog.push(i_type(0x09, 0, 9, ch as i16));
+        prog.push(i_type(0x28, 11, 9, 0)); // sb ch -> EE KPUTCHAR
+    }
+    let base = 0x0010_0000usize;
+    for (i, &w) in prog.iter().enumerate() {
+        m.mem.ram_mut()[base + i * 4..base + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    m.ee.reset_for_elf(base as u32);
+    for _ in 0..prog.len() {
+        m.step();
+    }
+    assert_eq!(m.hw.ee_post_codes, vec![0xAA]);
+    assert_eq!(m.hw.ee_stdout, "PS2-M10");
+
+    // 2. Vulkan hardware dual-sampler TEX1_1: NEAREST vs LINEAR bilinear filtering on RTX GPU
+    if let Ok(mut vk) = VulkanGsRenderer::new(320, 224) {
+        let mut gs = GsState::new();
+        // 2x1 high-contrast PSMCT32 texture at tbp=0x400: texel(0,0)=Red, texel(1,0)=Blue
+        let tbp = 0x0400usize;
+        let tbase = tbp * 64 * 4;
+        gs.vram_mut()[tbase..tbase + 4].copy_from_slice(&[255, 0, 0, 0xFF]);
+        gs.vram_mut()[tbase + 4..tbase + 8].copy_from_slice(&[0, 0, 255, 0xFF]);
+        // TEX0_1: tbp=0x400, tbw=1, psm=0 (PSMCT32), tw=1 (2px), th=0 (1px)
+        let tex0: u64 = (tbp as u64) | (1u64 << 14) | (1u64 << 26);
+        gs.write_internal_reg(0x06, tex0);
+        gs.write_internal_reg(0x00, 0x0006 | (1 << 4)); // Sprite + TME=1
+        gs.write_internal_reg(0x01, 0x80FF_FFFF); // White modulate
+        let xyz = |x: u64, y: u64| -> u64 { ((x << 4) & 0xFFFF) | (((y << 4) & 0xFFFF) << 16) };
+        let st = |s: f32, t: f32| -> u64 { (s.to_bits() as u64) | ((t.to_bits() as u64) << 32) };
+
+        // Left sprite (10..110, 20..80) with TEX1_1.mmag = 0 (NEAREST)
+        gs.write_internal_reg(0x14, 0);
+        gs.write_internal_reg(0x02, st(0.0, 0.5));
+        gs.write_internal_reg(0x05, xyz(10, 20));
+        gs.write_internal_reg(0x02, st(1.0, 0.5));
+        gs.write_internal_reg(0x05, xyz(110, 80));
+
+        // Right sprite (160..260, 20..80) with TEX1_1.mmag = 1 (LINEAR bilinear!)
+        gs.write_internal_reg(0x14, 1 << 5);
+        gs.write_internal_reg(0x02, st(0.0, 0.5));
+        gs.write_internal_reg(0x05, xyz(160, 20));
+        gs.write_internal_reg(0x02, st(1.0, 0.5));
+        gs.write_internal_reg(0x05, xyz(260, 80));
+
+        let mut rgba = Vec::new();
+        vk.render_scene(&gs, Some(&mut rgba))
+            .expect("Vulkan dual-sampler render");
+        let px = |x: usize, y: usize| -> [u8; 3] {
+            let i = (y * 320 + x) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2]]
+        };
+        // Midpoint of LINEAR sprite (x=210, u=0.5) must be bilinearly blended (~127, 0, ~127)!
+        let lin_mid = px(210, 50);
+        assert!(
+            lin_mid[0] >= 80 && lin_mid[2] >= 80,
+            "TEX1_1 LINEAR sampler must bilinearly blend red & blue at midpoint, got {lin_mid:?}"
+        );
+        // NEAREST sprite at x=35 (u=0.25) must stay pure red, x=85 (u=0.75) pure blue
+        let near_l = px(35, 50);
+        let near_r = px(85, 50);
+        assert!(
+            near_l[0] >= 240 && near_l[2] <= 10,
+            "NEAREST left expected red, got {near_l:?}"
+        );
+        assert!(
+            near_r[2] >= 240 && near_r[0] <= 10,
+            "NEAREST right expected blue, got {near_r:?}"
+        );
+    }
+}

@@ -5,6 +5,8 @@
 pub mod cache;
 pub mod code_buffer;
 pub mod host;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub mod iop_jit;
 pub mod ir;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 pub mod native;
@@ -16,6 +18,8 @@ pub mod x86_emitter;
 pub use cache::{BlockCache, JitStats};
 pub use code_buffer::ExecCodeCache;
 pub use host::HostCpuCaps;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub use iop_jit::{IopJitStats, IopNativeJit};
 pub use ir::{CompiledBlock, IrOp, compile_block};
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 pub use native::{NativeJit, NativeJitStats};

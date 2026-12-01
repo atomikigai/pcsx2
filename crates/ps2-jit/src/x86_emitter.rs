@@ -945,4 +945,46 @@ impl X86Emitter {
         self.modrm(3, 4, dst.lo());
         self.emit(imm);
     }
+
+    // === M10: 64-bit shifts & signed/unsigned 32-bit integer division ===
+
+    /// `shl dst64, imm8`
+    pub fn shl64_imm(&mut self, dst: Reg64, imm: u8) {
+        self.rex(true, 0, 0, dst.hi());
+        self.emit(0xC1);
+        self.modrm(3, 4, dst.lo());
+        self.emit(imm);
+    }
+
+    /// `sar dst64, imm8`
+    pub fn sar64_imm(&mut self, dst: Reg64, imm: u8) {
+        self.rex(true, 0, 0, dst.hi());
+        self.emit(0xC1);
+        self.modrm(3, 7, dst.lo());
+        self.emit(imm);
+    }
+
+    /// `cdq` (sign-extends `eax` into `edx:eax` before `idiv`)
+    pub fn cdq(&mut self) {
+        self.emit(0x99);
+    }
+
+    /// `xor edx, edx` (zero-extends `eax` into `edx:eax` before `div`)
+    pub fn xor_edx_edx(&mut self) {
+        self.buf.extend_from_slice(&[0x31, 0xD2]);
+    }
+
+    /// `idiv r32` (signed divide `edx:eax` by `r32` -> quotient `eax`, remainder `edx`)
+    pub fn idiv_r32(&mut self, src: Reg64) {
+        self.rex(false, 0, 0, src.hi());
+        self.emit(0xF7);
+        self.modrm(3, 7, src.lo());
+    }
+
+    /// `div r32` (unsigned divide `edx:eax` by `r32` -> quotient `eax`, remainder `edx`)
+    pub fn div_r32(&mut self, src: Reg64) {
+        self.rex(false, 0, 0, src.hi());
+        self.emit(0xF7);
+        self.modrm(3, 6, src.lo());
+    }
 }

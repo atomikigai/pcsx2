@@ -1349,6 +1349,133 @@ fn emit_ir_op(
             em.store32(Reg64::R10, 0, Reg64::Rdx);
             *native_ops += 1;
         }
+        IrOp::DAddI64 { dst, src, imm } => {
+            let s = rc.read_gpr(em, src);
+            em.mov_rr64(Reg64::Rax, s);
+            em.mov_ri64(Reg64::Rcx, (imm as i64) as u64);
+            em.add_rr64(Reg64::Rax, Reg64::Rcx);
+            let d = rc.write_gpr(em, dst);
+            em.mov_rr64(d, Reg64::Rax);
+            *native_ops += 1;
+        }
+        IrOp::DShl { dst, src, shamt } => {
+            let s = rc.read_gpr(em, src);
+            em.mov_rr64(Reg64::Rax, s);
+            if shamt != 0 {
+                em.shl64_imm(Reg64::Rax, shamt);
+            }
+            let d = rc.write_gpr(em, dst);
+            em.mov_rr64(d, Reg64::Rax);
+            *native_ops += 1;
+        }
+        IrOp::DShr { dst, src, shamt } => {
+            let s = rc.read_gpr(em, src);
+            em.mov_rr64(Reg64::Rax, s);
+            if shamt != 0 {
+                em.shr64_imm(Reg64::Rax, shamt);
+            }
+            let d = rc.write_gpr(em, dst);
+            em.mov_rr64(d, Reg64::Rax);
+            *native_ops += 1;
+        }
+        IrOp::DSar { dst, src, shamt } => {
+            let s = rc.read_gpr(em, src);
+            em.mov_rr64(Reg64::Rax, s);
+            if shamt != 0 {
+                em.sar64_imm(Reg64::Rax, shamt);
+            }
+            let d = rc.write_gpr(em, dst);
+            em.mov_rr64(d, Reg64::Rax);
+            *native_ops += 1;
+        }
+        IrOp::Div { lhs, rhs } => {
+            let l = rc.read_gpr(em, lhs);
+            em.mov_rr32(Reg64::Rax, l);
+            let r = rc.read_gpr(em, rhs);
+            em.mov_rr32(Reg64::Rcx, r);
+            // Guard den == 0
+            em.cmp_ri32(Reg64::Rcx, 0);
+            let is_zero = em.jcc_rel32(Jcc::E);
+            // Guard num == i32::MIN && den == -1
+            em.cmp_ri32(Reg64::Rax, i32::MIN as u32);
+            let normal1 = em.jcc_rel32(Jcc::Ne);
+            em.cmp_ri32(Reg64::Rcx, (-1i32) as u32);
+            let normal2 = em.jcc_rel32(Jcc::Ne);
+            // Overflow case: lo = sign_ext(i32::MIN), hi = 0
+            em.mov_ri64(Reg64::Rax, (i32::MIN as i64) as u64);
+            em.mov_ri64(Reg64::Rdx, 0);
+            let done_ovf = em.jmp_rel32();
+            // Zero divisor case: hi = sign_ext(num), lo = (num >= 0) ? -1 : 1
+            em.patch_here(is_zero);
+            em.movsxd_rr(Reg64::Rdx, Reg64::Rax);
+            em.test_rr64(Reg64::Rdx, Reg64::Rdx);
+            em.mov_ri64(Reg64::Rax, u64::MAX);
+            let non_neg = em.jcc_rel32(Jcc::Ge);
+            em.mov_ri64(Reg64::Rax, 1);
+            em.patch_here(non_neg);
+            let done_zero = em.jmp_rel32();
+            // Normal signed division
+            em.patch_here(normal1);
+            em.patch_here(normal2);
+            em.cdq();
+            em.idiv_r32(Reg64::Rcx);
+            em.movsxd_rr(Reg64::Rax, Reg64::Rax);
+            em.movsxd_rr(Reg64::Rdx, Reg64::Rdx);
+            em.patch_here(done_ovf);
+            em.patch_here(done_zero);
+            em.load64(Reg64::R10, Reg64::Rbx, 64); // lo_ptr
+            em.store64(Reg64::R10, 0, Reg64::Rax);
+            em.load64(Reg64::R10, Reg64::Rbx, 56); // hi_ptr
+            em.store64(Reg64::R10, 0, Reg64::Rdx);
+            *native_ops += 1;
+        }
+        IrOp::Divu { lhs, rhs } => {
+            let l = rc.read_gpr(em, lhs);
+            em.mov_rr32(Reg64::Rax, l);
+            let r = rc.read_gpr(em, rhs);
+            em.mov_rr32(Reg64::Rcx, r);
+            em.cmp_ri32(Reg64::Rcx, 0);
+            let is_zero = em.jcc_rel32(Jcc::E);
+            em.xor_edx_edx();
+            em.div_r32(Reg64::Rcx);
+            em.movsxd_rr(Reg64::Rax, Reg64::Rax);
+            em.movsxd_rr(Reg64::Rdx, Reg64::Rdx);
+            let done = em.jmp_rel32();
+            em.patch_here(is_zero);
+            em.movsxd_rr(Reg64::Rdx, Reg64::Rax);
+            em.mov_ri64(Reg64::Rax, u64::MAX);
+            em.patch_here(done);
+            em.load64(Reg64::R10, Reg64::Rbx, 64); // lo_ptr
+            em.store64(Reg64::R10, 0, Reg64::Rax);
+            em.load64(Reg64::R10, Reg64::Rbx, 56); // hi_ptr
+            em.store64(Reg64::R10, 0, Reg64::Rdx);
+            *native_ops += 1;
+        }
+        IrOp::Lwu {
+            pc,
+            dst,
+            base,
+            offset,
+        } => {
+            let b = rc.read_gpr(em, base);
+            em.mov_rr32(Reg64::Rax, b);
+            if offset != 0 {
+                em.add_ri32(Reg64::Rax, offset as i32);
+            }
+            em.cmp_rr32(Reg64::Rax, Reg64::R14);
+            let slow = em.jae_rel32();
+            em.load32_indexed(Reg64::Rdx, Reg64::R13, Reg64::Rax);
+            let done = em.jmp_rel32();
+            em.patch_here(slow);
+            rc.emit_cold_spill(em);
+            emit_slow_call(em, pc);
+            em.load64(Reg64::Rdx, Reg64::R12, (dst as i32) * 16);
+            rc.emit_cold_reload(em);
+            em.patch_here(done);
+            let d = rc.write_gpr(em, dst);
+            em.mov_rr64(d, Reg64::Rdx);
+            *native_ops += 1;
+        }
         IrOp::InterpretOne { pc } => {
             rc.flush_all(em);
             emit_slow_call(em, pc);

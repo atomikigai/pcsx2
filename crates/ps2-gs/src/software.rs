@@ -23,6 +23,7 @@ pub mod reg {
     pub const CLAMP_1: u8 = 0x08;
     pub const XYZF3: u8 = 0x0C;
     pub const XYZ3: u8 = 0x0D;
+    pub const TEX1_1: u8 = 0x14;
     pub const XYOFFSET_1: u8 = 0x18;
     pub const PRMODECONT: u8 = 0x1A;
     pub const SCISSOR_1: u8 = 0x40;
@@ -173,6 +174,27 @@ impl Alpha1State {
         }
         out[3] = src[3];
         out
+    }
+}
+
+/// Decoded GS `TEX1_1` texture filtering/LOD register (`0x14`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tex1State {
+    pub raw: u64,
+    /// Magnification filter (`false` = NEAREST, `true` = LINEAR/Bilinear).
+    pub mmag_linear: bool,
+    /// Minification filter mode (bits 6..=8: `0`=NEAREST, `1`=LINEAR, etc.).
+    pub mmin: u8,
+}
+
+impl Tex1State {
+    #[inline]
+    pub const fn decode(val: u64) -> Self {
+        Self {
+            raw: val,
+            mmag_linear: ((val >> 5) & 1) != 0,
+            mmin: ((val >> 6) & 0x7) as u8,
+        }
     }
 }
 
@@ -345,6 +367,9 @@ pub struct DrawCallRecord {
     pub textured: bool,
     pub alpha_blend: bool,
     pub tex0: Tex0State,
+    pub tex1: Tex1State,
+    pub clamp_1: Clamp1State,
+    pub alpha_1: Alpha1State,
     pub test_1: Test1State,
     pub zbuf_1: ZBuf1State,
     pub scissor: (i32, i32, i32, i32),
@@ -407,6 +432,7 @@ pub struct GsState {
     pub current_rgba: [u8; 4],
     pub current_uv: (f32, f32),
     pub tex0_1: Tex0State,
+    pub tex1_1: Tex1State,
     pub clamp_1: Clamp1State,
     pub alpha_1: Alpha1State,
     pub test_1: Test1State,
@@ -457,6 +483,7 @@ impl GsState {
             current_rgba: [0xFF, 0xFF, 0xFF, 0x80],
             current_uv: (0.0, 0.0),
             tex0_1: Tex0State::default(),
+            tex1_1: Tex1State::default(),
             clamp_1: Clamp1State::default(),
             alpha_1: Alpha1State::default(),
             test_1: Test1State::default(),
@@ -496,6 +523,7 @@ impl GsState {
         self.current_rgba = [0xFF, 0xFF, 0xFF, 0x80];
         self.current_uv = (0.0, 0.0);
         self.tex0_1 = Tex0State::default();
+        self.tex1_1 = Tex1State::default();
         self.clamp_1 = Clamp1State::default();
         self.alpha_1 = Alpha1State::default();
         self.test_1 = Test1State::default();
@@ -839,6 +867,9 @@ impl GsState {
             }
             reg::TEX0_1 => {
                 self.tex0_1 = Tex0State::decode(value);
+            }
+            reg::TEX1_1 => {
+                self.tex1_1 = Tex1State::decode(value);
             }
             reg::CLAMP_1 => {
                 self.clamp_1 = Clamp1State::decode(value);
@@ -1212,6 +1243,9 @@ impl GsState {
                 textured,
                 alpha_blend,
                 tex0: self.tex0_1,
+                tex1: self.tex1_1,
+                clamp_1: self.clamp_1,
+                alpha_1: self.alpha_1,
                 test_1: self.test_1,
                 zbuf_1: self.zbuf_1,
                 scissor: self.scissor,

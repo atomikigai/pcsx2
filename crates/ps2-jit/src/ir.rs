@@ -144,6 +144,44 @@ pub enum IrOp {
         src: u8,
         shamt: u8,
     },
+    /// 64-bit add immediate (`DADDI`/`DADDIU`).
+    DAddI64 {
+        dst: u8,
+        src: u8,
+        imm: i32,
+    },
+    /// 64-bit logical/arithmetic shifts (`DSLL`, `DSRL`, `DSRA`, `DSRL32`, `DSRA32`).
+    DShl {
+        dst: u8,
+        src: u8,
+        shamt: u8,
+    },
+    DShr {
+        dst: u8,
+        src: u8,
+        shamt: u8,
+    },
+    DSar {
+        dst: u8,
+        src: u8,
+        shamt: u8,
+    },
+    /// Signed & unsigned 32-bit integer division (`DIV`/`DIVU`, writing `LO`/`HI`).
+    Div {
+        lhs: u8,
+        rhs: u8,
+    },
+    Divu {
+        lhs: u8,
+        rhs: u8,
+    },
+    /// Fastmem-eligible 32-bit zero-extended load (`LWU`).
+    Lwu {
+        pc: u32,
+        dst: u8,
+        base: u8,
+        offset: i16,
+    },
     /// Fastmem-eligible 32-bit sign-extended load (`LW`).
     Lw {
         pc: u32,
@@ -606,6 +644,8 @@ fn lift_simple_insn(pc: u32, word: u32) -> Option<IrOp> {
                 lhs: rs,
                 rhs: rt,
             },
+            0x1A => IrOp::Div { lhs: rs, rhs: rt },
+            0x1B => IrOp::Divu { lhs: rs, rhs: rt },
             0x20 | 0x21 if rd != 0 => IrOp::Add32 {
                 dst: rd,
                 lhs: rs,
@@ -656,10 +696,35 @@ fn lift_simple_insn(pc: u32, word: u32) -> Option<IrOp> {
                 lhs: rs,
                 rhs: rt,
             },
+            0x38 if rd != 0 => IrOp::DShl {
+                dst: rd,
+                src: rt,
+                shamt: sa,
+            },
+            0x3A if rd != 0 => IrOp::DShr {
+                dst: rd,
+                src: rt,
+                shamt: sa,
+            },
+            0x3B if rd != 0 => IrOp::DSar {
+                dst: rd,
+                src: rt,
+                shamt: sa,
+            },
             0x3C if rd != 0 => IrOp::DShl32 {
                 dst: rd,
                 src: rt,
                 shamt: sa,
+            },
+            0x3E if rd != 0 => IrOp::DShr {
+                dst: rd,
+                src: rt,
+                shamt: sa + 32,
+            },
+            0x3F if rd != 0 => IrOp::DSar {
+                dst: rd,
+                src: rt,
+                shamt: sa + 32,
             },
             _ => IrOp::InterpretOne { pc },
         },
@@ -724,6 +789,11 @@ fn lift_simple_insn(pc: u32, word: u32) -> Option<IrOp> {
             },
             0x14 if funct == 0x20 => IrOp::FCvtSW { fd: sa, fs: rd },
             _ => IrOp::InterpretOne { pc },
+        },
+        0x18 | 0x19 if rt != 0 => IrOp::DAddI64 {
+            dst: rt,
+            src: rs,
+            imm: simm16 as i32,
         },
         0x1C if rd != 0 => match (funct, sa) {
             (0x08, 0x00) => IrOp::Paddw {
@@ -790,6 +860,12 @@ fn lift_simple_insn(pc: u32, word: u32) -> Option<IrOp> {
             offset: simm16,
         },
         0x25 if rt != 0 => IrOp::Lhu {
+            pc,
+            dst: rt,
+            base: rs,
+            offset: simm16,
+        },
+        0x27 if rt != 0 => IrOp::Lwu {
             pc,
             dst: rt,
             base: rs,
