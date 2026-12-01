@@ -170,6 +170,8 @@ impl BlockCache {
                     BranchCond::Gez => machine.ee.gpr_i64(rs as usize) >= 0,
                     BranchCond::Lez => machine.ee.gpr_i64(rs as usize) <= 0,
                     BranchCond::Gtz => machine.ee.gpr_i64(rs as usize) > 0,
+                    BranchCond::FpuFalse => (machine.ee.fcr31 & (1 << 23)) == 0,
+                    BranchCond::FpuTrue => (machine.ee.fcr31 & (1 << 23)) != 0,
                 };
                 if let Some(ds) = delay_op {
                     eval_ir_op(machine, ds, &mut interpreted_insns);
@@ -359,6 +361,57 @@ fn eval_ir_op(machine: &mut Ps2Machine, op: IrOp, interpreted_insns: &mut u64) {
         IrOp::FMinS { fd, fs, ft } => {
             machine.ee.fpr[fd as usize] =
                 machine.ee.fpr[fs as usize].min(machine.ee.fpr[ft as usize]);
+        }
+        IrOp::FAddAS { fs, ft } => {
+            machine.ee.fpu_acc = machine.ee.fpr[fs as usize] + machine.ee.fpr[ft as usize];
+        }
+        IrOp::FSubAS { fs, ft } => {
+            machine.ee.fpu_acc = machine.ee.fpr[fs as usize] - machine.ee.fpr[ft as usize];
+        }
+        IrOp::FMulAS { fs, ft } => {
+            machine.ee.fpu_acc = machine.ee.fpr[fs as usize] * machine.ee.fpr[ft as usize];
+        }
+        IrOp::FMaddS { fd, fs, ft } => {
+            machine.ee.fpr[fd as usize] =
+                machine.ee.fpu_acc + machine.ee.fpr[fs as usize] * machine.ee.fpr[ft as usize];
+        }
+        IrOp::FMsubS { fd, fs, ft } => {
+            machine.ee.fpr[fd as usize] =
+                machine.ee.fpu_acc - machine.ee.fpr[fs as usize] * machine.ee.fpr[ft as usize];
+        }
+        IrOp::FMaddAS { fs, ft } => {
+            machine.ee.fpu_acc += machine.ee.fpr[fs as usize] * machine.ee.fpr[ft as usize];
+        }
+        IrOp::FMsubAS { fs, ft } => {
+            machine.ee.fpu_acc -= machine.ee.fpr[fs as usize] * machine.ee.fpr[ft as usize];
+        }
+        IrOp::FCvtSW { fd, fs } => {
+            machine.ee.fpr[fd as usize] = (machine.ee.fpr[fs as usize].to_bits() as i32) as f32;
+        }
+        IrOp::FCvtWS { fd, fs } => {
+            machine.ee.fpr[fd as usize] =
+                f32::from_bits((machine.ee.fpr[fs as usize] as i32) as u32);
+        }
+        IrOp::FCmpEqS { fs, ft } => {
+            if machine.ee.fpr[fs as usize] == machine.ee.fpr[ft as usize] {
+                machine.ee.fcr31 |= 1 << 23;
+            } else {
+                machine.ee.fcr31 &= !(1 << 23);
+            }
+        }
+        IrOp::FCmpLtS { fs, ft } => {
+            if machine.ee.fpr[fs as usize] < machine.ee.fpr[ft as usize] {
+                machine.ee.fcr31 |= 1 << 23;
+            } else {
+                machine.ee.fcr31 &= !(1 << 23);
+            }
+        }
+        IrOp::FCmpLeS { fs, ft } => {
+            if machine.ee.fpr[fs as usize] <= machine.ee.fpr[ft as usize] {
+                machine.ee.fcr31 |= 1 << 23;
+            } else {
+                machine.ee.fcr31 &= !(1 << 23);
+            }
         }
         IrOp::XorI64 { dst, src, imm } => {
             let v = machine.ee.gpr_u64(src as usize) ^ imm;

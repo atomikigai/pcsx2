@@ -31,6 +31,8 @@ const L1_CACHE_SLOTS: usize = 4096;
 /// - `48`: `fpr_ptr` (`*mut f32`, points to `machine.ee.fpr[0]`)
 /// - `56`: `hi_ptr` (`*mut u64`, points to `machine.ee.hi`)
 /// - `64`: `lo_ptr` (`*mut u64`, points to `machine.ee.lo`)
+/// - `72`: `fpu_acc_ptr` (`*mut f32`, points to `machine.ee.fpu_acc`)
+/// - `80`: `fcr31_ptr` (`*mut u32`, points to `machine.ee.fcr31`)
 #[repr(C)]
 struct JitRuntimeCtx {
     gpr_ptr: *mut u128,
@@ -44,6 +46,8 @@ struct JitRuntimeCtx {
     fpr_ptr: *mut f32,
     hi_ptr: *mut u64,
     lo_ptr: *mut u64,
+    fpu_acc_ptr: *mut f32,
+    fcr31_ptr: *mut u32,
 }
 
 /// Trampoline invoked only for cold MMIO, TLB misses, syscalls, and rare opcodes.
@@ -349,6 +353,8 @@ impl NativeJit {
             fpr_ptr: machine.ee.fpr.as_mut_ptr(),
             hi_ptr: std::ptr::from_mut(&mut machine.ee.hi),
             lo_ptr: std::ptr::from_mut(&mut machine.ee.lo),
+            fpu_acc_ptr: std::ptr::from_mut(&mut machine.ee.fpu_acc),
+            fcr31_ptr: std::ptr::from_mut(&mut machine.ee.fcr31),
         };
 
         // SAFETY: `entry.code_offset` was emitted into `self.code_cache` for this epoch and
@@ -507,21 +513,36 @@ impl NativeJit {
                 delay_op,
             } => {
                 uses_native_next_pc = true;
-                let rs_h = reg_cache.read_gpr(&mut em, rs);
-                em.mov_rr64(Reg64::Rax, rs_h);
-                if matches!(cond, BranchCond::Eq | BranchCond::Ne) {
-                    let rt_h = reg_cache.read_gpr(&mut em, rt);
-                    em.cmp_rr64(Reg64::Rax, rt_h);
-                } else {
-                    em.test_rr64(Reg64::Rax, Reg64::Rax);
-                }
                 let jcc = match cond {
-                    BranchCond::Eq => Jcc::E,
-                    BranchCond::Ne => Jcc::Ne,
-                    BranchCond::Ltz => Jcc::L,
-                    BranchCond::Gez => Jcc::Ge,
-                    BranchCond::Lez => Jcc::Le,
-                    BranchCond::Gtz => Jcc::G,
+                    BranchCond::FpuFalse | BranchCond::FpuTrue => {
+                        em.load64(Reg64::R10, Reg64::Rbx, 80); // fcr31_ptr
+                        em.load32(Reg64::Rax, Reg64::R10, 0);
+                        em.test_ri32(Reg64::Rax, 1 << 23);
+                        if cond == BranchCond::FpuFalse {
+                            Jcc::E
+                        } else {
+                            Jcc::Ne
+                        }
+                    }
+                    _ => {
+                        let rs_h = reg_cache.read_gpr(&mut em, rs);
+                        em.mov_rr64(Reg64::Rax, rs_h);
+                        if matches!(cond, BranchCond::Eq | BranchCond::Ne) {
+                            let rt_h = reg_cache.read_gpr(&mut em, rt);
+                            em.cmp_rr64(Reg64::Rax, rt_h);
+                        } else {
+                            em.test_rr64(Reg64::Rax, Reg64::Rax);
+                        }
+                        match cond {
+                            BranchCond::Eq => Jcc::E,
+                            BranchCond::Ne => Jcc::Ne,
+                            BranchCond::Ltz => Jcc::L,
+                            BranchCond::Gez => Jcc::Ge,
+                            BranchCond::Lez => Jcc::Le,
+                            BranchCond::Gtz => Jcc::G,
+                            BranchCond::FpuFalse | BranchCond::FpuTrue => unreachable!(),
+                        }
+                    }
                 };
                 let taken_jump = em.jcc_rel32(jcc);
                 em.store32_imm(Reg64::Rbx, 36, fallthrough_pc);
@@ -1245,6 +1266,87 @@ fn emit_ir_op(
             emit_slow_call(em, pc);
             rc.emit_cold_reload(em);
             em.patch_here(done);
+            *native_ops += 1;
+        }
+        IrOp::FAddAS { fs, ft } | IrOp::FSubAS { fs, ft } | IrOp::FMulAS { fs, ft } => {
+            em.load64(Reg64::R10, Reg64::Rbx, 48); // fpr_ptr
+            em.movss_load(0, Reg64::R10, (fs as i32) * 4);
+            em.movss_load(1, Reg64::R10, (ft as i32) * 4);
+            match op {
+                IrOp::FAddAS { .. } => em.addss_rr(0, 1),
+                IrOp::FSubAS { .. } => em.subss_rr(0, 1),
+                IrOp::FMulAS { .. } => em.mulss_rr(0, 1),
+                _ => unreachable!(),
+            }
+            em.load64(Reg64::R10, Reg64::Rbx, 72); // fpu_acc_ptr
+            em.movss_store(Reg64::R10, 0, 0);
+            *native_ops += 1;
+        }
+        IrOp::FMaddS { fd, fs, ft } | IrOp::FMsubS { fd, fs, ft } => {
+            em.load64(Reg64::R10, Reg64::Rbx, 48);
+            em.movss_load(1, Reg64::R10, (fs as i32) * 4);
+            em.movss_load(2, Reg64::R10, (ft as i32) * 4);
+            em.mulss_rr(1, 2); // xmm1 = fs * ft
+            em.load64(Reg64::Rdx, Reg64::Rbx, 72); // fpu_acc_ptr
+            em.movss_load(0, Reg64::Rdx, 0); // xmm0 = acc
+            if matches!(op, IrOp::FMaddS { .. }) {
+                em.addss_rr(0, 1);
+            } else {
+                em.subss_rr(0, 1);
+            }
+            em.movss_store(Reg64::R10, (fd as i32) * 4, 0);
+            *native_ops += 1;
+        }
+        IrOp::FMaddAS { fs, ft } | IrOp::FMsubAS { fs, ft } => {
+            em.load64(Reg64::R10, Reg64::Rbx, 48);
+            em.movss_load(1, Reg64::R10, (fs as i32) * 4);
+            em.movss_load(2, Reg64::R10, (ft as i32) * 4);
+            em.mulss_rr(1, 2);
+            em.load64(Reg64::Rdx, Reg64::Rbx, 72);
+            em.movss_load(0, Reg64::Rdx, 0);
+            if matches!(op, IrOp::FMaddAS { .. }) {
+                em.addss_rr(0, 1);
+            } else {
+                em.subss_rr(0, 1);
+            }
+            em.movss_store(Reg64::Rdx, 0, 0);
+            *native_ops += 1;
+        }
+        IrOp::FCvtSW { fd, fs } => {
+            em.load64(Reg64::R10, Reg64::Rbx, 48);
+            em.load32(Reg64::Rax, Reg64::R10, (fs as i32) * 4);
+            em.cvtsi2ss_xmm_r32(0, Reg64::Rax);
+            em.movss_store(Reg64::R10, (fd as i32) * 4, 0);
+            *native_ops += 1;
+        }
+        IrOp::FCvtWS { fd, fs } => {
+            em.load64(Reg64::R10, Reg64::Rbx, 48);
+            em.movss_load(0, Reg64::R10, (fs as i32) * 4);
+            em.cvttss2si_r32_xmm(Reg64::Rax, 0);
+            em.store32(Reg64::R10, (fd as i32) * 4, Reg64::Rax);
+            *native_ops += 1;
+        }
+        IrOp::FCmpEqS { fs, ft } | IrOp::FCmpLtS { fs, ft } | IrOp::FCmpLeS { fs, ft } => {
+            em.load64(Reg64::R10, Reg64::Rbx, 48);
+            em.movss_load(0, Reg64::R10, (fs as i32) * 4);
+            em.movss_load(1, Reg64::R10, (ft as i32) * 4);
+            em.ucomiss_rr(0, 1);
+            match op {
+                IrOp::FCmpEqS { .. } => em.sete_al(),
+                IrOp::FCmpLtS { .. } => em.setb_al(),
+                IrOp::FCmpLeS { .. } => em.setbe_al(),
+                _ => unreachable!(),
+            }
+            em.setnp_cl();
+            em.movzx_eax_al();
+            em.movzx_ecx_cl();
+            em.and_rr32(Reg64::Rax, Reg64::Rcx);
+            em.shl32_imm8(Reg64::Rax, 23);
+            em.load64(Reg64::R10, Reg64::Rbx, 80); // fcr31_ptr
+            em.load32(Reg64::Rdx, Reg64::R10, 0);
+            em.and_ri32(Reg64::Rdx, !(1 << 23));
+            em.or_rr32(Reg64::Rdx, Reg64::Rax);
+            em.store32(Reg64::R10, 0, Reg64::Rdx);
             *native_ops += 1;
         }
         IrOp::InterpretOne { pc } => {

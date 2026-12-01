@@ -1,7 +1,9 @@
 //! PlayStation 2 VIF0 / VIF1 (VPU Interface) packet parser and unpacker.
 //!
 //! Decodes 32-bit `VIFcode` streams from EE DMAC channels (`VIF0`/`VIF1`), uploads
-//! microcode (`MPG`), unpacks geometry/matrices (`UNPACK`) into VU Data RAM, forwards
+//! microcode (`MPG`), unpacks geometry/matrices (`UNPACK` with `USN` sign/unsigned,
+//! `STCYCL` skip strides, `STROW`/`STCOL` `MODE` offset/diff decompression, and
+//! `BASE`/`OFFSET`/`TOP`/`TOPS` double-buffering) into VU Data RAM, forwards
 //! `DIRECT` GIF Path 2 packets, and launches VU microprograms (`MSCAL`/`MSCNT`).
 
 #![forbid(unsafe_code)]
@@ -22,13 +24,21 @@ enum VifTransfer {
         word_acc: [u32; 4],
         word_idx: usize,
     },
+    StRow {
+        idx: usize,
+    },
+    StCol {
+        idx: usize,
+    },
     Unpack {
         dest_qword: u16,
         format: u8,
+        usn: bool,
         qwords_remaining: usize,
-        word_acc: [u32; 4],
-        word_idx: usize,
-        words_per_vec: usize,
+        cycle_written: u16,
+        byte_acc: [u8; 16],
+        byte_len: usize,
+        bytes_per_vec: usize,
     },
 }
 
@@ -42,7 +52,12 @@ pub struct VifUnit {
     pub base: u16,
     pub offset: u16,
     pub itop: u16,
+    /// Latched buffer qword address currently read by VU1 (`XTOP`).
     pub top: u16,
+    /// Active unpack double-buffer target qword address (`TOPS`, flipped on `MSCAL`/`MSCNT`).
+    pub tops: u16,
+    pub row: [u32; 4],
+    pub col: [u32; 4],
     pub packets_processed: u64,
     pub mscal_launches: u64,
     pub unpack_qwords: u64,
@@ -66,6 +81,9 @@ impl VifUnit {
             offset: 0,
             itop: 0,
             top: 0,
+            tops: 0,
+            row: [0; 4],
+            col: [0; 4],
             packets_processed: 0,
             mscal_launches: 0,
             unpack_qwords: 0,
@@ -106,6 +124,20 @@ impl VifUnit {
                     self.transfer = VifTransfer::Idle;
                 }
             }
+            VifTransfer::StRow { idx } => {
+                self.row[*idx] = word;
+                *idx += 1;
+                if *idx >= 4 {
+                    self.transfer = VifTransfer::Idle;
+                }
+            }
+            VifTransfer::StCol { idx } => {
+                self.col[*idx] = word;
+                *idx += 1;
+                if *idx >= 4 {
+                    self.transfer = VifTransfer::Idle;
+                }
+            }
             VifTransfer::Direct {
                 qwords_remaining,
                 word_acc,
@@ -128,72 +160,92 @@ impl VifUnit {
                     }
                 }
             }
-            VifTransfer::Unpack {
+            VifTransfer::Unpack { .. } => self.feed_unpack_word(word, vu),
+        }
+    }
+
+    fn feed_unpack_word(&mut self, word: u32, vu: &mut VuUnit) {
+        let word_bytes = word.to_le_bytes();
+        let mut cursor = 0usize;
+        let cl = (self.cycle & 0xFF) as u16;
+        let wl = ((self.cycle >> 8) & 0xFF) as u16;
+        let mode = self.mode;
+
+        while cursor < 4 {
+            let VifTransfer::Unpack {
                 dest_qword,
                 format,
+                usn,
                 qwords_remaining,
-                word_acc,
-                word_idx,
-                words_per_vec,
-            } => {
-                word_acc[*word_idx] = word;
-                *word_idx += 1;
-                if *word_idx >= *words_per_vec {
-                    let qw = match *format {
-                        // S-32: replicate 1 word across all 4 lanes
-                        0x0 => {
-                            let w = word_acc[0] as u128;
-                            w | (w << 32) | (w << 64) | (w << 96)
-                        }
-                        // V2-32
-                        0x4 => (word_acc[0] as u128) | ((word_acc[1] as u128) << 32),
-                        // V3-32
-                        0x8 => {
-                            (word_acc[0] as u128)
-                                | ((word_acc[1] as u128) << 32)
-                                | ((word_acc[2] as u128) << 64)
-                        }
-                        // V4-32 (standard 128-bit matrix/vertex/GIFtag unpack)
-                        0xC => {
-                            (word_acc[0] as u128)
-                                | ((word_acc[1] as u128) << 32)
-                                | ((word_acc[2] as u128) << 64)
-                                | ((word_acc[3] as u128) << 96)
-                        }
-                        // V4-16 (two 32-bit words -> four 32-bit sign/zero extended lanes)
-                        0xD => {
-                            let x = (word_acc[0] & 0xFFFF) as u128;
-                            let y = ((word_acc[0] >> 16) & 0xFFFF) as u128;
-                            let z = (word_acc[1] & 0xFFFF) as u128;
-                            let w = ((word_acc[1] >> 16) & 0xFFFF) as u128;
-                            x | (y << 32) | (z << 64) | (w << 96)
-                        }
-                        // V4-8 (one 32-bit word -> four 32-bit lanes)
-                        0xE => {
-                            let x = (word_acc[0] & 0xFF) as u128;
-                            let y = ((word_acc[0] >> 8) & 0xFF) as u128;
-                            let z = ((word_acc[0] >> 16) & 0xFF) as u128;
-                            let w = ((word_acc[0] >> 24) & 0xFF) as u128;
-                            x | (y << 32) | (z << 64) | (w << 96)
-                        }
-                        _ => {
-                            (word_acc[0] as u128)
-                                | ((word_acc[1] as u128) << 32)
-                                | ((word_acc[2] as u128) << 64)
-                                | ((word_acc[3] as u128) << 96)
-                        }
-                    };
-                    vu.write_data_qword(*dest_qword, qw);
-                    *dest_qword = dest_qword.wrapping_add(1);
-                    self.unpack_qwords += 1;
-                    *word_idx = 0;
-                    *qwords_remaining = qwords_remaining.saturating_sub(1);
-                    if *qwords_remaining == 0 {
-                        self.transfer = VifTransfer::Idle;
-                    }
+                cycle_written,
+                byte_acc,
+                byte_len,
+                bytes_per_vec,
+            } = &mut self.transfer
+            else {
+                break;
+            };
+
+            let need = (*bytes_per_vec).saturating_sub(*byte_len);
+            let take = need.min(4 - cursor);
+            byte_acc[*byte_len..*byte_len + take]
+                .copy_from_slice(&word_bytes[cursor..cursor + take]);
+            *byte_len += take;
+            cursor += take;
+
+            if *byte_len < *bytes_per_vec {
+                continue;
+            }
+
+            let mut lanes = unpack_vector_lanes(*format, *usn, byte_acc);
+            if mode == 1 {
+                for i in 0..4 {
+                    lanes[i] = lanes[i].wrapping_add(self.row[i]);
+                }
+            } else if mode == 2 {
+                for i in 0..4 {
+                    lanes[i] = lanes[i].wrapping_add(self.row[i]);
+                    self.row[i] = lanes[i];
                 }
             }
+
+            let qw = (lanes[0] as u128)
+                | ((lanes[1] as u128) << 32)
+                | ((lanes[2] as u128) << 64)
+                | ((lanes[3] as u128) << 96);
+            vu.write_data_qword(*dest_qword, qw);
+            self.unpack_qwords += 1;
+
+            *dest_qword = dest_qword.wrapping_add(1);
+            *cycle_written += 1;
+            if wl > 0 && wl < cl && *cycle_written >= wl {
+                *dest_qword = dest_qword.wrapping_add(cl - wl);
+                *cycle_written = 0;
+            }
+
+            *byte_len = 0;
+            *qwords_remaining = qwords_remaining.saturating_sub(1);
+            if *qwords_remaining == 0 {
+                self.transfer = VifTransfer::Idle;
+                break;
+            }
         }
+    }
+
+    fn launch_vu(&mut self, entry_pc: u16, vu: &mut VuUnit, gs: Option<&mut GsState>) {
+        self.mscal_launches += 1;
+        // Latch current double-buffer TOPS -> TOP and ITOP -> VU1 XTOP/XITOP, then flip TOPS!
+        self.top = self.tops;
+        vu.xtop = self.top;
+        vu.xitop = self.itop;
+        if self.offset != 0 {
+            self.tops = if self.tops == self.base {
+                self.base.wrapping_add(self.offset) & 0x3FF
+            } else {
+                self.base
+            };
+        }
+        vu.run_microprogram(entry_pc, gs, 4096);
     }
 
     fn decode_vifcode(&mut self, word: u32, vu: &mut VuUnit, gs: Option<&mut GsState>) {
@@ -206,22 +258,22 @@ impl VifUnit {
             0x00 => {} // NOP
             0x01 => self.cycle = imm as u32,
             0x02 => self.offset = imm & 0x3FF,
-            0x03 => self.base = imm & 0x3FF,
+            0x03 => {
+                self.base = imm & 0x3FF;
+                self.tops = self.base;
+            }
             0x04 => self.itop = imm & 0x3FF,
             0x05 => self.mode = (imm & 3) as u32,
             0x07 => self.mark = imm as u32,
             0x10 | 0x11 | 0x13 => {} // FLUSHE / FLUSH / FLUSHA
-            0x14 | 0x15 => {
-                // MSCAL / MSCALF: execute VU microprogram at `imm` (8-byte VLIW index)
-                self.mscal_launches += 1;
-                vu.run_microprogram(imm, gs, 4096);
-            }
+            0x14 | 0x15 => self.launch_vu(imm, vu, gs), // MSCAL / MSCALF
             0x17 => {
                 // MSCNT: continue VU microprogram from current PC
-                self.mscal_launches += 1;
                 let pc = vu.pc;
-                vu.run_microprogram(pc, gs, 4096);
+                self.launch_vu(pc, vu, gs);
             }
+            0x30 => self.transfer = VifTransfer::StRow { idx: 0 },
+            0x31 => self.transfer = VifTransfer::StCol { idx: 0 },
             0x4A => {
                 // MPG: upload `num` 64-bit VLIW instructions (0 = 256) to VU code memory at `imm * 8`
                 let insns = if num == 0 { 256 } else { num };
@@ -240,27 +292,103 @@ impl VifUnit {
                 };
             }
             0x60..=0x7F => {
-                // UNPACK: vn/vl in low 4 bits (`cmd & 0xF`), `num` vectors (0 = 256), `imm & 0x3FF` dest qword
+                // UNPACK: vn/vl in low 4 bits (`cmd & 0xF`), `num` vectors (0 = 256)
+                // imm bit 15 = FLG (add TOPS), bit 14 = USN (1=unsigned, 0=signed)
                 let format = cmd & 0xF;
                 let count = if num == 0 { 256 } else { num };
                 let flg = (imm & 0x8000) != 0;
-                let addr = (imm & 0x3FF).wrapping_add(if flg { self.top } else { 0 });
-                let words_per_vec = match format {
-                    0x0 | 0xE => 1,
-                    0x4 | 0xD => 2,
-                    0x8 => 3,
-                    _ => 4,
+                let usn = (imm & 0x4000) != 0;
+                let addr = (imm & 0x3FF).wrapping_add(if flg { self.tops } else { 0 }) & 0x3FF;
+                let bytes_per_vec = match format {
+                    0x0 => 4,  // S-32
+                    0x1 => 2,  // S-16
+                    0x2 => 1,  // S-8
+                    0x4 => 8,  // V2-32
+                    0x5 => 4,  // V2-16
+                    0x6 => 2,  // V2-8
+                    0x8 => 12, // V3-32
+                    0x9 => 6,  // V3-16
+                    0xA => 3,  // V3-8
+                    0xC => 16, // V4-32
+                    0xD => 8,  // V4-16
+                    0xE => 4,  // V4-8
+                    0xF => 2,  // V4-5 (RGBA5551)
+                    _ => 16,
                 };
                 self.transfer = VifTransfer::Unpack {
                     dest_qword: addr,
                     format,
+                    usn,
                     qwords_remaining: count,
-                    word_acc: [0; 4],
-                    word_idx: 0,
-                    words_per_vec,
+                    cycle_written: 0,
+                    byte_acc: [0; 16],
+                    byte_len: 0,
+                    bytes_per_vec,
                 };
             }
             _ => {}
         }
+    }
+}
+
+#[inline]
+fn ext16(raw: u16, usn: bool) -> u32 {
+    if usn {
+        raw as u32
+    } else {
+        (raw as i16) as i32 as u32
+    }
+}
+
+#[inline]
+fn ext8(raw: u8, usn: bool) -> u32 {
+    if usn {
+        raw as u32
+    } else {
+        (raw as i8) as i32 as u32
+    }
+}
+
+fn unpack_vector_lanes(format: u8, usn: bool, b: &[u8; 16]) -> [u32; 4] {
+    let u32_at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    let u16_at = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
+    match format {
+        0x0 => [u32_at(0); 4],                                       // S-32
+        0x1 => [ext16(u16_at(0), usn); 4],                           // S-16
+        0x2 => [ext8(b[0], usn); 4],                                 // S-8
+        0x4 => [u32_at(0), u32_at(4), 0, 0],                         // V2-32
+        0x5 => [ext16(u16_at(0), usn), ext16(u16_at(2), usn), 0, 0], // V2-16
+        0x6 => [ext8(b[0], usn), ext8(b[1], usn), 0, 0],             // V2-8
+        0x8 => [u32_at(0), u32_at(4), u32_at(8), 0],                 // V3-32
+        0x9 => [
+            ext16(u16_at(0), usn),
+            ext16(u16_at(2), usn),
+            ext16(u16_at(4), usn),
+            0,
+        ], // V3-16
+        0xA => [ext8(b[0], usn), ext8(b[1], usn), ext8(b[2], usn), 0], // V3-8
+        0xC => [u32_at(0), u32_at(4), u32_at(8), u32_at(12)],        // V4-32
+        0xD => [
+            ext16(u16_at(0), usn),
+            ext16(u16_at(2), usn),
+            ext16(u16_at(4), usn),
+            ext16(u16_at(6), usn),
+        ], // V4-16
+        0xE => [
+            ext8(b[0], usn),
+            ext8(b[1], usn),
+            ext8(b[2], usn),
+            ext8(b[3], usn),
+        ], // V4-8
+        0xF => {
+            // V4-5: RGBA5551 -> [R<<3, G<<3, B<<3, A<<7]
+            let p = u16_at(0);
+            let r = ((p & 0x1F) as u32) << 3;
+            let g = (((p >> 5) & 0x1F) as u32) << 3;
+            let b_ch = (((p >> 10) & 0x1F) as u32) << 3;
+            let a = (((p >> 15) & 1) as u32) << 7;
+            [r, g, b_ch, a]
+        }
+        _ => [u32_at(0), u32_at(4), u32_at(8), u32_at(12)],
     }
 }

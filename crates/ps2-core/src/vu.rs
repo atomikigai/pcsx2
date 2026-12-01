@@ -24,6 +24,9 @@ pub struct VuUnit {
     pub clip_flags: u32,
     pub mac_flags: u16,
     pub status_flags: u16,
+    /// Latched VIF1 double-buffer base qword (`XTOP`) and vertex count (`XITOP`).
+    pub xtop: u16,
+    pub xitop: u16,
 
     /// Microcode PC in 8-byte VLIW instruction indices.
     pub pc: u16,
@@ -56,6 +59,8 @@ impl VuUnit {
             clip_flags: 0,
             mac_flags: 0,
             status_flags: 0,
+            xtop: 0,
+            xitop: 0,
             pc: 0,
             running: false,
             insns_executed: 0,
@@ -79,6 +84,8 @@ impl VuUnit {
         self.clip_flags = 0;
         self.mac_flags = 0;
         self.status_flags = 0;
+        self.xtop = 0;
+        self.xitop = 0;
         self.pc = 0;
         self.running = false;
         self.insns_executed = 0;
@@ -645,6 +652,21 @@ impl VuUnit {
                                 self.write_data_vec4(addr, cur);
                                 self.set_vi(it & 15, addr.wrapping_add(1));
                             }
+                            0x36 => {
+                                // LQD ft, (--is)
+                                let addr = self.vi[is & 15].wrapping_sub(1);
+                                self.set_vi(is & 15, addr);
+                                let v = self.read_data_vec4(addr);
+                                self.write_vf_masked(it, dest, v);
+                            }
+                            0x37 => {
+                                // SQD fs, (--it)
+                                let addr = self.vi[it & 15].wrapping_sub(1);
+                                self.set_vi(it & 15, addr);
+                                let mut cur = self.read_data_vec4(addr);
+                                apply_mask(&mut cur, self.vf[is], dest);
+                                self.write_data_vec4(addr, cur);
+                            }
                             0x38 => {
                                 // DIV Q, fs[fsf], ft[ftf]
                                 let fsf = ((lower >> 21) & 3) as usize;
@@ -675,6 +697,18 @@ impl VuUnit {
                                 } else {
                                     self.vf[is][fsf] / den
                                 };
+                            }
+                            0x64 => {
+                                // MFP ft
+                                self.write_vf_masked(it, dest, [self.p; 4]);
+                            }
+                            0x68 => {
+                                // XTOP it: read VIF1 latched double-buffer TOP qword address
+                                self.set_vi(it & 15, self.xtop);
+                            }
+                            0x69 => {
+                                // XITOP it: read VIF1 latched ITOP vertex/item count
+                                self.set_vi(it & 15, self.xitop);
                             }
                             0x6C => {
                                 // XGKICK is: kick GIF Path 1 packet straight from VU1 Data RAM into GS!

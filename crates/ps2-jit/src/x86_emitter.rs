@@ -868,4 +868,81 @@ impl X86Emitter {
         self.emit(0x89);
         self.emit_mem_base_index(src.lo(), base, index);
     }
+
+    // === M9: COP1 SSE conversions, comparisons & FCR31 bit ops ===
+
+    /// `ucomiss xmm_lhs, xmm_rhs`
+    pub fn ucomiss_rr(&mut self, lhs: u8, rhs: u8) {
+        self.emit(0x0F);
+        self.emit(0x2E);
+        self.modrm(3, lhs & 7, rhs & 7);
+    }
+
+    /// `cvtsi2ss xmm, src32` (`CVT.S.W`)
+    pub fn cvtsi2ss_xmm_r32(&mut self, xmm: u8, src: Reg64) {
+        self.emit(0xF3);
+        self.rex(false, (xmm >> 3) & 1, 0, src.hi());
+        self.emit(0x0F);
+        self.emit(0x2A);
+        self.modrm(3, xmm & 7, src.lo());
+    }
+
+    /// `cvttss2si dst32, xmm` (`CVT.W.S`)
+    pub fn cvttss2si_r32_xmm(&mut self, dst: Reg64, xmm: u8) {
+        self.emit(0xF3);
+        self.rex(false, dst.hi(), 0, (xmm >> 3) & 1);
+        self.emit(0x0F);
+        self.emit(0x2C);
+        self.modrm(3, dst.lo(), xmm & 7);
+    }
+
+    /// `sete al`
+    pub fn sete_al(&mut self) {
+        self.buf.extend_from_slice(&[0x0F, 0x94, 0xC0]);
+    }
+
+    /// `setbe al`
+    pub fn setbe_al(&mut self) {
+        self.buf.extend_from_slice(&[0x0F, 0x96, 0xC0]);
+    }
+
+    /// `setnp cl` (1 if not unordered / not NaN)
+    pub fn setnp_cl(&mut self) {
+        self.buf.extend_from_slice(&[0x0F, 0x9B, 0xC1]);
+    }
+
+    /// `movzx ecx, cl`
+    pub fn movzx_ecx_cl(&mut self) {
+        self.buf.extend_from_slice(&[0x0F, 0xB6, 0xC9]);
+    }
+
+    /// `and dst32, src32`
+    pub fn and_rr32(&mut self, dst: Reg64, src: Reg64) {
+        self.rex(false, src.hi(), 0, dst.hi());
+        self.emit(0x21);
+        self.modrm(3, src.lo(), dst.lo());
+    }
+
+    /// `or dst32, src32`
+    pub fn or_rr32(&mut self, dst: Reg64, src: Reg64) {
+        self.rex(false, src.hi(), 0, dst.hi());
+        self.emit(0x09);
+        self.modrm(3, src.lo(), dst.lo());
+    }
+
+    /// `test dst32, imm32`
+    pub fn test_ri32(&mut self, dst: Reg64, imm: u32) {
+        self.rex(false, 0, 0, dst.hi());
+        self.emit(0xF7);
+        self.modrm(3, 0, dst.lo());
+        self.emit_u32(imm);
+    }
+
+    /// `shl dst32, imm8`
+    pub fn shl32_imm8(&mut self, dst: Reg64, imm: u8) {
+        self.rex(false, 0, 0, dst.hi());
+        self.emit(0xC1);
+        self.modrm(3, 4, dst.lo());
+        self.emit(imm);
+    }
 }

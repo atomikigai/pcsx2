@@ -14,6 +14,10 @@ pub enum BranchCond {
     Gez,
     Lez,
     Gtz,
+    /// COP1 FPU condition false (`BC1F`: `(fcr31 & (1 << 23)) == 0`).
+    FpuFalse,
+    /// COP1 FPU condition true (`BC1T`: `(fcr31 & (1 << 23)) != 0`).
+    FpuTrue,
 }
 
 /// Terminal control-flow transition at the end of a compiled basic block.
@@ -299,6 +303,59 @@ pub enum IrOp {
     /// COP1 scalar FP32 min (`MIN.S` -> SSE `minss`).
     FMinS {
         fd: u8,
+        fs: u8,
+        ft: u8,
+    },
+    /// COP1 FPU accumulator ops (`ADDA.S`, `SUBA.S`, `MULA.S`, `MADD.S`, `MSUB.S`, `MADDA.S`, `MSUBA.S`).
+    FAddAS {
+        fs: u8,
+        ft: u8,
+    },
+    FSubAS {
+        fs: u8,
+        ft: u8,
+    },
+    FMulAS {
+        fs: u8,
+        ft: u8,
+    },
+    FMaddS {
+        fd: u8,
+        fs: u8,
+        ft: u8,
+    },
+    FMsubS {
+        fd: u8,
+        fs: u8,
+        ft: u8,
+    },
+    FMaddAS {
+        fs: u8,
+        ft: u8,
+    },
+    FMsubAS {
+        fs: u8,
+        ft: u8,
+    },
+    /// COP1 integer/float conversions (`CVT.S.W`, `CVT.W.S`).
+    FCvtSW {
+        fd: u8,
+        fs: u8,
+    },
+    FCvtWS {
+        fd: u8,
+        fs: u8,
+    },
+    /// COP1 comparisons setting `FCR31` bit 23 (`C.EQ.S`, `C.LT.S`, `C.LE.S`).
+    FCmpEqS {
+        fs: u8,
+        ft: u8,
+    },
+    FCmpLtS {
+        fs: u8,
+        ft: u8,
+    },
+    FCmpLeS {
         fs: u8,
         ft: u8,
     },
@@ -634,6 +691,22 @@ fn lift_simple_insn(pc: u32, word: u32) -> Option<IrOp> {
                 0x05 => IrOp::FAbsS { fd: sa, fs: rd },
                 0x06 => IrOp::FMovS { fd: sa, fs: rd },
                 0x07 => IrOp::FNegS { fd: sa, fs: rd },
+                0x18 => IrOp::FAddAS { fs: rd, ft: rt },
+                0x19 => IrOp::FSubAS { fs: rd, ft: rt },
+                0x1A => IrOp::FMulAS { fs: rd, ft: rt },
+                0x1C => IrOp::FMaddS {
+                    fd: sa,
+                    fs: rd,
+                    ft: rt,
+                },
+                0x1D => IrOp::FMsubS {
+                    fd: sa,
+                    fs: rd,
+                    ft: rt,
+                },
+                0x1E => IrOp::FMaddAS { fs: rd, ft: rt },
+                0x1F => IrOp::FMsubAS { fs: rd, ft: rt },
+                0x24 => IrOp::FCvtWS { fd: sa, fs: rd },
                 0x28 => IrOp::FMaxS {
                     fd: sa,
                     fs: rd,
@@ -644,8 +717,12 @@ fn lift_simple_insn(pc: u32, word: u32) -> Option<IrOp> {
                     fs: rd,
                     ft: rt,
                 },
+                0x32 => IrOp::FCmpEqS { fs: rd, ft: rt },
+                0x34 => IrOp::FCmpLtS { fs: rd, ft: rt },
+                0x36 => IrOp::FCmpLeS { fs: rd, ft: rt },
                 _ => IrOp::InterpretOne { pc },
             },
+            0x14 if funct == 0x20 => IrOp::FCvtSW { fd: sa, fs: rd },
             _ => IrOp::InterpretOne { pc },
         },
         0x1C if rd != 0 => match (funct, sa) {
@@ -866,6 +943,22 @@ pub fn compile_block(mem: &MemoryMap, start_pc: u32, max_insns: usize) -> Compil
                 fallthrough_pc: pc.wrapping_add(8),
                 delay_op: None,
             }),
+            0x11 if rs == 0x08 && rt == 0x00 => Some(BlockExit::CondBranch {
+                cond: BranchCond::FpuFalse,
+                rs: 0,
+                rt: 0,
+                taken_pc: btarget,
+                fallthrough_pc: pc.wrapping_add(8),
+                delay_op: None,
+            }),
+            0x11 if rs == 0x08 && rt == 0x01 => Some(BlockExit::CondBranch {
+                cond: BranchCond::FpuTrue,
+                rs: 0,
+                rt: 0,
+                taken_pc: btarget,
+                fallthrough_pc: pc.wrapping_add(8),
+                delay_op: None,
+            }),
             _ => None,
         };
 
@@ -890,8 +983,9 @@ pub fn compile_block(mem: &MemoryMap, start_pc: u32, max_insns: usize) -> Compil
             break;
         }
 
-        // Non-native control flow (SYSCALL, BREAK, ERET, Branch-Likely, REGIMM-link)
+        // Non-native control flow (SYSCALL, BREAK, ERET, Branch-Likely, COP1 Branch-Likely, REGIMM-link)
         let is_slow_cf = matches!(op, 0x01 | 0x14..=0x17)
+            || (op == 0x11 && rs == 0x08)
             || (op == 0x00 && matches!(funct, 0x0C | 0x0D))
             || (op == 0x10 && rs == 0x10 && funct == 0x18);
 

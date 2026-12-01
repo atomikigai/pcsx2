@@ -566,6 +566,31 @@ impl EeCpu {
             0x18 | 0x19 => {
                 self.set_gpr_u64(rt, self.gpr_u64(rs).wrapping_add((simm16 as i64) as u64));
             }
+            // LDL / LDR (64-bit unaligned little-endian loads)
+            0x1A => {
+                let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
+                let shift = (7 - (addr & 7)) * 8;
+                let mem_v = self.bus_read64(addr & !7, mem, dmac, hw, gs);
+                let reg_v = self.gpr_u64(rt);
+                let mask = if shift == 0 {
+                    0
+                } else {
+                    u64::MAX >> (64 - shift)
+                };
+                self.set_gpr_u64(rt, (reg_v & mask) | (mem_v << shift));
+            }
+            0x1B => {
+                let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
+                let shift = (addr & 7) * 8;
+                let mem_v = self.bus_read64(addr & !7, mem, dmac, hw, gs);
+                let reg_v = self.gpr_u64(rt);
+                let mask = if shift == 0 {
+                    0
+                } else {
+                    u64::MAX << (64 - shift)
+                };
+                self.set_gpr_u64(rt, (reg_v & mask) | (mem_v >> shift));
+            }
 
             // MMI (R5900 128-bit SIMD extensions)
             0x1C => self.exec_mmi(rs, rt, rd, sa, funct),
@@ -593,6 +618,19 @@ impl EeCpu {
                 let v = self.bus_read16(addr, mem, dmac, hw, gs) as i16 as i32;
                 self.set_gpr_i32(rt, v);
             }
+            // LWL (32-bit unaligned little-endian load left, sign-extended to 64-bit)
+            0x22 => {
+                let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
+                let shift = (3 - (addr & 3)) * 8;
+                let mem_v = self.bus_read32(addr & !3, mem, dmac, hw, gs);
+                let reg_v = self.gpr_u32(rt);
+                let mask = if shift == 0 {
+                    0
+                } else {
+                    u32::MAX >> (32 - shift)
+                };
+                self.set_gpr_i32(rt, ((reg_v & mask) | (mem_v << shift)) as i32);
+            }
             0x23 => {
                 let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
                 let v = self.bus_read32(addr, mem, dmac, hw, gs) as i32;
@@ -608,6 +646,19 @@ impl EeCpu {
                 let v = self.bus_read16(addr, mem, dmac, hw, gs) as u64;
                 self.set_gpr_u64(rt, v);
             }
+            // LWR (32-bit unaligned little-endian load right, sign-extended to 64-bit)
+            0x26 => {
+                let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
+                let shift = (addr & 3) * 8;
+                let mem_v = self.bus_read32(addr & !3, mem, dmac, hw, gs);
+                let reg_v = self.gpr_u32(rt);
+                let mask = if shift == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - shift)
+                };
+                self.set_gpr_i32(rt, ((reg_v & mask) | (mem_v >> shift)) as i32);
+            }
             0x27 => {
                 let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
                 let v = self.bus_read32(addr, mem, dmac, hw, gs) as u64;
@@ -622,11 +673,110 @@ impl EeCpu {
                 let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
                 self.bus_write16(addr, self.gpr_u32(rt) as u16, mem, dmac, hw, gs);
             }
+            // SWL (32-bit unaligned little-endian store left)
+            0x2A => {
+                let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
+                let aligned = addr & !3;
+                let shift = (3 - (addr & 3)) * 8;
+                let mem_v = self.bus_read32(aligned, mem, dmac, hw, gs);
+                let reg_v = self.gpr_u32(rt);
+                let mask = if shift == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - shift)
+                };
+                self.bus_write32(
+                    aligned,
+                    (mem_v & mask) | (reg_v >> shift),
+                    mem,
+                    dmac,
+                    hw,
+                    gs,
+                    vif0,
+                    vif1,
+                    vu0,
+                    vu1,
+                );
+            }
             0x2B => {
                 let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
                 self.bus_write32(
                     addr,
                     self.gpr_u32(rt),
+                    mem,
+                    dmac,
+                    hw,
+                    gs,
+                    vif0,
+                    vif1,
+                    vu0,
+                    vu1,
+                );
+            }
+            // SDL / SDR (64-bit unaligned little-endian stores)
+            0x2C => {
+                let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
+                let aligned = addr & !7;
+                let shift = (7 - (addr & 7)) * 8;
+                let mem_v = self.bus_read64(aligned, mem, dmac, hw, gs);
+                let reg_v = self.gpr_u64(rt);
+                let mask = if shift == 0 {
+                    0
+                } else {
+                    u64::MAX << (64 - shift)
+                };
+                self.bus_write64(
+                    aligned,
+                    (mem_v & mask) | (reg_v >> shift),
+                    mem,
+                    dmac,
+                    hw,
+                    gs,
+                    vif0,
+                    vif1,
+                    vu0,
+                    vu1,
+                );
+            }
+            0x2D => {
+                let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
+                let aligned = addr & !7;
+                let shift = (addr & 7) * 8;
+                let mem_v = self.bus_read64(aligned, mem, dmac, hw, gs);
+                let reg_v = self.gpr_u64(rt);
+                let mask = if shift == 0 {
+                    0
+                } else {
+                    u64::MAX >> (64 - shift)
+                };
+                self.bus_write64(
+                    aligned,
+                    (mem_v & mask) | (reg_v << shift),
+                    mem,
+                    dmac,
+                    hw,
+                    gs,
+                    vif0,
+                    vif1,
+                    vu0,
+                    vu1,
+                );
+            }
+            // SWR (32-bit unaligned little-endian store right)
+            0x2E => {
+                let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
+                let aligned = addr & !3;
+                let shift = (addr & 3) * 8;
+                let mem_v = self.bus_read32(aligned, mem, dmac, hw, gs);
+                let reg_v = self.gpr_u32(rt);
+                let mask = if shift == 0 {
+                    0
+                } else {
+                    u32::MAX >> (32 - shift)
+                };
+                self.bus_write32(
+                    aligned,
+                    (mem_v & mask) | (reg_v << shift),
                     mem,
                     dmac,
                     hw,
@@ -644,6 +794,12 @@ impl EeCpu {
                 let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
                 self.fpr[rt] = f32::from_bits(self.bus_read32(addr, mem, dmac, hw, gs));
             }
+            // LQC2 / SQC2 (128-bit VU0 vector load/store)
+            0x36 => {
+                let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32) & !0xF;
+                let qw = self.bus_read128(addr, mem, dmac, hw, gs);
+                vu0.set_vf_u128(rt, qw);
+            }
             0x39 => {
                 let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
                 self.bus_write32(
@@ -658,6 +814,11 @@ impl EeCpu {
                     vu0,
                     vu1,
                 );
+            }
+            0x3E => {
+                let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32) & !0xF;
+                let qw = vu0.vf_as_u128(rt);
+                self.bus_write128(addr, qw, mem, dmac, hw, gs, vif0, vif1, vu0, vu1);
             }
             // LD / SD
             0x37 => {

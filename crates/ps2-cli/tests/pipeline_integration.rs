@@ -2020,3 +2020,327 @@ fn re_engine_discovers_string_xrefs_and_lifts_inline_string_literals() {
         "decompiler must lift LUI+ADDIU string pointer into inline C literal:\n{decompiled}"
     );
 }
+
+#[test]
+fn ee_and_iop_unaligned_lwl_lwr_swl_swr_ldl_sdl_and_vu0_lqc2_sqc2_end_to_end() {
+    let mut m = Ps2Machine::new();
+    let i_type = |op: u32, rs: u32, rt: u32, imm: i16| -> u32 {
+        (op << 26) | (rs << 21) | (rt << 16) | ((imm as u16) as u32)
+    };
+
+    // 1. EE unaligned 32-bit (LWL/LWR/SWL/SWR) + 64-bit (LDL/LDR/SDL/SDR) at unaligned offsets (+1, +3)
+    //    and VU0 128-bit LQC2 / VADD / SQC2 macro vector pipeline
+    let data = 0x0020_0000usize;
+    let unaligned_u32: u32 = 0xDEAD_BEEF;
+    let unaligned_u64: u64 = 0x0123_4567_89AB_CDEF;
+    m.mem.ram_mut()[data + 1..data + 5].copy_from_slice(&unaligned_u32.to_le_bytes());
+    m.mem.ram_mut()[data + 11..data + 19].copy_from_slice(&unaligned_u64.to_le_bytes());
+
+    // Two 128-bit vec4s at 0x0020_0100 and 0x0020_0110 for VU0 LQC2/VADD/SQC2
+    let write_vec4 = |m: &mut Ps2Machine, addr: usize, v: [f32; 4]| {
+        for (i, f) in v.iter().enumerate() {
+            m.mem.ram_mut()[addr + i * 4..addr + i * 4 + 4]
+                .copy_from_slice(&f.to_bits().to_le_bytes());
+        }
+    };
+    write_vec4(&mut m, 0x0020_0100, [1.5, 2.5, 3.5, 4.5]);
+    write_vec4(&mut m, 0x0020_0110, [10.0, 20.0, 30.0, 40.0]);
+
+    // COP2 VADD.xyzw vf3, vf1, vf2: op=0x12, rs=0x10|(dest=0xF -> wait: COP2 upper encoding uses bits 21..24=dest, 16..20=ft, 11..15=fs, 6..10=fd, 0..5=0x28 VADD)
+    let vu0_vadd_vf3_vf1_vf2: u32 =
+        (0x12 << 26) | (0x1F << 21) | (2 << 16) | (1 << 11) | (3 << 6) | 0x28;
+
+    let ee_prog: &[u32] = &[
+        i_type(0x0F, 0, 8, 0x0020), // $t0 = 0x0020_0000
+        // Unaligned 32-bit load from +1 into $t1 via LWL +4, LWR +1, then store at +35 via SWL +38, SWR +35
+        i_type(0x22, 8, 9, 4),  // lwl $t1, 4($t0)
+        i_type(0x26, 8, 9, 1),  // lwr $t1, 1($t0)
+        i_type(0x2A, 8, 9, 38), // swl $t1, 38($t0)
+        i_type(0x2E, 8, 9, 35), // swr $t1, 35($t0)
+        // Unaligned 64-bit load from +11 into $t2 via LDL +18, LDR +11, then store at +45 via SDL +52, SDR +45
+        i_type(0x1A, 8, 10, 18), // ldl $t2, 18($t0)
+        i_type(0x1B, 8, 10, 11), // ldr $t2, 11($t0)
+        i_type(0x2C, 8, 10, 52), // sdl $t2, 52($t0)
+        i_type(0x2D, 8, 10, 45), // sdr $t2, 45($t0)
+        // VU0 LQC2 vf1, 0x100($t0); LQC2 vf2, 0x110($t0); VADD vf3, vf1, vf2; SQC2 vf3, 0x120($t0)
+        i_type(0x36, 8, 1, 0x100), // lqc2 $vf1, 0x100($t0)
+        i_type(0x36, 8, 2, 0x110), // lqc2 $vf2, 0x110($t0)
+        vu0_vadd_vf3_vf1_vf2,      // vadd.xyzw $vf3, $vf1, $vf2
+        i_type(0x3E, 8, 3, 0x120), // sqc2 $vf3, 0x120($t0)
+    ];
+    let base = 0x0010_0000usize;
+    for (i, &w) in ee_prog.iter().enumerate() {
+        m.mem.ram_mut()[base + i * 4..base + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    m.ee.reset_for_elf(base as u32);
+    for _ in 0..ee_prog.len() {
+        m.step();
+    }
+
+    assert_eq!(
+        m.ee.gpr_u32(9),
+        unaligned_u32,
+        "EE LWL+LWR must reconstruct unaligned u32"
+    );
+    assert_eq!(
+        u32::from_le_bytes(m.mem.ram()[data + 35..data + 39].try_into().unwrap()),
+        unaligned_u32,
+        "EE SWL+SWR must write exact unaligned u32"
+    );
+    assert_eq!(
+        m.ee.gpr_u64(10),
+        unaligned_u64,
+        "EE LDL+LDR must reconstruct unaligned u64"
+    );
+    assert_eq!(
+        u64::from_le_bytes(m.mem.ram()[data + 45..data + 53].try_into().unwrap()),
+        unaligned_u64,
+        "EE SDL+SDR must write exact unaligned u64"
+    );
+    for (i, expected) in [11.5f32, 22.5, 33.5, 44.5].iter().enumerate() {
+        let got = f32::from_bits(u32::from_le_bytes(
+            m.mem.ram()[0x0020_0120 + i * 4..0x0020_0124 + i * 4]
+                .try_into()
+                .unwrap(),
+        ));
+        assert_eq!(got, *expected, "VU0 LQC2+VADD+SQC2 lane {i} mismatch");
+    }
+
+    // 2. IOP R3000A unaligned LWL/LWR/SWL/SWR at IOP RAM offset +2 -> +21
+    let iop_data = 0x0001_0000usize;
+    let iop_val: u32 = 0xCAFE_1234;
+    m.mem.iop_ram_mut()[iop_data + 2..iop_data + 6].copy_from_slice(&iop_val.to_le_bytes());
+    let iop_prog: &[u32] = &[
+        i_type(0x0F, 0, 8, 0x0001), // lui $t0, 0x0001
+        i_type(0x22, 8, 9, 5),      // lwl $t1, 5($t0)
+        i_type(0x26, 8, 9, 2),      // lwr $t1, 2($t0)
+        i_type(0x2A, 8, 9, 24),     // swl $t1, 24($t0)
+        i_type(0x2E, 8, 9, 21),     // swr $t1, 21($t0)
+    ];
+    let iop_base = 0x0000_1000usize;
+    for (i, &w) in iop_prog.iter().enumerate() {
+        m.mem.iop_ram_mut()[iop_base + i * 4..iop_base + i * 4 + 4]
+            .copy_from_slice(&w.to_le_bytes());
+    }
+    m.iop.enabled = true;
+    m.iop.pc = iop_base as u32;
+    for _ in 0..iop_prog.len() {
+        m.iop.step(
+            &mut m.mem,
+            &mut m.hw.sif,
+            &mut m.spu2,
+            &mut m.sio2,
+            &mut m.cdvd,
+        );
+    }
+    assert_eq!(
+        m.iop.gpr[9], iop_val,
+        "IOP LWL+LWR must reconstruct unaligned u32"
+    );
+    assert_eq!(
+        u32::from_le_bytes(
+            m.mem.iop_ram()[iop_data + 21..iop_data + 25]
+                .try_into()
+                .unwrap()
+        ),
+        iop_val,
+        "IOP SWL+SWR must write exact unaligned u32"
+    );
+}
+
+#[test]
+fn vif1_double_buffer_stcycl_strow_usn_unpack_and_vu1_xtop_xitop() {
+    use ps2_core::{VifUnit, VuUnit};
+
+    let mut vif1 = VifUnit::new();
+    let mut vu1 = VuUnit::new_vu1();
+
+    // Upload a tiny VU1 microprogram at PC=0 that reads XTOP -> vi1 and XITOP -> vi2, then ends (E-bit)
+    // Lower encoding: top=0x40 (bits 25..31), it=reg, fd=0x1A, op6=0x3C (XTOP) / 0x3D (XITOP)
+    let nop_upper: u32 = 0x0000_02FF;
+    let nop_upper_end: u32 = 0x4000_02FF; // bit 30 = E (End microprogram after delay slot!)
+    let xtop_vi1: u32 = (0x40 << 25) | (1 << 16) | (0x1A << 6) | 0x3C;
+    let xitop_vi2: u32 = (0x40 << 25) | (2 << 16) | (0x1A << 6) | 0x3D;
+    let nop_lower: u32 = 0x8000_033C; // harmless nop-like lower (sub != known)
+    let write_vliw = |vu: &mut VuUnit, idx: usize, lower: u32, upper: u32| {
+        let off = idx * 8;
+        vu.code_mem_mut()[off..off + 4].copy_from_slice(&lower.to_le_bytes());
+        vu.code_mem_mut()[off + 4..off + 8].copy_from_slice(&upper.to_le_bytes());
+    };
+    write_vliw(&mut vu1, 0, xtop_vi1, nop_upper);
+    write_vliw(&mut vu1, 1, xitop_vi2, nop_upper_end);
+    write_vliw(&mut vu1, 2, nop_lower, nop_upper);
+
+    // 1. Configure double-buffering: BASE=0x10, OFFSET=0x20, ITOP=12
+    vif1.push_word(0x0300_0010, &mut vu1, None); // BASE = 0x10 (TOPS = 0x10)
+    vif1.push_word(0x0200_0020, &mut vu1, None); // OFFSET = 0x20
+    vif1.push_word(0x0400_000C, &mut vu1, None); // ITOP = 12
+
+    // 2. STCYCL WL=1, CL=2 (skip every other qword!), STROW=[100,200,300,400], MODE=1 (add ROW)
+    vif1.push_word(0x0100_0102, &mut vu1, None); // STCYCL WL=1, CL=2
+    vif1.push_word(0x3000_0000, &mut vu1, None); // STROW
+    vif1.push_word(100, &mut vu1, None);
+    vif1.push_word(200, &mut vu1, None);
+    vif1.push_word(300, &mut vu1, None);
+    vif1.push_word(400, &mut vu1, None);
+    vif1.push_word(0x0500_0001, &mut vu1, None); // STMOD = 1 (offset addition)
+
+    // 3. UNPACK V4-8 (cmd=0x6E), num=2, FLG=1 (adds TOPS=0x10), USN=0 (signed!), addr=0
+    //    2 vectors × 4 bytes = 2 words: [-1, 2, -3, 4] and [5, -6, 7, -8]
+    vif1.push_word(0x6E02_8000, &mut vu1, None);
+    vif1.push_word(u32::from_le_bytes([0xFF, 2, 0xFD, 4]), &mut vu1, None);
+    vif1.push_word(u32::from_le_bytes([5, 0xFA, 7, 0xF8]), &mut vu1, None);
+
+    // Verify signed unpack + ROW offset + STCYCL skipping stride (vec0 @ 0x10, vec1 @ 0x12!)
+    let v0 = vu1.read_data_qword(0x10).to_le_bytes();
+    let v0_lanes: [u32; 4] = [
+        u32::from_le_bytes(v0[0..4].try_into().unwrap()),
+        u32::from_le_bytes(v0[4..8].try_into().unwrap()),
+        u32::from_le_bytes(v0[8..12].try_into().unwrap()),
+        u32::from_le_bytes(v0[12..16].try_into().unwrap()),
+    ];
+    assert_eq!(
+        v0_lanes,
+        [99, 202, 297, 404],
+        "signed V4-8 + STROW MODE=1 mismatch"
+    );
+
+    let v1 = vu1.read_data_qword(0x12).to_le_bytes();
+    let v1_lanes: [u32; 4] = [
+        u32::from_le_bytes(v1[0..4].try_into().unwrap()),
+        u32::from_le_bytes(v1[4..8].try_into().unwrap()),
+        u32::from_le_bytes(v1[8..12].try_into().unwrap()),
+        u32::from_le_bytes(v1[12..16].try_into().unwrap()),
+    ];
+    assert_eq!(
+        v1_lanes,
+        [105, 194, 307, 392],
+        "STCYCL WL=1/CL=2 must place vec1 at TOPS+2 (0x12)"
+    );
+
+    // 4. First MSCAL 0: latches TOP=0x10 -> VU1 XTOP=0x10, XITOP=12, and flips TOPS -> 0x30!
+    vif1.push_word(0x1400_0000, &mut vu1, None);
+    assert_eq!(
+        vu1.vi[1], 0x10,
+        "first MSCAL must expose XTOP = BASE (0x10)"
+    );
+    assert_eq!(vu1.vi[2], 12, "XITOP must expose latched ITOP = 12");
+    assert_eq!(
+        vif1.tops, 0x30,
+        "MSCAL must flip double-buffer TOPS to BASE + OFFSET"
+    );
+
+    // 5. Second MSCAL 0 with new ITOP=7: latches TOP=0x30 and flips TOPS back to BASE=0x10!
+    vif1.push_word(0x0400_0007, &mut vu1, None); // ITOP = 7
+    vif1.push_word(0x1400_0000, &mut vu1, None);
+    assert_eq!(
+        vu1.vi[1], 0x30,
+        "second MSCAL must expose XTOP = BASE + OFFSET (0x30)"
+    );
+    assert_eq!(vu1.vi[2], 7);
+    assert_eq!(
+        vif1.tops, 0x10,
+        "second MSCAL must flip double-buffer TOPS back to BASE"
+    );
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn native_x86_64_jit_cop1_madd_cvt_cmp_and_self_chained_bc1t_loop_parity() {
+    use ps2_jit::{BlockCache, NativeJit};
+
+    let i_type = |op: u32, rs: u32, rt: u32, imm: i16| -> u32 {
+        (op << 26) | (rs << 21) | (rt << 16) | ((imm as u16) as u32)
+    };
+    let cop1_s = |ft: u32, fs: u32, fd: u32, funct: u32| -> u32 {
+        (0x11 << 26) | (0x10 << 21) | (ft << 16) | (fs << 11) | (fd << 6) | funct
+    };
+    let cvt_s_w =
+        |fs: u32, fd: u32| -> u32 { (0x11 << 26) | (0x14 << 21) | (fs << 11) | (fd << 6) | 0x20 };
+    let bc1t = |offset: i16| -> u32 {
+        (0x11 << 26) | (0x08 << 21) | (0x01 << 16) | ((offset as u16) as u32)
+    };
+
+    // Block 1 (setup @ 0x0010_0000): convert ints to floats, compute MULA.S + MADD.S + CVT.W.S, fall into loop!
+    // Block 2 (self-loop @ 0x0010_0030): accumulate $f1 += $f2 while $f1 < $f3 using C.LT.S + BC1T!
+    let setup_prog: &[u32] = &[
+        i_type(0x09, 0, 8, 5),                                // $t0 = 5
+        i_type(0x09, 0, 9, 3),                                // $t1 = 3
+        i_type(0x09, 0, 10, 20),                              // $t2 = 20
+        (0x11 << 26) | (0x04 << 21) | (8 << 16) | (1 << 11),  // mtc1 $t0, $f1
+        (0x11 << 26) | (0x04 << 21) | (9 << 16) | (2 << 11),  // mtc1 $t1, $f2
+        (0x11 << 26) | (0x04 << 21) | (10 << 16) | (3 << 11), // mtc1 $t2, $f3
+        cvt_s_w(1, 1),                                        // cvt.s.w $f1, $f1 (5.0)
+        cvt_s_w(2, 2),                                        // cvt.s.w $f2, $f2 (3.0)
+        cvt_s_w(3, 3),                                        // cvt.s.w $f3, $f3 (20.0)
+        cop1_s(2, 1, 0, 0x1A),                                // mula.s  $f1, $f2  -> ACC = 15.0
+        cop1_s(2, 2, 4, 0x1C), // madd.s  $f4, $f2, $f2 -> $f4 = 15.0 + 9.0 = 24.0
+        cop1_s(0, 4, 5, 0x24), // cvt.w.s $f5, $f4  -> int 24
+        (0x11 << 26) | (11 << 16) | (5 << 11), // mfc1 $t3, $f5     -> 24
+        // Self-chained FPU loop (starts at index 13 = 0x0010_0034):
+        //   add.s  $f1, $f1, $f2     (5 -> 8 -> 11 -> 14 -> 17 -> 20)
+        //   c.lt.s $f1, $f3          ($f1 < 20.0)
+        //   bc1t   -3                (branch back to add.s!)
+        //   addiu  $t4, $t4, 1       (delay slot: counts 5 loop iterations!)
+        cop1_s(2, 1, 1, 0x00),
+        cop1_s(3, 1, 0, 0x34), // c.lt.s $f1, $f3
+        bc1t(-3),
+        i_type(0x09, 12, 12, 1), // delay slot: $t4 += 1
+        i_type(0x09, 0, 13, 99), // post-loop marker $t5 = 99
+    ];
+
+    let setup = || -> Ps2Machine {
+        let mut m = Ps2Machine::new();
+        let base = 0x0010_0000usize;
+        for (i, &w) in setup_prog.iter().enumerate() {
+            m.mem.ram_mut()[base + i * 4..base + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        m.ee.reset_for_elf(base as u32);
+        m
+    };
+
+    // 1. Reference interpreter (run until PC reaches end of program)
+    let end_pc = 0x0010_0000u32 + (setup_prog.len() as u32) * 4;
+    let mut m_interp = setup();
+    while m_interp.ee.pc < end_pc {
+        m_interp.step();
+    }
+
+    // 2. Tier-1 Micro-IR JIT
+    let mut m_ir = setup();
+    let mut ir = BlockCache::new();
+    while m_ir.ee.pc < end_pc {
+        ir.execute_block(&mut m_ir);
+    }
+
+    // 3. Tier-2 Native x86_64 SSE Dynarec (with native self-loop chaining on BC1T!)
+    let mut m_native = setup();
+    let mut native = NativeJit::new(256 * 1024).expect("NativeJit");
+    while m_native.ee.pc < end_pc {
+        native.execute_block(&mut m_native);
+    }
+
+    assert_eq!(
+        native.stats.fallback_ops_emitted, 0,
+        "all M9 COP1 MULA/MADD/CVT/C.LT/BC1T ops must compile natively with 0 fallbacks!"
+    );
+    assert!(
+        native.stats.self_chained_loops >= 1,
+        "BC1T backward loop must trigger native x86_64 self-loop chaining"
+    );
+    assert_eq!(m_native.ee.gpr, m_interp.ee.gpr);
+    assert_eq!(m_ir.ee.gpr, m_interp.ee.gpr);
+    assert_eq!(m_native.ee.fpu_acc.to_bits(), m_interp.ee.fpu_acc.to_bits());
+    assert_eq!(m_native.ee.fcr31, m_interp.ee.fcr31);
+    for i in 0..32 {
+        assert_eq!(
+            m_native.ee.fpr[i].to_bits(),
+            m_interp.ee.fpr[i].to_bits(),
+            "FPR $f{i} mismatch"
+        );
+    }
+    assert_eq!(m_native.ee.gpr_u32(11), 24); // CVT.W.S(MADD.S) = 24
+    assert_eq!(m_native.ee.gpr_u32(12), 5); // 5 BC1T loop iterations
+    assert_eq!(m_native.ee.gpr_u32(13), 99); // post-loop marker
+    assert_eq!(m_native.ee.fpr[1], 20.0);
+}

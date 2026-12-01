@@ -509,6 +509,18 @@ impl IopCpu {
                 let v = self.read16(addr, mem, sif, spu2, sio2, cdvd) as i16 as i32 as u32;
                 self.set_gpr(rt, v);
             }
+            0x22 => {
+                // LWL
+                let addr = self.gpr[rs].wrapping_add(simm16 as u32);
+                let shift = (3 - (addr & 3)) * 8;
+                let mem_v = self.read32(addr & !3, mem, sif, spu2, sio2, cdvd);
+                let mask = if shift == 0 {
+                    0
+                } else {
+                    u32::MAX >> (32 - shift)
+                };
+                self.set_gpr(rt, (self.gpr[rt] & mask) | (mem_v << shift));
+            }
             0x23 => {
                 let addr = self.gpr[rs].wrapping_add(simm16 as u32);
                 let val = self.read32(addr, mem, sif, spu2, sio2, cdvd);
@@ -524,6 +536,18 @@ impl IopCpu {
                 let v = self.read16(addr, mem, sif, spu2, sio2, cdvd) as u32;
                 self.set_gpr(rt, v);
             }
+            0x26 => {
+                // LWR
+                let addr = self.gpr[rs].wrapping_add(simm16 as u32);
+                let shift = (addr & 3) * 8;
+                let mem_v = self.read32(addr & !3, mem, sif, spu2, sio2, cdvd);
+                let mask = if shift == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - shift)
+                };
+                self.set_gpr(rt, (self.gpr[rt] & mask) | (mem_v >> shift));
+            }
             0x28 => {
                 let addr = self.gpr[rs].wrapping_add(simm16 as u32);
                 self.write8(addr, self.gpr[rt] as u8, mem, sif, spu2, sio2, cdvd);
@@ -532,9 +556,51 @@ impl IopCpu {
                 let addr = self.gpr[rs].wrapping_add(simm16 as u32);
                 self.write16(addr, self.gpr[rt] as u16, mem, sif, spu2, sio2, cdvd);
             }
+            0x2A => {
+                // SWL
+                let addr = self.gpr[rs].wrapping_add(simm16 as u32);
+                let aligned = addr & !3;
+                let shift = (3 - (addr & 3)) * 8;
+                let mem_v = self.read32(aligned, mem, sif, spu2, sio2, cdvd);
+                let mask = if shift == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - shift)
+                };
+                self.write32(
+                    aligned,
+                    (mem_v & mask) | (self.gpr[rt] >> shift),
+                    mem,
+                    sif,
+                    spu2,
+                    sio2,
+                    cdvd,
+                );
+            }
             0x2B => {
                 let addr = self.gpr[rs].wrapping_add(simm16 as u32);
                 self.write32(addr, self.gpr[rt], mem, sif, spu2, sio2, cdvd);
+            }
+            0x2E => {
+                // SWR
+                let addr = self.gpr[rs].wrapping_add(simm16 as u32);
+                let aligned = addr & !3;
+                let shift = (addr & 3) * 8;
+                let mem_v = self.read32(aligned, mem, sif, spu2, sio2, cdvd);
+                let mask = if shift == 0 {
+                    0
+                } else {
+                    u32::MAX >> (32 - shift)
+                };
+                self.write32(
+                    aligned,
+                    (mem_v & mask) | (self.gpr[rt] << shift),
+                    mem,
+                    sif,
+                    spu2,
+                    sio2,
+                    cdvd,
+                );
             }
             _ => {}
         }
