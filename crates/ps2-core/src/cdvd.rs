@@ -1,13 +1,424 @@
-//! PlayStation 2 CDVD / ISO9660 disc reader: parses Primary Volume Descriptor,
-//! navigates directories, decodes `SYSTEM.CNF`, and extracts `BOOT2` PS2 ELF images.
+//! PlayStation 2 CDVD hardware controller (IOP `0x1F40_2000..0x1F40_201F`),
+//! Real-Time Clock (RTC), MechaCon NVRAM/Config S-commands, N-command disc sector DMA,
+//! and ISO9660 disc image parser (`SYSTEM.CNF` → `BOOT2` ELF).
 
 #![forbid(unsafe_code)]
+
+use std::collections::VecDeque;
 
 use crate::error::{CoreError, CoreResult};
 
 const SECTOR_ISO: usize = 2048;
 const SECTOR_RAW: usize = 2352;
 const RAW_DATA_OFFSET: usize = 24;
+
+/// PS2 CDVD disc type reported by register `0x1F40_200F`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CdvdDiscType {
+    NoDisc = 0x00,
+    Ps2Cd = 0x12,
+    Ps2Dvd = 0x14,
+}
+
+/// PlayStation 2 Real-Time Clock (BCD-encoded, queried by `OSDSYS` via S-command `0x08`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ps2Rtc {
+    pub second: u8,
+    pub minute: u8,
+    pub hour: u8,
+    pub day: u8,
+    pub month: u8,
+    /// Years since 2000 (`0..=99`).
+    pub year: u8,
+}
+
+impl Default for Ps2Rtc {
+    fn default() -> Self {
+        Self {
+            second: 0,
+            minute: 0,
+            hour: 12,
+            day: 1,
+            month: 1,
+            year: 26, // 2026
+        }
+    }
+}
+
+impl Ps2Rtc {
+    #[inline]
+    const fn to_bcd(v: u8) -> u8 {
+        ((v / 10) << 4) | (v % 10)
+    }
+
+    #[inline]
+    const fn from_bcd(b: u8) -> u8 {
+        ((b >> 4) & 0xF) * 10 + (b & 0xF)
+    }
+
+    /// Encodes the PS2 `ReadClock` (`S-cmd 0x08`) 8-byte response.
+    pub const fn to_scmd_bytes(&self) -> [u8; 8] {
+        [
+            0x00, // status = OK
+            Self::to_bcd(self.second),
+            Self::to_bcd(self.minute),
+            Self::to_bcd(self.hour),
+            0x00, // padding byte
+            Self::to_bcd(self.day),
+            Self::to_bcd(self.month),
+            Self::to_bcd(self.year),
+        ]
+    }
+
+    /// Decodes the PS2 `WriteClock` (`S-cmd 0x09`) 7-byte BCD payload.
+    pub fn from_scmd_params(&mut self, params: &[u8]) {
+        if params.len() >= 7 {
+            self.second = Self::from_bcd(params[0]).min(59);
+            self.minute = Self::from_bcd(params[1]).min(59);
+            self.hour = Self::from_bcd(params[2]).min(23);
+            self.day = Self::from_bcd(params[4]).clamp(1, 31);
+            self.month = Self::from_bcd(params[5]).clamp(1, 12);
+            self.year = Self::from_bcd(params[6]).min(99);
+        }
+    }
+}
+
+/// PlayStation 2 CDVD hardware controller mapped on the IOP bus at `0x1F40_2000..=0x1F40_201F`.
+///
+/// Implements MechaCon S-commands (`ReadClock` RTC, `ReadNvm`/`WriteNvm`, `Open/Read/Write/CloseConfig`,
+/// `GetMechaConVersion`), N-commands (`ReadCD`/`ReadDVD`/`Seek`/`Standby`/`Pause`), and sector
+/// buffering for IOP DMA channel 3 (`CDVD`).
+#[derive(Debug, Clone)]
+pub struct CdvdController {
+    pub n_cmd: u8,
+    pub n_params: VecDeque<u8>,
+    pub s_cmd: u8,
+    pub s_params: VecDeque<u8>,
+    pub s_result: VecDeque<u8>,
+
+    pub error: u8,
+    pub intr_stat: u8,
+    pub status: u8,
+    pub sticky_status: u8,
+    pub disc_type: CdvdDiscType,
+
+    pub rtc: Ps2Rtc,
+    pub nvram: [u8; 1024],
+    config_block: [u8; 16],
+    config_open: bool,
+
+    disc_bytes: Vec<u8>,
+    disc_sector_size: usize,
+    pub current_lba: u32,
+    pub read_buffer: VecDeque<u8>,
+
+    pub irq_pending: bool,
+    pub n_commands_exec: u64,
+    pub s_commands_exec: u64,
+    pub sectors_read: u64,
+}
+
+impl Default for CdvdController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CdvdController {
+    pub fn new() -> Self {
+        let mut ctrl = Self {
+            n_cmd: 0,
+            n_params: VecDeque::with_capacity(16),
+            s_cmd: 0,
+            s_params: VecDeque::with_capacity(16),
+            s_result: VecDeque::with_capacity(32),
+            error: 0,
+            intr_stat: 0,
+            status: 0x02, // Pause / Ready
+            sticky_status: 0x02,
+            disc_type: CdvdDiscType::NoDisc,
+            rtc: Ps2Rtc::default(),
+            nvram: [0u8; 1024],
+            config_block: [0u8; 16],
+            config_open: false,
+            disc_bytes: Vec::new(),
+            disc_sector_size: SECTOR_ISO,
+            current_lba: 0,
+            read_buffer: VecDeque::new(),
+            irq_pending: false,
+            n_commands_exec: 0,
+            s_commands_exec: 0,
+            sectors_read: 0,
+        };
+        ctrl.init_default_nvram();
+        ctrl
+    }
+
+    fn init_default_nvram(&mut self) {
+        self.nvram.fill(0);
+        // Valid OSDSYS language/timezone/video defaults (English, NTSC, 4:3, OSD initialized)
+        // Word 0x1E0..0x1EF (bytes 0x3C0..0x3DF): OSDSYS config area
+        self.nvram[0x3C0] = 0x00;
+        self.nvram[0x3C1] = 0x01; // English
+        self.nvram[0x3C2] = 0x00;
+        self.nvram[0x3C3] = 0x00;
+    }
+
+    pub fn reset(&mut self) {
+        self.n_cmd = 0;
+        self.n_params.clear();
+        self.s_cmd = 0;
+        self.s_params.clear();
+        self.s_result.clear();
+        self.error = 0;
+        self.intr_stat = 0;
+        self.status = 0x02;
+        self.sticky_status = 0x02;
+        self.current_lba = 0;
+        self.read_buffer.clear();
+        self.irq_pending = false;
+        self.config_open = false;
+    }
+
+    /// Mounts a raw ISO9660 disc image for IOP CDVD N-command sector reads (`ReadCD`/`ReadDVD`).
+    pub fn mount_disc_bytes(&mut self, data: Vec<u8>, sector_size: usize) {
+        self.disc_sector_size = if sector_size == SECTOR_RAW {
+            SECTOR_RAW
+        } else {
+            SECTOR_ISO
+        };
+        self.disc_type = if data.len() > 700 * 1024 * 1024 {
+            CdvdDiscType::Ps2Dvd
+        } else {
+            CdvdDiscType::Ps2Cd
+        };
+        self.disc_bytes = data;
+        self.status = 0x02; // Ready/Pause
+        self.sticky_status = 0x02;
+    }
+
+    /// Pops one 32-bit little-endian word from the CDVD sector read buffer (used by IOP DMA ch3).
+    pub fn pop_dma_word(&mut self) -> Option<u32> {
+        if self.read_buffer.len() < 4 {
+            return None;
+        }
+        let b0 = self.read_buffer.pop_front()?;
+        let b1 = self.read_buffer.pop_front()?;
+        let b2 = self.read_buffer.pop_front()?;
+        let b3 = self.read_buffer.pop_front()?;
+        Some(u32::from_le_bytes([b0, b1, b2, b3]))
+    }
+
+    /// Reads an 8-bit CDVD register at offset `0x00..=0x1F` (base `0x1F40_2000`).
+    pub fn read8(&mut self, offset: u32) -> u8 {
+        match offset & 0x1F {
+            0x04 => self.n_cmd,
+            // N_READY: bit 6 = Ready (0x40), bit 7 = Busy (0 when ready)
+            0x05 => 0x40,
+            0x06 => self.error,
+            0x08 => self.intr_stat,
+            0x0A => self.status,
+            0x0B => {
+                let s = self.sticky_status;
+                self.sticky_status = self.status;
+                s
+            }
+            0x0F => self.disc_type as u8,
+            0x16 => self.s_cmd,
+            // S_STATUS: bit 6 (0x40) = result FIFO empty
+            0x17 => {
+                if self.s_result.is_empty() {
+                    0x40
+                } else {
+                    0x00
+                }
+            }
+            0x18 => self.s_result.pop_front().unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    /// Writes an 8-bit CDVD register at offset `0x00..=0x1F` (base `0x1F40_2000`).
+    /// Returns `true` if a CDVD interrupt (IOP INTC bit 2) should be raised.
+    pub fn write8(&mut self, offset: u32, val: u8) -> bool {
+        match offset & 0x1F {
+            0x04 => {
+                self.n_cmd = val;
+                self.execute_n_cmd(val)
+            }
+            0x05 => {
+                if self.n_params.len() < 16 {
+                    self.n_params.push_back(val);
+                }
+                false
+            }
+            0x07 => {
+                // BREAK / Abort current N-command
+                self.status = 0x02;
+                self.n_params.clear();
+                false
+            }
+            0x08 => {
+                // Write-1-to-clear interrupt status bits
+                self.intr_stat &= !val;
+                if self.intr_stat == 0 {
+                    self.irq_pending = false;
+                }
+                false
+            }
+            0x16 => {
+                self.s_cmd = val;
+                self.execute_s_cmd(val);
+                false
+            }
+            0x17 => {
+                if self.s_params.len() < 16 {
+                    self.s_params.push_back(val);
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn execute_n_cmd(&mut self, cmd: u8) -> bool {
+        self.n_commands_exec += 1;
+        self.error = 0;
+        let params: Vec<u8> = self.n_params.drain(..).collect();
+
+        match cmd {
+            0x02..=0x04 => {
+                // Standby / Stop / Pause
+                self.status = 0x02;
+                self.sticky_status = 0x02;
+                self.intr_stat |= 0x02; // CommandComplete
+                self.irq_pending = true;
+                true
+            }
+            0x05 => {
+                // Seek: 4-byte LE LBA
+                if params.len() >= 4 {
+                    self.current_lba =
+                        u32::from_le_bytes([params[0], params[1], params[2], params[3]]);
+                }
+                self.status = 0x02;
+                self.sticky_status = 0x02;
+                self.intr_stat |= 0x02;
+                self.irq_pending = true;
+                true
+            }
+            0x06 | 0x08 => {
+                // ReadCD (0x06) / ReadDVD (0x08):
+                // params[0..4] = LBA (u32 LE), params[4..8] = sector count (u32 LE)
+                let lba = if params.len() >= 4 {
+                    u32::from_le_bytes([params[0], params[1], params[2], params[3]])
+                } else {
+                    self.current_lba
+                };
+                let count = if params.len() >= 8 {
+                    u32::from_le_bytes([params[4], params[5], params[6], params[7]]).clamp(1, 256)
+                } else {
+                    1
+                };
+                self.read_buffer.clear();
+                for i in 0..count {
+                    let cur = lba.wrapping_add(i);
+                    if let Some(sec) = read_sector(&self.disc_bytes, self.disc_sector_size, cur) {
+                        self.read_buffer.extend(sec);
+                    } else {
+                        self.read_buffer
+                            .extend(std::iter::repeat_n(0u8, SECTOR_ISO));
+                    }
+                    self.sectors_read += 1;
+                }
+                self.current_lba = lba.wrapping_add(count);
+                self.status = 0x02;
+                self.sticky_status = 0x06; // Read completed
+                self.intr_stat |= 0x03; // DataReady (0x01) | CommandComplete (0x02)
+                self.irq_pending = true;
+                true
+            }
+            _ => {
+                self.intr_stat |= 0x02;
+                self.irq_pending = true;
+                true
+            }
+        }
+    }
+
+    fn execute_s_cmd(&mut self, cmd: u8) {
+        self.s_commands_exec += 1;
+        self.s_result.clear();
+        let params: Vec<u8> = self.s_params.drain(..).collect();
+
+        match cmd {
+            // SubCmd: 0x00 = GetMechaConVersion
+            0x03 => {
+                let sub = params.first().copied().unwrap_or(0);
+                if sub == 0x00 {
+                    self.s_result.extend([0x03, 0x06, 0x02, 0x00]);
+                } else {
+                    self.s_result.push_back(0x00);
+                }
+            }
+            // PowerOff / Status
+            0x05 => self.s_result.push_back(0x00),
+            // ReadClock (RTC)
+            0x08 => self.s_result.extend(self.rtc.to_scmd_bytes()),
+            // WriteClock (RTC)
+            0x09 => {
+                self.rtc.from_scmd_params(&params);
+                self.s_result.push_back(0x00);
+            }
+            // ReadNvm (2-byte BE word address → [0x00, hi, lo])
+            0x12 => {
+                let word_addr = if params.len() >= 2 {
+                    u16::from_be_bytes([params[0], params[1]]) as usize
+                } else {
+                    0
+                };
+                let byte_off = (word_addr * 2) & 0x3FE;
+                self.s_result
+                    .extend([0x00, self.nvram[byte_off], self.nvram[byte_off + 1]]);
+            }
+            // WriteNvm (2-byte BE word addr + 2-byte BE value)
+            0x13 => {
+                if params.len() >= 4 {
+                    let word_addr = u16::from_be_bytes([params[0], params[1]]) as usize;
+                    let byte_off = (word_addr * 2) & 0x3FE;
+                    self.nvram[byte_off] = params[2];
+                    self.nvram[byte_off + 1] = params[3];
+                }
+                self.s_result.push_back(0x00);
+            }
+            // ForbidDVD
+            0x15 => self.s_result.push_back(0x05),
+            // ReadModel
+            0x1E => self.s_result.extend([0x00, 0x00, 0x00]),
+            // OpenConfig (OSDSYS)
+            0x40 => {
+                self.config_open = true;
+                self.s_result.push_back(0x00);
+            }
+            // ReadConfig (16-byte block)
+            0x41 => self.s_result.extend(self.config_block),
+            // WriteConfig (16-byte block)
+            0x42 => {
+                for (i, &b) in params.iter().take(16).enumerate() {
+                    self.config_block[i] = b;
+                }
+                self.s_result.push_back(0x00);
+            }
+            // CloseConfig
+            0x43 => {
+                self.config_open = false;
+                self.s_result.push_back(0x00);
+            }
+            _ => self.s_result.push_back(0x00),
+        }
+    }
+}
 
 /// Parsed `SYSTEM.CNF` boot configuration from a PS2 disc.
 #[derive(Debug, Clone)]

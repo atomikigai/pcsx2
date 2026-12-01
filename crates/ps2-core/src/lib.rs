@@ -26,14 +26,16 @@ pub mod vif;
 pub mod vu;
 
 pub use bios::{BiosInfo, RomDirEntry};
-pub use cdvd::{Iso9660Disc, IsoEntry, SystemCnf, build_synthetic_ps2_iso};
+pub use cdvd::{
+    CdvdController, CdvdDiscType, Iso9660Disc, IsoEntry, Ps2Rtc, SystemCnf, build_synthetic_ps2_iso,
+};
 pub use demo::build_builtin_demo_elf;
 pub use dmac::{DmaChannelId, DmaTransferEvent, Dmac};
 pub use ee::{EeCpu, GPR_NAMES, SyscallEvent, syscall_name};
 pub use elf::{ElfImage, ElfSection, ElfSegment, ElfSymbol};
 pub use error::{CoreError, CoreResult};
 pub use hw::{EeHw, EeTimer, Intc};
-pub use iop::{IopCpu, IopDmaChannel};
+pub use iop::{IopCpu, IopDmaChannel, IopTimer, iop_irq};
 pub use machine::{Ps2Machine, StopReason, TraceEntry};
 pub use memory::{
     BIOS_ROM_SIZE, IOP_RAM_SIZE, MAIN_RAM_SIZE, MemRegion, MemoryMap, SCRATCHPAD_SIZE,

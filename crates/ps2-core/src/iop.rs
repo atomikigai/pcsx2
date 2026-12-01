@@ -1,14 +1,138 @@
 //! PlayStation 2 I/O Processor (IOP): MIPS I R3000A 32-bit CPU (36.864 MHz),
-//! IOP INTC, IOP Scratchpad, and SIF0/SIF1 DMA channels bridging to the EE.
+//! IOP INTC + hardware interrupt delivery, IOP Timers T0..T5 (16-bit & 32-bit),
+//! IOP Scratchpad, CDVD MMIO + DMA ch3, SPU2, SIO2, and SIF0/SIF1 DMA channels.
 
 #![forbid(unsafe_code)]
 
+use crate::cdvd::CdvdController;
 use crate::memory::{IOP_RAM_SIZE, MemoryMap};
 use crate::sif::SifBridge;
 use crate::sio2::Sio2;
 use crate::spu2::Spu2;
 
-/// IOP DMA channel state (ch9 = SIF0 IOP→EE, ch10 = SIF1 EE→IOP).
+/// IOP INTC IRQ bit masks (`0x1F80_1070` / `0x1F80_1074`).
+pub mod iop_irq {
+    pub const VBLANK_START: u32 = 1 << 0;
+    pub const CDVD: u32 = 1 << 2;
+    pub const DMA: u32 = 1 << 3;
+    pub const TIMER0: u32 = 1 << 4;
+    pub const TIMER1: u32 = 1 << 5;
+    pub const TIMER2: u32 = 1 << 6;
+    pub const VBLANK_END: u32 = 1 << 11;
+    pub const TIMER3: u32 = 1 << 14;
+    pub const TIMER4: u32 = 1 << 15;
+    pub const TIMER5: u32 = 1 << 16;
+    pub const SIO2: u32 = 1 << 17;
+}
+
+/// IOP hardware root counter (T0..T2 are 16-bit; T3..T5 are 32-bit).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IopTimer {
+    pub count: u32,
+    pub mode: u32,
+    pub target: u32,
+    pub is_32bit: bool,
+    sub_cycles: u32,
+}
+
+impl IopTimer {
+    pub const fn new(is_32bit: bool) -> Self {
+        Self {
+            count: 0,
+            mode: 0,
+            target: 0,
+            is_32bit,
+            sub_cycles: 0,
+        }
+    }
+
+    /// Reads `MODE` and clears sticky status bits 11 (Compare) and 12 (Overflow).
+    pub fn read_mode(&mut self) -> u32 {
+        let v = self.mode;
+        self.mode &= !((1 << 11) | (1 << 12));
+        v
+    }
+
+    /// Writes `MODE` and resets `COUNT` to 0 (hardware behavior on PS1/PS2 IOP timers).
+    pub fn write_mode(&mut self, val: u32) {
+        self.mode = (val & 0x07FF) | (1 << 10); // Bit 10 = IRQ not yet triggered (active-low)
+        self.count = 0;
+        self.sub_cycles = 0;
+    }
+
+    /// Advances the timer by `iop_cycles`. Returns `true` if an IRQ was triggered.
+    pub fn tick(&mut self, iop_cycles: u32, idx: usize) -> bool {
+        // Prescaler selection based on timer index & mode bits 8..9 / 13..14
+        let div = match idx {
+            2 => {
+                if (self.mode & (1 << 9)) != 0 {
+                    8
+                } else {
+                    1
+                }
+            }
+            4 | 5 => match (self.mode >> 13) & 3 {
+                1 => 8,
+                2 => 16,
+                3 => 256,
+                _ => 1,
+            },
+            _ => 1,
+        };
+        self.sub_cycles = self.sub_cycles.wrapping_add(iop_cycles);
+        let ticks = self.sub_cycles / div;
+        self.sub_cycles %= div;
+        if ticks == 0 {
+            return false;
+        }
+
+        let prev = self.count;
+        let next_u64 = (prev as u64) + (ticks as u64);
+        let mut irq = false;
+
+        // Compare match against TARGET
+        if self.target > 0
+            && (prev as u64) < (self.target as u64)
+            && next_u64 >= (self.target as u64)
+        {
+            self.mode |= 1 << 11; // Reached target
+            if (self.mode & (1 << 4)) != 0 {
+                // Bit 4: IRQ on target
+                self.mode &= !(1 << 10);
+                irq = true;
+            }
+            if (self.mode & (1 << 3)) != 0 {
+                // Bit 3: Reset counter on target
+                self.count = (next_u64 - self.target as u64) as u32;
+                if !self.is_32bit {
+                    self.count &= 0xFFFF;
+                }
+                return irq;
+            }
+        }
+
+        // Overflow check
+        let limit: u64 = if self.is_32bit {
+            0x1_0000_0000
+        } else {
+            0x1_0000
+        };
+        if next_u64 >= limit {
+            self.mode |= 1 << 12; // Overflow
+            if (self.mode & (1 << 5)) != 0 {
+                // Bit 5: IRQ on overflow
+                self.mode &= !(1 << 10);
+                irq = true;
+            }
+            self.count = (next_u64 & (limit - 1)) as u32;
+        } else {
+            self.count = next_u64 as u32;
+        }
+        irq
+    }
+}
+
+/// IOP DMA channel state (ch3 = CDVD, ch9 = SIF0 IOP→EE, ch10 = SIF1 EE→IOP).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IopDmaChannel {
     pub madr: u32,
@@ -33,7 +157,11 @@ pub struct IopCpu {
     pub i_mask: u32,
     pub i_ctrl: u32,
 
-    // IOP SIF DMA channels
+    // IOP Hardware Timers T0..T5 (T0..T2 = 16-bit, T3..T5 = 32-bit)
+    pub timers: [IopTimer; 6],
+
+    // IOP DMA channels (ch3 = CDVD, ch9 = SIF0, ch10 = SIF1)
+    pub dma_cdvd: IopDmaChannel,
     pub dma_sif0: IopDmaChannel,
     pub dma_sif1: IopDmaChannel,
 
@@ -41,6 +169,7 @@ pub struct IopCpu {
     pub halted: bool,
     pub insns_executed: u64,
     pub dma_transfers: u64,
+    pub irqs_delivered: u64,
     cycle_accum: u64,
 }
 
@@ -63,12 +192,22 @@ impl IopCpu {
             i_stat: 0,
             i_mask: 0,
             i_ctrl: 0,
+            timers: [
+                IopTimer::new(false),
+                IopTimer::new(false),
+                IopTimer::new(false),
+                IopTimer::new(true),
+                IopTimer::new(true),
+                IopTimer::new(true),
+            ],
+            dma_cdvd: IopDmaChannel::default(),
             dma_sif0: IopDmaChannel::default(),
             dma_sif1: IopDmaChannel::default(),
             enabled: false,
             halted: false,
             insns_executed: 0,
             dma_transfers: 0,
+            irqs_delivered: 0,
             cycle_accum: 0,
         };
         cpu.reset();
@@ -88,12 +227,28 @@ impl IopCpu {
         self.i_stat = 0;
         self.i_mask = 0;
         self.i_ctrl = 0;
+        self.timers = [
+            IopTimer::new(false),
+            IopTimer::new(false),
+            IopTimer::new(false),
+            IopTimer::new(true),
+            IopTimer::new(true),
+            IopTimer::new(true),
+        ];
+        self.dma_cdvd = IopDmaChannel::default();
         self.dma_sif0 = IopDmaChannel::default();
         self.dma_sif1 = IopDmaChannel::default();
         self.halted = false;
         self.insns_executed = 0;
         self.dma_transfers = 0;
+        self.irqs_delivered = 0;
         self.cycle_accum = 0;
+    }
+
+    /// Raises an IOP hardware interrupt bit in `I_STAT` (`0x1F80_1070`).
+    #[inline]
+    pub fn raise_irq(&mut self, bit: u32) {
+        self.i_stat |= bit;
     }
 
     /// Loads a raw MIPS I binary directly into IOP RAM at `base_addr` and activates the IOP.
@@ -120,6 +275,7 @@ impl IopCpu {
         sif: &mut SifBridge,
         spu2: &mut Spu2,
         sio2: &mut Sio2,
+        cdvd: &mut CdvdController,
     ) {
         if !self.enabled || self.halted {
             return;
@@ -131,7 +287,23 @@ impl IopCpu {
             if self.halted {
                 break;
             }
-            self.step(mem, sif, spu2, sio2);
+            self.step(mem, sif, spu2, sio2, cdvd);
+        }
+    }
+
+    fn tick_timers(&mut self, iop_cycles: u32) {
+        const TIMER_IRQS: [u32; 6] = [
+            iop_irq::TIMER0,
+            iop_irq::TIMER1,
+            iop_irq::TIMER2,
+            iop_irq::TIMER3,
+            iop_irq::TIMER4,
+            iop_irq::TIMER5,
+        ];
+        for (idx, timer) in self.timers.iter_mut().enumerate() {
+            if timer.tick(iop_cycles, idx) {
+                self.i_stat |= TIMER_IRQS[idx];
+            }
         }
     }
 
@@ -142,20 +314,41 @@ impl IopCpu {
         }
     }
 
-    /// Executes one R3000A MIPS I instruction.
+    /// Executes one R3000A MIPS I instruction (checking pending hardware IRQs first).
     pub fn step(
         &mut self,
         mem: &mut MemoryMap,
         sif: &mut SifBridge,
         spu2: &mut Spu2,
         sio2: &mut Sio2,
+        cdvd: &mut CdvdController,
     ) {
         if self.halted {
             return;
         }
 
+        // Deliver pending hardware IRQ when I_CTRL=1, (I_STAT & I_MASK)!=0, COP0 SR.IEc=1 & IM2=1
+        if self.delay_slot_target.is_none()
+            && self.i_ctrl != 0
+            && (self.i_stat & self.i_mask) != 0
+            && (self.cop0[12] & 0x0401) == 0x0401
+        {
+            self.cop0[14] = self.pc;
+            self.cop0[13] = 0x0000_0400; // IP2 hardware interrupt, ExcCode=0
+            let sr = self.cop0[12];
+            // Push IE/KU mode stack left by 2 bits, disabling interrupts in handler
+            self.cop0[12] = (sr & !0x3F) | ((sr << 2) & 0x3C);
+            self.pc = if (sr & (1 << 22)) != 0 {
+                0xBFC0_0180
+            } else {
+                0x8000_0080
+            };
+            self.irqs_delivered += 1;
+            return;
+        }
+
         let pc = self.pc;
-        let word = self.read32(pc & !3, mem, sif, spu2, sio2);
+        let word = self.read32(pc & !3, mem, sif, spu2, sio2, cdvd);
         let next_seq = pc.wrapping_add(4);
         let pending_branch = self.delay_slot_target.take();
         self.insns_executed += 1;
@@ -194,7 +387,9 @@ impl IopCpu {
                     // SYSCALL exception
                     self.cop0[14] = pc;
                     self.cop0[13] = 8 << 2;
-                    next_pc = if (self.cop0[12] & (1 << 22)) != 0 {
+                    let sr = self.cop0[12];
+                    self.cop0[12] = (sr & !0x3F) | ((sr << 2) & 0x3C);
+                    next_pc = if (sr & (1 << 22)) != 0 {
                         0xBFC0_0180
                     } else {
                         0x8000_0080
@@ -306,55 +501,88 @@ impl IopCpu {
             },
             0x20 => {
                 let addr = self.gpr[rs].wrapping_add(simm16 as u32);
-                let v = self.read8(addr, mem, sif, spu2, sio2) as i8 as i32 as u32;
+                let v = self.read8(addr, mem, sif, spu2, sio2, cdvd) as i8 as i32 as u32;
                 self.set_gpr(rt, v);
             }
             0x21 => {
                 let addr = self.gpr[rs].wrapping_add(simm16 as u32);
-                let v = self.read16(addr, mem, sif, spu2, sio2) as i16 as i32 as u32;
+                let v = self.read16(addr, mem, sif, spu2, sio2, cdvd) as i16 as i32 as u32;
                 self.set_gpr(rt, v);
             }
             0x23 => {
                 let addr = self.gpr[rs].wrapping_add(simm16 as u32);
-                let val = self.read32(addr, mem, sif, spu2, sio2);
+                let val = self.read32(addr, mem, sif, spu2, sio2, cdvd);
                 self.set_gpr(rt, val);
             }
             0x24 => {
                 let addr = self.gpr[rs].wrapping_add(simm16 as u32);
-                let v = self.read8(addr, mem, sif, spu2, sio2) as u32;
+                let v = self.read8(addr, mem, sif, spu2, sio2, cdvd) as u32;
                 self.set_gpr(rt, v);
             }
             0x25 => {
                 let addr = self.gpr[rs].wrapping_add(simm16 as u32);
-                let v = self.read16(addr, mem, sif, spu2, sio2) as u32;
+                let v = self.read16(addr, mem, sif, spu2, sio2, cdvd) as u32;
                 self.set_gpr(rt, v);
             }
             0x28 => {
                 let addr = self.gpr[rs].wrapping_add(simm16 as u32);
-                self.write8(addr, self.gpr[rt] as u8, mem, sif, spu2, sio2);
+                self.write8(addr, self.gpr[rt] as u8, mem, sif, spu2, sio2, cdvd);
             }
             0x29 => {
                 let addr = self.gpr[rs].wrapping_add(simm16 as u32);
-                self.write16(addr, self.gpr[rt] as u16, mem, sif, spu2, sio2);
+                self.write16(addr, self.gpr[rt] as u16, mem, sif, spu2, sio2, cdvd);
             }
             0x2B => {
                 let addr = self.gpr[rs].wrapping_add(simm16 as u32);
-                self.write32(addr, self.gpr[rt], mem, sif, spu2, sio2);
+                self.write32(addr, self.gpr[rt], mem, sif, spu2, sio2, cdvd);
             }
             _ => {}
         }
 
         self.pc = next_pc;
         self.delay_slot_target = new_delay;
+        self.tick_timers(1);
+    }
+
+    fn read_timer_reg(&mut self, paddr: u32) -> Option<u32> {
+        let (idx, reg) = match paddr {
+            0x1F80_1100..=0x1F80_112F => (((paddr - 0x1F80_1100) >> 4) as usize, paddr & 0xF),
+            0x1F80_1480..=0x1F80_14AF => (3 + (((paddr - 0x1F80_1480) >> 4) as usize), paddr & 0xF),
+            _ => return None,
+        };
+        let t = &mut self.timers[idx];
+        Some(match reg {
+            0x0 => t.count,
+            0x4 => t.read_mode(),
+            0x8 => t.target,
+            _ => 0,
+        })
+    }
+
+    fn write_timer_reg(&mut self, paddr: u32, val: u32) -> bool {
+        let (idx, reg) = match paddr {
+            0x1F80_1100..=0x1F80_112F => (((paddr - 0x1F80_1100) >> 4) as usize, paddr & 0xF),
+            0x1F80_1480..=0x1F80_14AF => (3 + (((paddr - 0x1F80_1480) >> 4) as usize), paddr & 0xF),
+            _ => return false,
+        };
+        let t = &mut self.timers[idx];
+        match reg {
+            0x0 => t.count = if t.is_32bit { val } else { val & 0xFFFF },
+            0x4 => t.write_mode(val),
+            0x8 => t.target = if t.is_32bit { val } else { val & 0xFFFF },
+            _ => {}
+        }
+        true
     }
 
     fn read8(
-        &self,
+        &mut self,
         vaddr: u32,
         mem: &MemoryMap,
         sif: &SifBridge,
         spu2: &Spu2,
         sio2: &mut Sio2,
+        cdvd: &mut CdvdController,
     ) -> u8 {
         let paddr = vaddr & 0x1FFF_FFFF;
         if paddr < IOP_RAM_SIZE as u32 {
@@ -363,37 +591,44 @@ impl IopCpu {
             mem.bios()[(paddr - 0x1FC0_0000) as usize]
         } else if (0x1F80_0000..0x1F80_0400).contains(&paddr) {
             self.scratchpad[(paddr - 0x1F80_0000) as usize]
+        } else if (0x1F40_2000..=0x1F40_201F).contains(&paddr) {
+            cdvd.read8(paddr - 0x1F40_2000)
         } else if (0x1F80_8200..=0x1F80_8283).contains(&paddr) {
             sio2.read8(paddr - 0x1F80_8200)
         } else {
-            (self.read32(vaddr & !3, mem, sif, spu2, sio2) >> ((vaddr & 3) * 8)) as u8
+            (self.read32(vaddr & !3, mem, sif, spu2, sio2, cdvd) >> ((vaddr & 3) * 8)) as u8
         }
     }
 
     fn read16(
-        &self,
+        &mut self,
         vaddr: u32,
         mem: &MemoryMap,
         sif: &SifBridge,
         spu2: &Spu2,
         sio2: &mut Sio2,
+        cdvd: &mut CdvdController,
     ) -> u16 {
         let paddr = vaddr & 0x1FFF_FFFF;
         if (0x1F90_0000..0x1F90_0800).contains(&paddr) {
             return spu2.read16(paddr - 0x1F90_0000);
         }
-        let lo = self.read8(vaddr, mem, sif, spu2, sio2) as u16;
-        let hi = self.read8(vaddr.wrapping_add(1), mem, sif, spu2, sio2) as u16;
+        if let Some(v) = self.read_timer_reg(paddr) {
+            return v as u16;
+        }
+        let lo = self.read8(vaddr, mem, sif, spu2, sio2, cdvd) as u16;
+        let hi = self.read8(vaddr.wrapping_add(1), mem, sif, spu2, sio2, cdvd) as u16;
         lo | (hi << 8)
     }
 
     pub fn read32(
-        &self,
+        &mut self,
         vaddr: u32,
         mem: &MemoryMap,
         sif: &SifBridge,
         spu2: &Spu2,
         sio2: &mut Sio2,
+        cdvd: &mut CdvdController,
     ) -> u32 {
         let paddr = vaddr & 0x1FFF_FFFF;
         if paddr + 4 <= IOP_RAM_SIZE as u32 {
@@ -410,16 +645,28 @@ impl IopCpu {
             u32::from_le_bytes([b[0], b[1], b[2], b[3]])
         } else if (0x1D00_0000..0x1D00_0070).contains(&paddr) {
             sif.iop_read32((paddr - 0x1D00_0000) as usize)
+        } else if (0x1F40_2000..=0x1F40_201F).contains(&paddr) {
+            cdvd.read8(paddr - 0x1F40_2000) as u32
         } else if (0x1F80_8200..=0x1F80_8283).contains(&paddr) {
             sio2.read32(paddr - 0x1F80_8200)
         } else if (0x1F90_0000..0x1F90_0800).contains(&paddr) {
             let off = paddr - 0x1F90_0000;
             (spu2.read16(off) as u32) | ((spu2.read16(off + 2) as u32) << 16)
+        } else if let Some(v) = self.read_timer_reg(paddr) {
+            v
         } else {
             match paddr {
                 0x1F80_1070 => self.i_stat,
                 0x1F80_1074 => self.i_mask,
-                0x1F80_1078 => self.i_ctrl,
+                0x1F80_1078 => {
+                    // Reading I_CTRL returns old value and atomically clears it (PS2 IOP behavior)
+                    let prev = self.i_ctrl;
+                    self.i_ctrl = 0;
+                    prev
+                }
+                0x1F80_10B0 => self.dma_cdvd.madr,
+                0x1F80_10B4 => self.dma_cdvd.bcr,
+                0x1F80_10B8 => self.dma_cdvd.chcr,
                 0x1F80_1520 => self.dma_sif0.madr,
                 0x1F80_1524 => self.dma_sif0.bcr,
                 0x1F80_1528 => self.dma_sif0.chcr,
@@ -433,6 +680,7 @@ impl IopCpu {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write8(
         &mut self,
         vaddr: u32,
@@ -441,17 +689,23 @@ impl IopCpu {
         _sif: &mut SifBridge,
         _spu2: &mut Spu2,
         sio2: &mut Sio2,
+        cdvd: &mut CdvdController,
     ) {
         let paddr = vaddr & 0x1FFF_FFFF;
         if paddr < IOP_RAM_SIZE as u32 {
             mem.iop_ram_mut()[paddr as usize] = val;
         } else if (0x1F80_0000..0x1F80_0400).contains(&paddr) {
             self.scratchpad[(paddr - 0x1F80_0000) as usize] = val;
+        } else if (0x1F40_2000..=0x1F40_201F).contains(&paddr) {
+            if cdvd.write8(paddr - 0x1F40_2000, val) {
+                self.raise_irq(iop_irq::CDVD);
+            }
         } else if (0x1F80_8200..=0x1F80_8283).contains(&paddr) {
             sio2.write8(paddr - 0x1F80_8200, val);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write16(
         &mut self,
         vaddr: u32,
@@ -460,13 +714,17 @@ impl IopCpu {
         sif: &mut SifBridge,
         spu2: &mut Spu2,
         sio2: &mut Sio2,
+        cdvd: &mut CdvdController,
     ) {
         let paddr = vaddr & 0x1FFF_FFFF;
         if (0x1F90_0000..0x1F90_0800).contains(&paddr) {
             spu2.write16(paddr - 0x1F90_0000, val);
             return;
         }
-        self.write8(vaddr, val as u8, mem, sif, spu2, sio2);
+        if self.write_timer_reg(paddr, val as u32) {
+            return;
+        }
+        self.write8(vaddr, val as u8, mem, sif, spu2, sio2, cdvd);
         self.write8(
             vaddr.wrapping_add(1),
             (val >> 8) as u8,
@@ -474,9 +732,11 @@ impl IopCpu {
             sif,
             spu2,
             sio2,
+            cdvd,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn write32(
         &mut self,
         vaddr: u32,
@@ -485,6 +745,7 @@ impl IopCpu {
         sif: &mut SifBridge,
         spu2: &mut Spu2,
         sio2: &mut Sio2,
+        cdvd: &mut CdvdController,
     ) {
         let paddr = vaddr & 0x1FFF_FFFF;
         if paddr + 4 <= IOP_RAM_SIZE as u32 {
@@ -495,17 +756,31 @@ impl IopCpu {
             self.scratchpad[off..off + 4].copy_from_slice(&val.to_le_bytes());
         } else if (0x1D00_0000..0x1D00_0070).contains(&paddr) {
             sif.iop_write32((paddr - 0x1D00_0000) as usize, val);
+        } else if (0x1F40_2000..=0x1F40_201F).contains(&paddr) {
+            if cdvd.write8(paddr - 0x1F40_2000, val as u8) {
+                self.raise_irq(iop_irq::CDVD);
+            }
         } else if (0x1F80_8200..=0x1F80_8283).contains(&paddr) {
             sio2.write32(paddr - 0x1F80_8200, val);
         } else if (0x1F90_0000..0x1F90_0800).contains(&paddr) {
             let off = paddr - 0x1F90_0000;
             spu2.write16(off, val as u16);
             spu2.write16(off + 2, (val >> 16) as u16);
+        } else if self.write_timer_reg(paddr, val) {
+            // handled
         } else {
             match paddr {
                 0x1F80_1070 => self.i_stat &= val,
                 0x1F80_1074 => self.i_mask = val,
                 0x1F80_1078 => self.i_ctrl = val & 1,
+                0x1F80_10B0 => self.dma_cdvd.madr = val & 0x001F_FFFC,
+                0x1F80_10B4 => self.dma_cdvd.bcr = val,
+                0x1F80_10B8 => {
+                    self.dma_cdvd.chcr = val;
+                    if (val & (1 << 24)) != 0 {
+                        self.exec_cdvd_dma(mem, cdvd);
+                    }
+                }
                 0x1F80_1520 => self.dma_sif0.madr = val & 0x001F_FFFC,
                 0x1F80_1524 => self.dma_sif0.bcr = val,
                 0x1F80_1528 => {
@@ -527,6 +802,29 @@ impl IopCpu {
                 _ => {}
             }
         }
+    }
+
+    /// Executes IOP DMA ch3 (`CDVD`: CDVD sector read buffer → IOP RAM).
+    fn exec_cdvd_dma(&mut self, mem: &mut MemoryMap, cdvd: &mut CdvdController) {
+        let bs = (self.dma_cdvd.bcr & 0xFFFF).max(1);
+        let ba = ((self.dma_cdvd.bcr >> 16) & 0xFFFF).max(1);
+        let words = bs.saturating_mul(ba);
+        let mut addr = self.dma_cdvd.madr & 0x001F_FFFC;
+
+        for _ in 0..words {
+            let Some(w) = cdvd.pop_dma_word() else {
+                break;
+            };
+            let off = addr as usize;
+            if off + 4 <= mem.iop_ram_mut().len() {
+                mem.iop_ram_mut()[off..off + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            addr = (addr + 4) & 0x001F_FFFC;
+        }
+        self.dma_cdvd.madr = addr;
+        self.dma_cdvd.chcr &= !(1 << 24);
+        self.dma_transfers += 1;
+        self.raise_irq(iop_irq::DMA);
     }
 
     /// Executes IOP DMA ch9 (`SIF0`: IOP RAM → SIF0 FIFO → EE).

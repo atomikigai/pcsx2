@@ -9,14 +9,14 @@ use std::path::Path;
 use ps2_gs::GsState;
 
 use crate::bios::BiosInfo;
-use crate::cdvd::Iso9660Disc;
+use crate::cdvd::{CdvdController, Iso9660Disc};
 use crate::demo::build_builtin_demo_elf;
 use crate::dmac::Dmac;
 use crate::ee::{EeCpu, SyscallEvent};
 use crate::elf::ElfImage;
 use crate::error::CoreResult;
 use crate::hw::{EeHw, Intc};
-use crate::iop::IopCpu;
+use crate::iop::{IopCpu, iop_irq};
 use crate::memory::MemoryMap;
 use crate::scheduler::{CYCLES_PER_FRAME_NTSC, CYCLES_PER_HBLANK, EventKind, Scheduler};
 use crate::sio2::Sio2;
@@ -54,6 +54,7 @@ pub struct Ps2Machine {
     pub vif1: VifUnit,
     pub spu2: Spu2,
     pub sio2: Sio2,
+    pub cdvd: CdvdController,
     pub mem: MemoryMap,
     pub dmac: Dmac,
     pub hw: EeHw,
@@ -87,6 +88,7 @@ impl Ps2Machine {
             vif1: VifUnit::new(),
             spu2: Spu2::new(),
             sio2: Sio2::new(),
+            cdvd: CdvdController::new(),
             mem: MemoryMap::new(),
             dmac: Dmac::new(),
             hw: EeHw::default(),
@@ -143,11 +145,14 @@ impl Ps2Machine {
         self.load_elf_bytes(&bytes)
     }
 
-    /// Loads a PS2 ISO9660 disc image from bytes (`SYSTEM.CNF` -> `BOOT2` ELF).
+    /// Loads a PS2 ISO9660 disc image from bytes (`SYSTEM.CNF` -> `BOOT2` ELF)
+    /// and mounts the raw disc image into the IOP CDVD hardware controller.
     pub fn load_iso_bytes(&mut self, data: &[u8]) -> CoreResult<(&Iso9660Disc, String)> {
         let disc = Iso9660Disc::parse(data)?;
+        let sector_size = disc.sector_size;
         let (boot_name, elf_bytes) = disc.extract_boot_elf(data)?;
         self.load_elf_bytes(&elf_bytes)?;
+        self.cdvd.mount_disc_bytes(data.to_vec(), sector_size);
         self.loaded_iso = Some(disc);
         Ok((self.loaded_iso.as_ref().expect("just set"), boot_name))
     }
@@ -178,6 +183,7 @@ impl Ps2Machine {
         self.vif1.reset();
         self.spu2.reset();
         self.sio2.reset();
+        self.cdvd.reset();
         self.syscall_log.clear();
         self.trace_ring.clear();
         self.trace_cursor = 0;
@@ -252,6 +258,7 @@ impl Ps2Machine {
             &mut self.hw.sif,
             &mut self.spu2,
             &mut self.sio2,
+            &mut self.cdvd,
         );
         self.scheduler.advance(cycles);
         self.process_due_events();
@@ -337,6 +344,7 @@ impl Ps2Machine {
                 &mut self.hw.sif,
                 &mut self.spu2,
                 &mut self.sio2,
+                &mut self.cdvd,
             );
             self.scheduler.advance(advance);
             self.process_due_events();
@@ -363,11 +371,13 @@ impl Ps2Machine {
                 EventKind::VBlankStart => {
                     self.gs.begin_vblank();
                     self.hw.intc.raise(Intc::IRQ_VBLANK_START);
+                    self.iop.raise_irq(iop_irq::VBLANK_START);
                     self.scheduler
                         .schedule(CYCLES_PER_FRAME_NTSC, EventKind::VBlankStart);
                 }
                 EventKind::VBlankEnd => {
                     self.hw.intc.raise(Intc::IRQ_VBLANK_END);
+                    self.iop.raise_irq(iop_irq::VBLANK_END);
                 }
                 _ => {}
             }

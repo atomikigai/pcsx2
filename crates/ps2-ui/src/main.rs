@@ -4,6 +4,8 @@
 
 mod audio;
 
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,7 +19,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{actions, prelude::FluentBuilder as _, *};
 use image::{Frame, RgbaImage};
-use ps2_core::{GPR_NAMES, Ps2Machine, ee::cop0, pad_button};
+use ps2_core::{CdvdDiscType, GPR_NAMES, Ps2Machine, ee::cop0, pad_button};
 use ps2_gs::{VulkanBackendInfo, VulkanGsRenderer, probe_vulkan};
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 use ps2_jit::NativeJit;
@@ -94,10 +96,11 @@ struct Ps2Studio {
     active_tab: ReTab,
     mem_region: MemViewRegion,
     selected_fn_idx: usize,
+    selected_insn_addr: u32,
+    live_patches: BTreeMap<u32, u32>,
     decompiled_cache: String,
 
     prev_gpr: [u128; 32],
-    rgba_scratch: Vec<u8>,
     bgra_scratch: Vec<u8>,
     frame_image: Option<Arc<RenderImage>>,
     last_fps_sample: Instant,
@@ -110,28 +113,7 @@ impl Ps2Studio {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut machine = Ps2Machine::new();
         let status_note = match std::env::args().nth(1) {
-            Some(path) => match std::fs::read(&path) {
-                Ok(bytes) if bytes.starts_with(&[0x7F, b'E', b'L', b'F']) => {
-                    match machine.load_elf_bytes(&bytes) {
-                        Ok(_) => format!("Loaded ELF: {path}"),
-                        Err(e) => format!("ELF error ({e}); fell back to built-in demo"),
-                    }
-                }
-                Ok(bytes)
-                    if bytes.len() > 17 * 2048
-                        && bytes[16 * 2048 + 1..16 * 2048 + 6] == *b"CD001" =>
-                {
-                    match machine.load_iso_bytes(&bytes) {
-                        Ok((disc, boot)) => format!("Loaded ISO {} ({boot})", disc.volume_id),
-                        Err(e) => format!("ISO error ({e}); fell back to built-in demo"),
-                    }
-                }
-                Ok(bytes) => match machine.load_bios_bytes(&bytes) {
-                    Ok(_) => format!("Loaded BIOS: {path}"),
-                    Err(e) => format!("BIOS error ({e}); fell back to built-in demo"),
-                },
-                Err(e) => format!("Read error ({e}); fell back to built-in demo"),
-            },
+            Some(path) => Self::load_bytes_into_machine(&mut machine, Path::new(&path)),
             None => {
                 let _ = machine.load_builtin_demo();
                 "Built-in Bare-Metal PS2 R5900 ELF Demo".to_string()
@@ -145,19 +127,17 @@ impl Ps2Studio {
         // Render initial frame so viewport immediately displays live GS output on boot.
         machine.run_frame();
 
-        let report = if let Some(elf) = &machine.loaded_elf {
-            AnalysisReport::analyze_elf(elf, &machine.mem)
-        } else if let Some(bios) = &machine.loaded_bios {
-            AnalysisReport::analyze_bios(bios, &machine.mem)
-        } else {
-            AnalysisReport::default()
-        };
-
+        let report = Self::build_report(&machine);
         let selected_fn_idx = report
             .functions
             .iter()
             .position(|f| f.name == "render_frame")
             .unwrap_or(0);
+        let selected_insn_addr = report
+            .functions
+            .get(selected_fn_idx)
+            .map(|f| f.start_addr)
+            .unwrap_or(machine.ee.pc & !3);
         let decompiled_cache = report
             .decompile_index(selected_fn_idx)
             .unwrap_or_else(|| "// No function discovered".to_string());
@@ -165,7 +145,9 @@ impl Ps2Studio {
         let prev_gpr = machine.ee.gpr;
         let cpu_caps = HostCpuCaps::detect();
         let vulkan_info = probe_vulkan();
-        let vulkan_renderer = VulkanGsRenderer::new(machine.gs.fb_width, machine.gs.fb_height).ok();
+        // Zero-swizzle native BGRA8888 Vulkan render target (+ DMA-BUF export on supported GPUs)
+        let vulkan_renderer =
+            VulkanGsRenderer::new_bgra(machine.gs.fb_width, machine.gs.fb_height).ok();
         let use_vulkan_submit = vulkan_renderer.is_some();
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         let native_jit = NativeJit::new(4 * 1024 * 1024).ok();
@@ -197,9 +179,10 @@ impl Ps2Studio {
             active_tab: ReTab::Disasm,
             mem_region: MemViewRegion::EeCode,
             selected_fn_idx,
+            selected_insn_addr,
+            live_patches: BTreeMap::new(),
             decompiled_cache,
             prev_gpr,
-            rgba_scratch: Vec::new(),
             bgra_scratch: Vec::new(),
             frame_image: None,
             last_fps_sample: Instant::now(),
@@ -229,37 +212,193 @@ impl Ps2Studio {
         studio
     }
 
+    fn build_report(machine: &Ps2Machine) -> AnalysisReport {
+        if let Some(elf) = &machine.loaded_elf {
+            AnalysisReport::analyze_elf(elf, &machine.mem)
+        } else if let Some(bios) = &machine.loaded_bios {
+            AnalysisReport::analyze_bios(bios, &machine.mem)
+        } else {
+            AnalysisReport::default()
+        }
+    }
+
+    fn load_bytes_into_machine(machine: &mut Ps2Machine, path: &Path) -> String {
+        let label = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("binary");
+        match std::fs::read(path) {
+            Ok(bytes) if bytes.starts_with(&[0x7F, b'E', b'L', b'F']) => {
+                match machine.load_elf_bytes(&bytes) {
+                    Ok(_) => format!("Loaded ELF: {label}"),
+                    Err(e) => format!("ELF error ({e})"),
+                }
+            }
+            Ok(bytes)
+                if (bytes.len() > 17 * 2048
+                    && bytes[16 * 2048 + 1..16 * 2048 + 6] == *b"CD001")
+                    || (bytes.len() > 17 * 2352
+                        && bytes[16 * 2352 + 24 + 1..16 * 2352 + 24 + 6] == *b"CD001") =>
+            {
+                match machine.load_iso_bytes(&bytes) {
+                    Ok((disc, boot)) => format!("Loaded ISO {} ({boot})", disc.volume_id),
+                    Err(e) => format!("ISO error ({e})"),
+                }
+            }
+            Ok(bytes) => match machine.load_bios_bytes(&bytes) {
+                Ok(info) => format!(
+                    "Loaded BIOS {} ({label})",
+                    info.romver.as_deref().unwrap_or("ROM")
+                ),
+                Err(e) => format!("BIOS error ({e})"),
+            },
+            Err(e) => format!("Read error ({e})"),
+        }
+    }
+
+    fn invalidate_jit_caches(&mut self) {
+        self.jit_cache.clear();
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        if let Some(native) = &mut self.native_jit {
+            native.clear();
+        }
+    }
+
+    fn refresh_re_views(&mut self) {
+        self.report = Self::build_report(&self.machine);
+        if self.selected_fn_idx >= self.report.functions.len() {
+            self.selected_fn_idx = 0;
+        }
+        self.decompiled_cache = self
+            .report
+            .decompile_index(self.selected_fn_idx)
+            .unwrap_or_else(|| "// No function discovered".to_string());
+    }
+
+    fn load_file_path(&mut self, path: &Path) {
+        self.status_note = Self::load_bytes_into_machine(&mut self.machine, path);
+        self.live_patches.clear();
+        self.invalidate_jit_caches();
+        self.machine.run_frame();
+        self.refresh_re_views();
+        if let Some(f) = self.report.functions.get(self.selected_fn_idx) {
+            self.selected_insn_addr = f.start_addr;
+        } else {
+            self.selected_insn_addr = self.machine.ee.pc & !3;
+        }
+        self.refresh_framebuffer_image();
+    }
+
+    fn open_file_dialog(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open PS2 ELF, ISO/BIN, or BIOS ROM".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |studio, cx| {
+                    studio.load_file_path(&path);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn export_decompiled_c(&mut self, cx: &mut Context<Self>) {
+        let fn_name = self
+            .report
+            .functions
+            .get(self.selected_fn_idx)
+            .map(|f| f.name.clone())
+            .unwrap_or_else(|| "ps2_func".to_string());
+        let suggested = format!("{fn_name}.c");
+        let export_body = format!(
+            "/* Exported by PCSX2-RS Bare-Metal PS2 Studio */\n/* Function: {fn_name} */\n\n{}\n",
+            self.decompiled_cache
+        );
+        let dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let res = std::fs::write(&path, export_body);
+                let _ = this.update(cx, |studio, cx| {
+                    studio.status_note = match res {
+                        Ok(()) => format!("Exported C: {}", path.display()),
+                        Err(e) => format!("Export error: {e}"),
+                    };
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn apply_live_patch(&mut self, addr: u32, new_word: u32) {
+        let aligned = addr & !3;
+        if let Some(prev) = self.machine.mem.patch_u32(aligned, new_word) {
+            self.live_patches.entry(aligned).or_insert(prev);
+            self.invalidate_jit_caches();
+            self.refresh_re_views();
+            self.status_note =
+                format!("Patched 0x{aligned:08X} -> 0x{new_word:08X} (JIT invalidated)");
+        } else {
+            self.status_note = format!("0x{aligned:08X} is read-only (BIOS/MMIO)");
+        }
+    }
+
+    fn revert_patch(&mut self, addr: u32) {
+        let aligned = addr & !3;
+        if let Some(orig) = self.live_patches.remove(&aligned) {
+            let _ = self.machine.mem.patch_u32(aligned, orig);
+            self.invalidate_jit_caches();
+            self.refresh_re_views();
+            self.status_note = format!("Reverted patch at 0x{aligned:08X} -> 0x{orig:08X}");
+        }
+    }
+
+    fn revert_all_patches(&mut self) {
+        if self.live_patches.is_empty() {
+            return;
+        }
+        let patches: Vec<(u32, u32)> = self.live_patches.iter().map(|(&a, &w)| (a, w)).collect();
+        self.live_patches.clear();
+        for (addr, orig) in patches {
+            let _ = self.machine.mem.patch_u32(addr, orig);
+        }
+        self.invalidate_jit_caches();
+        self.refresh_re_views();
+        self.status_note = "Reverted all live RAM patches (JIT invalidated)".to_string();
+    }
+
     fn refresh_framebuffer_image(&mut self) {
         let w = self.machine.gs.fb_width.max(1);
         let h = self.machine.gs.fb_height.max(1);
-        let used_gpu_raster = if self.use_vulkan_submit
-            && let Some(vk) = &mut self.vulkan_renderer
-            && !self.machine.gs.captured_draw_calls().is_empty()
-            && vk
-                .render_scene(&self.machine.gs, Some(&mut self.rgba_scratch))
-                .is_ok()
-        {
-            // Convert GPU-rasterized RGBA8888 directly to GPUI BGRA8888
-            self.bgra_scratch.resize(self.rgba_scratch.len(), 0);
-            for (dst, px) in self
-                .bgra_scratch
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(self.rgba_scratch.as_chunks::<4>().0.iter())
-            {
-                *dst = [px[2], px[1], px[0], 0xFF];
-            }
-            true
-        } else {
-            false
-        };
-
-        if !used_gpu_raster {
-            self.machine.gs.scanout_bgra(&mut self.bgra_scratch);
+        let expected_len = (w as usize) * (h as usize) * 4;
+        let mut bgra_buf = std::mem::take(&mut self.bgra_scratch);
+        if bgra_buf.capacity() < expected_len {
+            bgra_buf.reserve(expected_len - bgra_buf.len());
         }
 
-        if let Some(img_buf) = RgbaImage::from_raw(w, h, self.bgra_scratch.clone()) {
+        // Native GPU `B8G8R8A8_UNORM` rasterization: 0 CPU RGBA->BGRA swizzle, 0 intermediate buffer!
+        let used_gpu_raster = self.use_vulkan_submit
+            && self.vulkan_renderer.as_mut().is_some_and(|vk| {
+                !self.machine.gs.captured_draw_calls().is_empty()
+                    && vk
+                        .render_scene(&self.machine.gs, Some(&mut bgra_buf))
+                        .is_ok()
+            });
+
+        if !used_gpu_raster {
+            self.machine.gs.scanout_bgra(&mut bgra_buf);
+        }
+
+        // Pass buffer ownership directly into `RgbaImage::from_raw` (0 `.clone()` per frame!)
+        if let Some(img_buf) = RgbaImage::from_raw(w, h, bgra_buf) {
             let render_img = Arc::new(RenderImage::new(SmallVec::from_buf([Frame::new(img_buf)])));
             self.frame_image = Some(render_img);
         }
@@ -388,6 +527,9 @@ impl Ps2Studio {
 
     fn select_function(&mut self, idx: usize) {
         self.selected_fn_idx = idx;
+        if let Some(f) = self.report.functions.get(idx) {
+            self.selected_insn_addr = f.start_addr;
+        }
         self.decompiled_cache = self
             .report
             .decompile_index(idx)
@@ -398,8 +540,14 @@ impl Ps2Studio {
         if self.use_vulkan_submit
             && let Some(vk) = &self.vulkan_renderer
         {
+            let mode = match (vk.stats.native_bgra, vk.stats.dmabuf_capable) {
+                (true, true) => "Vulkan BGRA · DMA-BUF",
+                (true, false) => "Vulkan BGRA",
+                (false, true) => "Vulkan · DMA-BUF",
+                (false, false) => "Vulkan (ash)",
+            };
             format!(
-                "Vulkan (ash) · {} ({} us)",
+                "{mode} · {} ({} us)",
                 vk.stats.device_name, vk.stats.last_submit_us
             )
         } else if let Some(dev) = self.vulkan_info.devices.first() {
@@ -432,6 +580,17 @@ impl Ps2Studio {
                 h_flex()
                     .gap_2()
                     .items_center()
+                    .child(
+                        Button::new("btn-open-file")
+                            .small()
+                            .ghost()
+                            .icon(Icon::new(LucideIcon::FolderOpen))
+                            .label("Open")
+                            .tooltip("Open PS2 ELF, ISO/BIN, or BIOS ROM")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_file_dialog(cx);
+                            })),
+                    )
                     .child(
                         Button::new("btn-run-pause")
                             .primary()
@@ -745,6 +904,10 @@ impl Ps2Studio {
     fn render_disasm_pane(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let cur_pc = self.machine.ee.pc;
+        let sel_addr = self.selected_insn_addr;
+        let sel_word = self.machine.mem.fetch_u32(sel_addr);
+        let sel_is_patched = self.live_patches.contains_key(&sel_addr);
+        let total_patches = self.live_patches.len();
 
         let base_addr = self
             .report
@@ -762,134 +925,299 @@ impl Ps2Studio {
             .collect();
 
         v_flex()
-            .id("disasm-scroll")
             .size_full()
-            .overflow_y_scroll()
-            .p_2()
-            .gap_0p5()
-            .font_family("monospace")
-            .text_xs()
-            .children(rows.into_iter().map(|insn| {
-                let is_pc = insn.pc == cur_pc;
-                let has_bp = self.machine.breakpoints.contains(&insn.pc);
-                let sym = self.report.symbol_map.get(&insn.pc).cloned();
-
-                let mn_color = match insn.category {
-                    InsnCategory::Call | InsnCategory::Jump => rgb(0x38BDF8),
-                    InsnCategory::Branch => rgb(0xF59E0B),
-                    InsnCategory::Return => rgb(0xF43F5E),
-                    InsnCategory::Syscall => rgb(0xC084FC),
-                    InsnCategory::Load | InsnCategory::Store => rgb(0x34D399),
-                    InsnCategory::Nop => rgb(0x64748B),
-                    _ => rgb(0xE2E8F0),
-                };
-
-                let row_bg = if is_pc {
-                    rgba(0x38BDF82A)
-                } else if has_bp {
-                    rgba(0xF43F5E24)
-                } else {
-                    rgba(0x00000000)
-                };
-
-                let addr = insn.pc;
-                v_flex()
-                    .when_some(sym, |el, s| {
-                        el.child(
-                            div()
-                                .pt_1()
-                                .text_color(rgb(0x38BDF8))
-                                .font_semibold()
-                                .child(format!("{s}:")),
-                        )
-                    })
+            .child(
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.sidebar)
+                    .text_xs()
                     .child(
                         h_flex()
-                            .id(("disasm-row", addr as usize))
-                            .px_2()
-                            .py_0p5()
-                            .gap_3()
-                            .rounded_xs()
-                            .bg(row_bg)
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.machine.toggle_breakpoint(addr);
-                                cx.notify();
-                            }))
+                            .gap_2()
+                            .items_center()
+                            .font_family("monospace")
                             .child(
                                 div()
-                                    .w(px(14.))
-                                    .text_color(if has_bp {
-                                        rgb(0xF43F5E).into()
-                                    } else if is_pc {
-                                        rgb(0x38BDF8).into()
-                                    } else {
-                                        theme.muted_foreground
-                                    })
-                                    .child(if has_bp {
-                                        "●"
-                                    } else if is_pc {
-                                        "▶"
-                                    } else {
-                                        " "
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .w(px(72.))
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!("{:08X}", insn.pc)),
-                            )
-                            .child(
-                                div()
-                                    .w(px(72.))
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!("{:08X}", insn.word)),
-                            )
-                            .child(
-                                div()
-                                    .w(px(64.))
+                                    .text_color(rgb(0xF59E0B))
                                     .font_semibold()
-                                    .text_color(mn_color)
-                                    .child(insn.mnemonic),
+                                    .child(format!("PATCH @ 0x{sel_addr:08X}")),
                             )
-                            .child(div().text_color(theme.foreground).child(insn.operands)),
+                            .child(
+                                div()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("0x{sel_word:08X}")),
+                            ),
                     )
-            }))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new("btn-patch-nop")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("NOP")
+                                    .tooltip("Patch selected instruction to NOP (0x00000000)")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.apply_live_patch(sel_addr, 0x0000_0000);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-patch-ret")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("RET")
+                                    .tooltip("Patch selected instruction to jr $ra (0x03E00008)")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.apply_live_patch(sel_addr, 0x03E0_0008);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-patch-inc")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Imm +1")
+                                    .tooltip("Increment immediate / opcode word by +1")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.apply_live_patch(sel_addr, sel_word.wrapping_add(1));
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(sel_is_patched, |el| {
+                                el.child(
+                                    Button::new("btn-patch-revert-one")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Revert")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.revert_patch(sel_addr);
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when(total_patches > 0, |el| {
+                                el.child(
+                                    Button::new("btn-patch-revert-all")
+                                        .xsmall()
+                                        .ghost()
+                                        .label(format!("Revert All ({total_patches})"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.revert_all_patches();
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("disasm-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_2()
+                    .gap_0p5()
+                    .font_family("monospace")
+                    .text_xs()
+                    .children(rows.into_iter().map(|insn| {
+                        let is_pc = insn.pc == cur_pc;
+                        let is_sel = insn.pc == sel_addr;
+                        let is_patched = self.live_patches.contains_key(&insn.pc);
+                        let has_bp = self.machine.breakpoints.contains(&insn.pc);
+                        let sym = self.report.symbol_map.get(&insn.pc).cloned();
+
+                        let mn_color = match insn.category {
+                            InsnCategory::Call | InsnCategory::Jump => rgb(0x38BDF8),
+                            InsnCategory::Branch => rgb(0xF59E0B),
+                            InsnCategory::Return => rgb(0xF43F5E),
+                            InsnCategory::Syscall => rgb(0xC084FC),
+                            InsnCategory::Load | InsnCategory::Store => rgb(0x34D399),
+                            InsnCategory::Nop => rgb(0x64748B),
+                            _ => rgb(0xE2E8F0),
+                        };
+
+                        let row_bg = if is_pc {
+                            rgba(0x38BDF82A)
+                        } else if has_bp {
+                            rgba(0xF43F5E24)
+                        } else if is_patched {
+                            rgba(0xF59E0B22)
+                        } else if is_sel {
+                            rgba(0x94A3B824)
+                        } else {
+                            rgba(0x00000000)
+                        };
+
+                        let addr = insn.pc;
+                        v_flex()
+                            .when_some(sym, |el, s| {
+                                el.child(
+                                    div()
+                                        .pt_1()
+                                        .text_color(rgb(0x38BDF8))
+                                        .font_semibold()
+                                        .child(format!("{s}:")),
+                                )
+                            })
+                            .child(
+                                h_flex()
+                                    .id(("disasm-row", addr as usize))
+                                    .px_2()
+                                    .py_0p5()
+                                    .gap_3()
+                                    .rounded_xs()
+                                    .bg(row_bg)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.selected_insn_addr = addr;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .id(("bp-gutter", addr as usize))
+                                            .w(px(16.))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.machine.toggle_breakpoint(addr);
+                                                this.selected_insn_addr = addr;
+                                                cx.notify();
+                                            }))
+                                            .text_color(if has_bp {
+                                                rgb(0xF43F5E).into()
+                                            } else if is_patched {
+                                                rgb(0xF59E0B).into()
+                                            } else if is_pc {
+                                                rgb(0x38BDF8).into()
+                                            } else {
+                                                theme.muted_foreground
+                                            })
+                                            .child(if has_bp {
+                                                "●"
+                                            } else if is_patched {
+                                                "✎"
+                                            } else if is_pc {
+                                                "▶"
+                                            } else {
+                                                "·"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(72.))
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("{:08X}", insn.pc)),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(72.))
+                                            .text_color(if is_patched {
+                                                rgb(0xF59E0B).into()
+                                            } else {
+                                                theme.muted_foreground
+                                            })
+                                            .child(format!("{:08X}", insn.word)),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(64.))
+                                            .font_semibold()
+                                            .text_color(mn_color)
+                                            .child(insn.mnemonic),
+                                    )
+                                    .child(div().text_color(theme.foreground).child(insn.operands)),
+                            )
+                    })),
+            )
     }
 
     fn render_decompiler_pane(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
+        let fn_header = self
+            .report
+            .functions
+            .get(self.selected_fn_idx)
+            .map(|f| {
+                format!(
+                    "{} · 0x{:08X}..0x{:08X} ({} bb)",
+                    f.name,
+                    f.start_addr,
+                    f.end_addr,
+                    f.blocks.len()
+                )
+            })
+            .unwrap_or_else(|| "No function selected".to_string());
+
         v_flex()
-            .id("decomp-scroll")
             .size_full()
-            .overflow_y_scroll()
-            .p_3()
-            .gap_0p5()
-            .font_family("monospace")
-            .text_xs()
-            .children(self.decompiled_cache.lines().enumerate().map(|(i, line)| {
-                let color = if line.trim_start().starts_with("//") {
-                    rgb(0x64748B)
-                } else if line.contains("ee_syscall_") {
-                    rgb(0xC084FC)
-                } else if line.contains("GS_") || line.contains("D2_") {
-                    rgb(0x34D399)
-                } else if line.starts_with("void ") || line.starts_with("loc_") {
-                    rgb(0x38BDF8)
-                } else {
-                    theme.foreground.into()
-                };
+            .child(
                 h_flex()
-                    .gap_3()
+                    .px_3()
+                    .py_1()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.sidebar)
+                    .text_xs()
                     .child(
                         div()
-                            .w(px(28.))
-                            .text_color(theme.muted_foreground)
-                            .child(format!("{:>3}", i + 1)),
+                            .font_family("monospace")
+                            .text_color(rgb(0x38BDF8))
+                            .child(fn_header),
                     )
-                    .child(div().text_color(color).child(line.to_string()))
-            }))
+                    .child(
+                        Button::new("btn-export-c")
+                            .xsmall()
+                            .ghost()
+                            .icon(Icon::new(LucideIcon::Save))
+                            .label("Export .c")
+                            .tooltip("Export decompiled C source to disk")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.export_decompiled_c(cx);
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("decomp-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_3()
+                    .gap_0p5()
+                    .font_family("monospace")
+                    .text_xs()
+                    .children(self.decompiled_cache.lines().enumerate().map(|(i, line)| {
+                        let color = if line.trim_start().starts_with("//") {
+                            rgb(0x64748B)
+                        } else if line.contains("ee_syscall_") {
+                            rgb(0xC084FC)
+                        } else if line.contains("GS_") || line.contains("D2_") {
+                            rgb(0x34D399)
+                        } else if line.starts_with("void ") || line.starts_with("loc_") {
+                            rgb(0x38BDF8)
+                        } else {
+                            theme.foreground.into()
+                        };
+                        h_flex()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .w(px(28.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("{:>3}", i + 1)),
+                            )
+                            .child(div().text_color(color).child(line.to_string()))
+                    })),
+            )
     }
 
     fn render_memory_pane(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1197,6 +1525,26 @@ impl Ps2Studio {
                                 self.machine.spu2.active_voice_count(),
                                 self.format_pressed_buttons()
                             ))),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_color(theme.muted_foreground)
+                                    .child("CDVD / RTC / IRQ"),
+                            )
+                            .child(div().text_color(theme.foreground).child(format!(
+                                "{} · {:02}:{:02} · {}i",
+                                match self.machine.cdvd.disc_type {
+                                    CdvdDiscType::NoDisc => "NO",
+                                    CdvdDiscType::Ps2Cd => "CD",
+                                    CdvdDiscType::Ps2Dvd => "DVD",
+                                },
+                                self.machine.cdvd.rtc.hour,
+                                self.machine.cdvd.rtc.minute,
+                                self.machine.iop.irqs_delivered
+                            ))),
                     ),
             )
             .child(
@@ -1342,8 +1690,9 @@ impl Render for Ps2Studio {
                             }),
                     )
                     .left(div().text_xs().text_color(muted_fg).child(format!(
-                        "Breakpoints: {} · Target: 2c / 4GB Bare-Metal",
-                        self.machine.breakpoints.len()
+                        "Breakpoints: {} · Patches: {} · Target: 2c / 4GB Bare-Metal",
+                        self.machine.breakpoints.len(),
+                        self.live_patches.len()
                     )))
                     .child(div().text_xs().text_color(muted_fg).child(format!(
                         "Pixels Rasterized: {}",

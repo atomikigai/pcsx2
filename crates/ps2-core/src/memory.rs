@@ -323,4 +323,17 @@ impl MemoryMap {
     pub fn fetch_u32(&self, pc: u32) -> u32 {
         self.read_u32_raw(resolve_ee_addr(pc & !3))
     }
+
+    /// Live-patches a word-aligned 32-bit instruction or data value in writable EE memory
+    /// (Main RAM or Scratchpad). Returns `Some(previous_word)` on success, or `None` if
+    /// the address maps to read-only BIOS ROM or MMIO.
+    pub fn patch_u32(&mut self, vaddr: u32, word: u32) -> Option<u32> {
+        let aligned = vaddr & !3;
+        let resolved = resolve_ee_addr(aligned);
+        let prev = self.read_u32_raw(resolved);
+        let (buf, off) = self.backing_write(resolved)?;
+        let dst = buf.get_mut(off..off + 4)?;
+        dst.copy_from_slice(&word.to_le_bytes());
+        Some(prev)
+    }
 }

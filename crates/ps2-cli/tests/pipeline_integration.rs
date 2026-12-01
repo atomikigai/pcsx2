@@ -293,6 +293,7 @@ fn dual_cpu_ee_iop_tlb_and_sif_dma_handshake_works_end_to_end() {
         &mut machine.hw.sif,
         &mut machine.spu2,
         &mut machine.sio2,
+        &mut machine.cdvd,
     );
     assert!(machine.iop.halted, "IOP must finish SIF0 reply and halt");
     assert!(
@@ -750,8 +751,13 @@ fn spu2_adpcm_decode_mix_and_sio2_dualshock2_spi_poll_via_iop() {
     ];
     m.iop.load_program(&mut m.mem, 0x0001_0000, &iop_prog);
     while !m.iop.halted {
-        m.iop
-            .step(&mut m.mem, &mut m.hw.sif, &mut m.spu2, &mut m.sio2);
+        m.iop.step(
+            &mut m.mem,
+            &mut m.hw.sif,
+            &mut m.spu2,
+            &mut m.sio2,
+            &mut m.cdvd,
+        );
     }
 
     // Verify SPU2 Voice 0 keyed on and produces non-silent stereo 48 kHz PCM audio!
@@ -1032,5 +1038,241 @@ fn gs_psmt4_psmct16_texture_cache_and_native_vu1_sse2_jit_parity() {
             vu_ref.read_data_vec4(10),
             "Native VU1 SSE2 JIT output must match VU1 interpreter bit-for-bit"
         );
+    }
+}
+
+#[test]
+fn cdvd_ns_cmd_rtc_iop_timers_and_dma_ch3_sector_read_end_to_end() {
+    use ps2_core::{CdvdDiscType, build_builtin_demo_elf, build_synthetic_ps2_iso, iop_irq};
+
+    let demo_elf = build_builtin_demo_elf();
+    let iso = build_synthetic_ps2_iso("PCSX2_RS_CDVD", &demo_elf);
+    let mut m = Ps2Machine::new();
+    m.load_iso_bytes(&iso)
+        .expect("mount synthetic ISO into CDVD");
+    assert_eq!(m.cdvd.disc_type, CdvdDiscType::Ps2Cd);
+
+    // Install a real IOP hardware IRQ handler at 0x8000_0080 (physical IOP RAM 0x0080):
+    //   lui   $k0, 0x1F80
+    //   sw    $zero, 0x1070($k0)    # clear I_STAT
+    //   lw    $k1, 0x0200($zero)    # load IRQ counter at 0x0200
+    //   addiu $k1, $k1, 1
+    //   sw    $k1, 0x0200($zero)    # store incremented IRQ counter
+    //   mfc0  $k0, $14              # EPC
+    //   jr    $k0
+    //   rfe                         # restore SR IEc/KUc in delay slot
+    let irq_handler: [u32; 8] = [
+        0x3C1A_1F80, // lui $k0, 0x1F80
+        0xAF40_1070, // sw $zero, 0x1070($k0)
+        0x8C1B_0200, // lw $k1, 0x0200($zero)
+        0x277B_0001, // addiu $k1, $k1, 1
+        0xAC1B_0200, // sw $k1, 0x0200($zero)
+        0x401A_7000, // mfc0 $k0, $14 (EPC)
+        0x0340_0008, // jr $k0
+        0x4200_0010, // rfe
+    ];
+    for (i, &w) in irq_handler.iter().enumerate() {
+        let off = 0x80 + i * 4;
+        m.mem.iop_ram_mut()[off..off + 4].copy_from_slice(&w.to_le_bytes());
+    }
+
+    // IOP program at 0x0001_0000:
+    //  1) Query CDVD S-cmd 0x08 (ReadClock RTC) at 0x1F40_2016 and store 8 BCD bytes at 0x0001_8000
+    //  2) Issue CDVD N-cmd 0x06 (ReadCD, LBA=19 SYSTEM.CNF, count=1) at 0x1F40_2005/0x1F40_2004
+    //  3) Trigger IOP DMA ch3 (CDVD @ 0x1F80_10B0..10B8) into IOP RAM 0x0002_0000
+    //  4) Enable IOP INTC (I_MASK = TIMER3, I_CTRL = 1, COP0 SR = 0x0401 BEV=0)
+    //     and arm 32-bit IOP Timer T3 (0x1F80_1480..1488, TARGET=12, MODE=0x0018 IRQ+Reset)
+    //  5) Spin until IRQ handler increments 0x0200 >= 1, then BREAK!
+    let iop_prog: [u32; 38] = [
+        // $s0 = 0x1F40_2000 (CDVD MMIO), $s1 = 0x1F80_0000 (IOP IO)
+        0x3C10_1F40, // lui $s0, 0x1F40
+        0x3610_2000, // ori $s0, $s0, 0x2000
+        0x3C11_1F80, // lui $s1, 0x1F80
+        // 1. S-cmd 0x08 (ReadClock) -> 8 bytes stored to 0x0001_8000
+        0x2408_0008, // addiu $t0, $zero, 0x08
+        0xA208_0016, // sb $t0, 0x16($s0)  (S_CMD = ReadClock)
+        0x3C09_0001, // lui $t1, 0x0001
+        0x3529_8000, // ori $t1, $t1, 0x8000
+        0x240A_0008, // addiu $t2, $zero, 8
+        // loop_rtc:
+        0x920B_0018, // lbu $t3, 0x18($s0) (S_RESULT)
+        0xA12B_0000, // sb $t3, 0($t1)
+        0x2529_0001, // addiu $t1, $t1, 1
+        0x254A_FFFF, // addiu $t2, $t2, -1
+        0x1540_FFFB, // bne $t2, $zero, loop_rtc
+        0x0000_0000, // nop
+        // 2. N-cmd 0x06 (ReadCD: LBA=19 LE [19,0,0,0], count=1 LE [1,0,0,0])
+        0x2408_0013, // addiu $t0, $zero, 19 (LBA 19 = SYSTEM.CNF)
+        0xA208_0005, // sb $t0, 0x05($s0)
+        0xA200_0005, // sb $zero, 0x05($s0)
+        0xA200_0005, // sb $zero, 0x05($s0)
+        0xA200_0005, // sb $zero, 0x05($s0)
+        0x2408_0001, // addiu $t0, $zero, 1 (1 sector)
+        0xA208_0005, // sb $t0, 0x05($s0)
+        0xA200_0005, // sb $zero, 0x05($s0)
+        0xA200_0005, // sb $zero, 0x05($s0)
+        0xA200_0005, // sb $zero, 0x05($s0)
+        0x2408_0006, // addiu $t0, $zero, 0x06 (ReadCD)
+        0xA208_0004, // sb $t0, 0x04($s0)
+        // 3. IOP DMA ch3 (CDVD) -> IOP RAM 0x0002_0000 (512 words = 2048 bytes)
+        0x3C08_0002, // lui $t0, 0x0002
+        0xAE28_10B0, // sw $t0, 0x10B0($s1) (MADR)
+        0x3408_0200, // ori $t0, $zero, 512 (BCR: bs=512, ba=1)
+        0xAE28_10B4, // sw $t0, 0x10B4($s1)
+        0x3C08_0100, // lui $t0, 0x0100 (CHCR.START = bit 24)
+        0xAE28_10B8, // sw $t0, 0x10B8($s1)
+        // 4. Arm IOP Timer T3 (target=12, mode=0x0018) & enable TIMER3 IRQ
+        0xAE20_1070, // sw $zero, 0x1070($s1) (clear pending CDVD/DMA I_STAT)
+        0x3408_4000, // ori $t0, $zero, 0x4000 (TIMER3 mask)
+        0xAE28_1074, // sw $t0, 0x1074($s1) (I_MASK)
+        0x2408_0001, // addiu $t0, $zero, 1
+        0xAE28_1078, // sw $t0, 0x1078($s1) (I_CTRL = 1)
+        0x0000_0000, // placeholder replaced below
+    ];
+    let mut full_prog = iop_prog[..37].to_vec();
+    full_prog.extend([
+        0x2408_000C, // addiu $t0, $zero, 12
+        0xAE28_1488, // sw $t0, 0x1488($s1) (T3_TARGET = 12)
+        0x2408_0018, // addiu $t0, $zero, 0x0018 (IRQ on target + reset)
+        0xAE28_1484, // sw $t0, 0x1484($s1) (T3_MODE)
+        0x3408_0401, // ori $t0, $zero, 0x0401 (COP0 SR: IM2=1, IEc=1, BEV=0)
+        0x4088_6000, // mtc0 $t0, $12 (SR)
+        // wait_irq:
+        0x8C08_0200, // lw $t0, 0x0200($zero)
+        0x1100_FFFE, // beq $t0, $zero, wait_irq
+        0x0000_0000, // nop
+        0x0000_000D, // break
+    ]);
+
+    m.iop.load_program(&mut m.mem, 0x0001_0000, &full_prog);
+    // Keep IRQ handler intact (load_program doesn't wipe 0x80)
+    for (i, &w) in irq_handler.iter().enumerate() {
+        let off = 0x80 + i * 4;
+        m.mem.iop_ram_mut()[off..off + 4].copy_from_slice(&w.to_le_bytes());
+    }
+
+    for _ in 0..400 {
+        if m.iop.halted {
+            break;
+        }
+        m.iop.step(
+            &mut m.mem,
+            &mut m.hw.sif,
+            &mut m.spu2,
+            &mut m.sio2,
+            &mut m.cdvd,
+        );
+    }
+
+    assert!(m.iop.halted, "IOP program must receive Timer3 IRQ and halt");
+    assert!(
+        m.iop.irqs_delivered >= 1,
+        "IOP hardware IRQ must be delivered"
+    );
+    let irq_counter = u32::from_le_bytes(m.mem.iop_ram()[0x0200..0x0204].try_into().unwrap());
+    assert!(
+        irq_counter >= 1,
+        "IOP IRQ handler at 0x8000_0080 must increment counter"
+    );
+
+    // Verify RTC BCD response at 0x0001_8000 ([0x00, sec, min, hour=0x12, 0x00, day=0x01, month=0x01, year=0x26])
+    let rtc_out = &m.mem.iop_ram()[0x0001_8000..0x0001_8008];
+    assert_eq!(rtc_out[0], 0x00);
+    assert_eq!(rtc_out[3], 0x12);
+    assert_eq!(rtc_out[7], 0x26);
+
+    // Verify CDVD N-cmd + IOP DMA ch3 transferred real SYSTEM.CNF sector into IOP RAM 0x0002_0000!
+    let dma_sector = &m.mem.iop_ram()[0x0002_0000..0x0002_0020];
+    let text = String::from_utf8_lossy(dma_sector);
+    assert!(
+        text.starts_with("BOOT2 = cdrom0:"),
+        "expected SYSTEM.CNF via CDVD DMA ch3, got: {text:?}"
+    );
+    assert_eq!(m.cdvd.sectors_read, 1);
+    assert_eq!(m.cdvd.s_commands_exec, 1);
+    assert_eq!(m.cdvd.n_commands_exec, 1);
+    assert_eq!(iop_irq::TIMER3, 1 << 14);
+}
+
+#[test]
+fn vulkan_bgra_dmabuf_zero_copy_export_and_live_ram_hot_patch_jit_invalidation() {
+    use ps2_gs::{ColorTargetFormat, DRM_FORMAT_ARGB8888, GsState, VulkanGsRenderer};
+    #[cfg(unix)]
+    use std::os::fd::AsRawFd;
+
+    // 1. Native zero-swizzle Vulkan BGRA8888 + Linux DMA-BUF zero-copy export on real GPU
+    if let Ok(mut vk) = VulkanGsRenderer::new_bgra(320, 224) {
+        assert_eq!(vk.color_format(), ColorTargetFormat::Bgra8888);
+        assert!(vk.stats.native_bgra);
+
+        #[cfg(unix)]
+        if vk.stats.dmabuf_capable {
+            let exported = vk
+                .export_dmabuf()
+                .expect("DMA-BUF zero-copy export must succeed on capable GPU");
+            assert!(exported.fd.as_raw_fd() >= 0);
+            assert_eq!(exported.width, 320);
+            assert_eq!(exported.height, 224);
+            assert_eq!(exported.stride, 320 * 4);
+            assert_eq!(exported.drm_fourcc, DRM_FORMAT_ARGB8888);
+            assert!(exported.size_bytes >= (320 * 224 * 4) as u64);
+        }
+
+        // Render a solid red triangle (R=255, G=0, B=0) and verify native BGRA layout [0, 0, 255, 255]
+        let mut gs = GsState::new();
+        gs.write_internal_reg(0x00, 0x0003); // PRIM = Triangle flat
+        gs.write_internal_reg(0x01, 0x8000_00FF); // RGBAQ = R=255, G=0, B=0, A=0x80
+        gs.write_internal_reg(0x05, ((40u64 << 4) << 16) | (40u64 << 4));
+        gs.write_internal_reg(0x05, ((40u64 << 4) << 16) | (200u64 << 4));
+        gs.write_internal_reg(0x05, ((180u64 << 4) << 16) | (120u64 << 4));
+
+        let mut bgra = Vec::new();
+        let tris = vk
+            .render_scene(&gs, Some(&mut bgra))
+            .expect("BGRA GPU render");
+        assert_eq!(tris, 1);
+        let center_off = (80 * 320 + 120) * 4;
+        assert!(
+            bgra[center_off + 2] >= 250 && bgra[center_off] <= 5 && bgra[center_off + 1] <= 5,
+            "native BGRA8888 target must write R into byte[2] with 0 CPU swizzle, got {:?}",
+            &bgra[center_off..center_off + 4]
+        );
+    }
+
+    // 2. Live RAM instruction hot-patching + immediate Native x86_64 JIT cache invalidation + RE re-decompile
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    {
+        use ps2_jit::NativeJit;
+
+        let mut m = Ps2Machine::new();
+        let base = 0x0010_0000u32;
+        // Original: ADDIU $v0, $zero, 1; BREAK
+        assert!(m.mem.patch_u32(base, 0x2402_0001).is_some());
+        assert!(m.mem.patch_u32(base + 4, 0x0000_000D).is_some());
+        // Read-only BIOS address must refuse live patching
+        assert!(m.mem.patch_u32(0x1FC0_0000, 0x0000_0000).is_none());
+
+        let mut jit = NativeJit::new(256 * 1024).expect("NativeJit");
+        m.ee.reset_for_elf(base);
+        jit.execute_block(&mut m);
+        assert_eq!(m.ee.gpr_u32(2), 1);
+
+        // Live hot-patch instruction in RAM -> ADDIU $v0, $zero, 42 + invalidate JIT cache!
+        let prev = m.mem.patch_u32(base, 0x2402_002A).expect("RAM writable");
+        assert_eq!(prev, 0x2402_0001);
+        jit.clear();
+
+        m.ee.reset_for_elf(base);
+        jit.execute_block(&mut m);
+        assert_eq!(
+            m.ee.gpr_u32(2),
+            42,
+            "recompiled native JIT block must execute live-patched opcode immediately"
+        );
+
+        // Verify live disassembler sees the patched immediate
+        let insn = ps2_re::decode_insn(base, m.mem.fetch_u32(base));
+        assert_eq!(insn.mnemonic, "addiu");
+        assert!(insn.operands.contains("42"));
     }
 }

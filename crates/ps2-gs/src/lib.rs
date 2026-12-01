@@ -17,4 +17,9 @@ pub use swizzle::{
     unswizzle_psmct32,
 };
 pub use vulkan::{VulkanBackendInfo, VulkanDeviceKind, VulkanDeviceSummary, probe_vulkan};
-pub use vulkan_renderer::{VulkanGsRenderer, VulkanRendererStats};
+#[cfg(unix)]
+pub use vulkan_renderer::DmabufExport;
+pub use vulkan_renderer::{
+    ColorTargetFormat, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, VulkanGsRenderer,
+    VulkanRendererStats,
+};

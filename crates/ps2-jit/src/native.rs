@@ -362,6 +362,7 @@ impl NativeJit {
                 &mut machine.hw.sif,
                 &mut machine.spu2,
                 &mut machine.sio2,
+                &mut machine.cdvd,
             );
             machine.scheduler.advance(native_insns);
         }

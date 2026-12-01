@@ -1,11 +1,15 @@
 //! Native Vulkan (`ash`) Hardware GS Graphics Pipeline with compiled SPIR-V shaders,
-//! `R8G8B8A8_UNORM` color target, `D32_SFLOAT` hardware Z-buffer, hardware alpha blending,
-//! GPU texture sampling (`VkSampler` + `VkDescriptorSet` supporting `PSMCT32` & `PSMT8`+CLUT),
-//! persistently mapped vertex buffer, and deterministic RAII teardown.
+//! native `R8G8B8A8_UNORM` or zero-swizzle `B8G8R8A8_UNORM` color targets,
+//! `D32_SFLOAT` hardware Z-buffer, hardware alpha blending, GPU texture sampling
+//! (`VkSampler` + `VkDescriptorSet` + FNV-1a cache), Linux DMA-BUF zero-copy export
+//! (`VK_KHR_external_memory_fd` + `VK_EXT_external_memory_dma_buf`), persistently mapped
+//! vertex buffers, and deterministic RAII teardown.
 
 #![allow(unsafe_code)]
 
 use std::ffi::CStr;
+#[cfg(unix)]
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::ptr;
 use std::time::Instant;
 
@@ -17,6 +21,48 @@ const VERT_SPV: &[u8] = include_bytes!("../shaders/gs_prim.vert.spv");
 const FRAG_SPV: &[u8] = include_bytes!("../shaders/gs_prim.frag.spv");
 const MAX_GPU_VERTICES: usize = 65_536;
 const TEX_SLOT_DIM: u32 = 256;
+
+/// Linux DRM FourCC for `R8G8B8A8` (`DRM_FORMAT_ABGR8888`, `'A','B','2','4'`).
+pub const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
+/// Linux DRM FourCC for `B8G8R8A8` (`DRM_FORMAT_ARGB8888`, `'A','R','2','4'`).
+pub const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
+
+/// Hardware color attachment format for `VulkanGsRenderer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorTargetFormat {
+    /// Standard `VK_FORMAT_R8G8B8A8_UNORM`.
+    Rgba8888,
+    /// Native compositor/GPUI `VK_FORMAT_B8G8R8A8_UNORM` (zero CPU channel swizzle).
+    Bgra8888,
+}
+
+impl ColorTargetFormat {
+    const fn vk_format(self) -> vk::Format {
+        match self {
+            Self::Rgba8888 => vk::Format::R8G8B8A8_UNORM,
+            Self::Bgra8888 => vk::Format::B8G8R8A8_UNORM,
+        }
+    }
+
+    const fn drm_fourcc(self) -> u32 {
+        match self {
+            Self::Rgba8888 => DRM_FORMAT_ABGR8888,
+            Self::Bgra8888 => DRM_FORMAT_ARGB8888,
+        }
+    }
+}
+
+/// Exported zero-copy Linux DMA-BUF descriptor backed directly by Vulkan GPU VRAM.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct DmabufExport {
+    pub fd: OwnedFd,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub size_bytes: u64,
+    pub drm_fourcc: u32,
+}
 
 /// Interleaved GPU vertex (`40 bytes`) consumed by `gs_prim.vert.spv`.
 #[repr(C)]
@@ -34,6 +80,8 @@ pub struct VulkanRendererStats {
     pub device_name: String,
     pub width: u32,
     pub height: u32,
+    pub native_bgra: bool,
+    pub dmabuf_capable: bool,
     pub frames_submitted: u64,
     pub gpu_triangles_drawn: u64,
     pub texture_uploads: u64,
@@ -43,7 +91,7 @@ pub struct VulkanRendererStats {
 }
 
 /// Native Vulkan (`ash`) Hardware GS Renderer backed by real GPU graphics pipelines,
-/// Z-buffer, hardware alpha blending, and sampled VRAM texture slot.
+/// Z-buffer, hardware alpha blending, sampled VRAM texture slot, and optional DMA-BUF export.
 pub struct VulkanGsRenderer {
     _entry: ash::Entry,
     instance: ash::Instance,
@@ -53,7 +101,11 @@ pub struct VulkanGsRenderer {
     cmd_buf: vk::CommandBuffer,
     fence: vk::Fence,
 
-    // Color & Depth attachments
+    // Color & Depth attachments + optional DMA-BUF zero-copy exporter
+    color_format: ColorTargetFormat,
+    color_alloc_size: u64,
+    #[cfg(unix)]
+    ext_mem_fd: Option<ash::khr::external_memory_fd::Device>,
     image: vk::Image,
     image_mem: vk::DeviceMemory,
     image_view: vk::ImageView,
@@ -95,15 +147,31 @@ pub struct VulkanGsRenderer {
 }
 
 impl VulkanGsRenderer {
+    /// Initializes a native Vulkan device with standard `R8G8B8A8_UNORM` output.
+    pub fn new(width: u32, height: u32) -> Result<Self, String> {
+        Self::new_with_format(width, height, ColorTargetFormat::Rgba8888)
+    }
+
+    /// Initializes a native Vulkan device with zero-swizzle `B8G8R8A8_UNORM` output
+    /// matching GPUI / Wayland / X11 compositor pixel layout directly on the GPU.
+    pub fn new_bgra(width: u32, height: u32) -> Result<Self, String> {
+        Self::new_with_format(width, height, ColorTargetFormat::Bgra8888)
+    }
+
     /// Initializes a native Vulkan device, textured + alpha-blended graphics pipeline
     /// (`gs_prim.vert/frag.spv`), `D32_SFLOAT` Z-buffer, texture sampler/descriptor set,
-    /// and persistently mapped vertex/staging buffers.
-    pub fn new(width: u32, height: u32) -> Result<Self, String> {
+    /// optional Linux DMA-BUF zero-copy exportable color target, and persistently mapped buffers.
+    pub fn new_with_format(
+        width: u32,
+        height: u32,
+        color_format: ColorTargetFormat,
+    ) -> Result<Self, String> {
         let width = width.max(64);
         let height = height.max(64);
         let frame_bytes = (width as usize) * (height as usize) * 4;
         let tex_bytes = (TEX_SLOT_DIM as usize) * (TEX_SLOT_DIM as usize) * 4;
         let vbuf_bytes = MAX_GPU_VERTICES * std::mem::size_of::<GpuVertex>();
+        let vk_color_fmt = color_format.vk_format();
 
         // SAFETY: Loads `libvulkan.so.1`; kept alive in `self._entry` until `Drop`.
         let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("Vulkan load: {e}"))?;
@@ -124,35 +192,60 @@ impl VulkanGsRenderer {
                 "no Vulkan device with graphics+transfer queue found".to_string()
             })?;
 
+        // Probe Linux DMA-BUF external memory extensions (`VK_KHR_external_memory_fd` + `VK_EXT_external_memory_dma_buf`)
+        let dmabuf_capable = {
+            #[cfg(unix)]
+            {
+                device_supports_dmabuf(&instance, phys)
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        };
+        let mut enabled_exts: Vec<*const std::ffi::c_char> = Vec::new();
+        #[cfg(unix)]
+        if dmabuf_capable {
+            enabled_exts.push(ash::khr::external_memory_fd::NAME.as_ptr());
+            enabled_exts.push(ash::ext::external_memory_dma_buf::NAME.as_ptr());
+        }
+
         let priorities = [1.0f32];
         let queue_info = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family_index)
             .queue_priorities(&priorities)];
-        let dev_info = vk::DeviceCreateInfo::default().queue_create_infos(&queue_info);
+        let dev_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queue_info)
+            .enabled_extension_names(&enabled_exts);
         let device = unsafe { instance.create_device(phys, &dev_info, None) }.map_err(|e| {
             unsafe { instance.destroy_instance(None) };
             format!("vkCreateDevice: {e}")
         })?;
         let queue = unsafe { device.get_device_queue(queue_family_index, 0) };
         let mem_props = unsafe { instance.get_physical_device_memory_properties(phys) };
+        #[cfg(unix)]
+        let ext_mem_fd = if dmabuf_capable {
+            Some(ash::khr::external_memory_fd::Device::new(
+                &instance, &device,
+            ))
+        } else {
+            None
+        };
 
-        // 1. Color & Depth targets
+        // 1. Color (optionally DMA-BUF exportable) & Depth targets
         let (image, image_mem, color_bytes) = create_device_image(
             &device,
             &mem_props,
             width,
             height,
-            vk::Format::R8G8B8A8_UNORM,
+            vk_color_fmt,
             vk::ImageUsageFlags::COLOR_ATTACHMENT
                 | vk::ImageUsageFlags::TRANSFER_DST
                 | vk::ImageUsageFlags::TRANSFER_SRC,
+            dmabuf_capable,
         )?;
-        let image_view = create_image_view(
-            &device,
-            image,
-            vk::Format::R8G8B8A8_UNORM,
-            vk::ImageAspectFlags::COLOR,
-        )?;
+        let image_view =
+            create_image_view(&device, image, vk_color_fmt, vk::ImageAspectFlags::COLOR)?;
         let (depth_image, depth_mem, depth_bytes) = create_device_image(
             &device,
             &mem_props,
@@ -160,6 +253,7 @@ impl VulkanGsRenderer {
             height,
             vk::Format::D32_SFLOAT,
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            false,
         )?;
         let depth_view = create_image_view(
             &device,
@@ -176,6 +270,7 @@ impl VulkanGsRenderer {
             TEX_SLOT_DIM,
             vk::Format::R8G8B8A8_UNORM,
             vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
+            false,
         )?;
         let tex_view = create_image_view(
             &device,
@@ -249,7 +344,7 @@ impl VulkanGsRenderer {
         // 3. RenderPass + Framebuffer
         let attachments = [
             vk::AttachmentDescription::default()
-                .format(vk::Format::R8G8B8A8_UNORM)
+                .format(vk_color_fmt)
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .load_op(vk::AttachmentLoadOp::CLEAR)
                 .store_op(vk::AttachmentStoreOp::STORE)
@@ -465,6 +560,10 @@ impl VulkanGsRenderer {
             cmd_pool,
             cmd_buf,
             fence,
+            color_format,
+            color_alloc_size: color_bytes,
+            #[cfg(unix)]
+            ext_mem_fd,
             image,
             image_mem,
             image_view,
@@ -498,6 +597,8 @@ impl VulkanGsRenderer {
                 device_name,
                 width,
                 height,
+                native_bgra: color_format == ColorTargetFormat::Bgra8888,
+                dmabuf_capable,
                 frames_submitted: 0,
                 gpu_triangles_drawn: 0,
                 texture_uploads: 0,
@@ -516,6 +617,39 @@ impl VulkanGsRenderer {
         let white = vec![0xFFu8; 4 * 4 * 4];
         renderer.upload_texture_rgba(4, 4, &white)?;
         Ok(renderer)
+    }
+
+    /// Exports a zero-copy Linux DMA-BUF file descriptor backed directly by the GPU color target
+    /// (`VK_KHR_external_memory_fd` + `VK_EXT_external_memory_dma_buf`), allowing Wayland/DRM/wgpu
+    /// compositors to sample the rendered PS2 framebuffer directly from VRAM without CPU readback.
+    #[cfg(unix)]
+    pub fn export_dmabuf(&self) -> Result<DmabufExport, String> {
+        let Some(ext) = &self.ext_mem_fd else {
+            return Err(
+                "Vulkan device does not support DMA-BUF external memory export".to_string(),
+            );
+        };
+        let get_info = vk::MemoryGetFdInfoKHR::default()
+            .memory(self.image_mem)
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        // SAFETY: `self.image_mem` was allocated with `ExportMemoryAllocateInfo(DMA_BUF_EXT)`
+        // and the returned raw FD is immediately wrapped in RAII `OwnedFd`.
+        let raw_fd = unsafe { ext.get_memory_fd(&get_info) }
+            .map_err(|e| format!("vkGetMemoryFdKHR(DMA_BUF_EXT): {e}"))?;
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        Ok(DmabufExport {
+            fd,
+            width: self.stats.width,
+            height: self.stats.height,
+            stride: self.stats.width * 4,
+            size_bytes: self.color_alloc_size,
+            drm_fourcc: self.color_format.drm_fourcc(),
+        })
+    }
+
+    /// Returns the configured hardware color target format (`RGBA8888` or zero-swizzle `BGRA8888`).
+    pub const fn color_format(&self) -> ColorTargetFormat {
+        self.color_format
     }
 
     /// Uploads a decoded RGBA8888 texture (up to 256×256) into the GPU `VkImage` texture slot.
@@ -1093,6 +1227,27 @@ impl Drop for VulkanGsRenderer {
     }
 }
 
+#[cfg(unix)]
+fn device_supports_dmabuf(instance: &ash::Instance, phys: vk::PhysicalDevice) -> bool {
+    let Ok(exts) = (unsafe { instance.enumerate_device_extension_properties(phys) }) else {
+        return false;
+    };
+    let mut has_ext_fd = false;
+    let mut has_dma_buf = false;
+    for ext in &exts {
+        let raw = ext.extension_name.map(|c| c as u8);
+        let Ok(name) = CStr::from_bytes_until_nul(&raw) else {
+            continue;
+        };
+        if name == ash::khr::external_memory_fd::NAME {
+            has_ext_fd = true;
+        } else if name == ash::ext::external_memory_dma_buf::NAME {
+            has_dma_buf = true;
+        }
+    }
+    has_ext_fd && has_dma_buf
+}
+
 fn create_device_image(
     device: &ash::Device,
     mem_props: &vk::PhysicalDeviceMemoryProperties,
@@ -1100,8 +1255,11 @@ fn create_device_image(
     height: u32,
     format: vk::Format,
     usage: vk::ImageUsageFlags,
+    export_dmabuf: bool,
 ) -> Result<(vk::Image, vk::DeviceMemory, u64), String> {
-    let info = vk::ImageCreateInfo::default()
+    let mut ext_img_info = vk::ExternalMemoryImageCreateInfo::default()
+        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let mut info = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
         .format(format)
         .extent(vk::Extent3D {
@@ -1116,6 +1274,9 @@ fn create_device_image(
         .usage(usage)
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
         .initial_layout(vk::ImageLayout::UNDEFINED);
+    if export_dmabuf {
+        info = info.push_next(&mut ext_img_info);
+    }
     let image =
         unsafe { device.create_image(&info, None) }.map_err(|e| format!("vkCreateImage: {e}"))?;
     let req = unsafe { device.get_image_memory_requirements(image) };
@@ -1125,15 +1286,19 @@ fn create_device_image(
         vk::MemoryPropertyFlags::DEVICE_LOCAL,
     )
     .ok_or_else(|| "no DEVICE_LOCAL memory type".to_string())?;
-    let mem = unsafe {
-        device.allocate_memory(
-            &vk::MemoryAllocateInfo::default()
-                .allocation_size(req.size)
-                .memory_type_index(mem_type),
-            None,
-        )
+    let mut export_alloc = vk::ExportMemoryAllocateInfo::default()
+        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let mut dedicated_alloc = vk::MemoryDedicatedAllocateInfo::default().image(image);
+    let mut alloc_info = vk::MemoryAllocateInfo::default()
+        .allocation_size(req.size)
+        .memory_type_index(mem_type);
+    if export_dmabuf {
+        alloc_info = alloc_info
+            .push_next(&mut export_alloc)
+            .push_next(&mut dedicated_alloc);
     }
-    .map_err(|e| format!("allocate image memory: {e}"))?;
+    let mem = unsafe { device.allocate_memory(&alloc_info, None) }
+        .map_err(|e| format!("allocate image memory: {e}"))?;
     unsafe { device.bind_image_memory(image, mem, 0) }
         .map_err(|e| format!("bind_image_memory: {e}"))?;
     Ok((image, mem, req.size))
