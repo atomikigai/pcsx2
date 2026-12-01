@@ -1,12 +1,28 @@
 //! PlayStation 2 SIO2 Serial I/O controller: DualShock 2 SPI gamepad protocol
 //! (`0x42` Read Data, `0x43` Config, `0x44` Analog, `0x45` Query Model) and
-//! 8 MiB Memory Card backing store.
+//! 8 MiB PS2 Memory Card NAND protocol (`0x11` Probe, `0x21` Erase, `0x22` Write,
+//! `0x23` Read, `0x26` Get Specs, `0x27`/`0x28` Terminator, `0x42`/`0x43` Data+XOR,
+//! `0x81` Commit, `0x82` Erase Execute) with `.ps2` persistence.
 
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
+use std::path::Path;
 
-pub const MEMCARD_SIZE: usize = 8 * 1024 * 1024;
+pub const MEMCARD_PAGE_DATA_SIZE: usize = 512;
+pub const MEMCARD_PAGE_ECC_SIZE: usize = 16;
+pub const MEMCARD_PAGE_RAW_SIZE: usize = MEMCARD_PAGE_DATA_SIZE + MEMCARD_PAGE_ECC_SIZE;
+pub const MEMCARD_PAGES_PER_BLOCK: usize = 16;
+pub const MEMCARD_TOTAL_PAGES: usize = 16_384;
+/// 8 MiB user-data capacity (`16384 * 512`).
+pub const MEMCARD_SIZE: usize = MEMCARD_TOTAL_PAGES * MEMCARD_PAGE_DATA_SIZE;
+/// Standard raw `.ps2` image size including 16-byte ECC per page (`16384 * 528 = 8,650,752`).
+pub const MEMCARD_RAW_SIZE: usize = MEMCARD_TOTAL_PAGES * MEMCARD_PAGE_RAW_SIZE;
+
+#[inline]
+fn xor_checksum(bytes: &[u8]) -> u8 {
+    bytes.iter().fold(0u8, |acc, &b| acc ^ b)
+}
 
 /// DualShock 2 digital button bit indices (active-low in hardware: 0 = pressed, 1 = released).
 pub mod button {
@@ -148,12 +164,30 @@ impl DualShock2 {
     }
 }
 
-/// 8 MiB PS2 Memory Card backing image (allocated on demand when accessed).
+/// Active PS2 Memory Card NAND transfer mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McTransferMode {
+    #[default]
+    Idle,
+    Read,
+    Write,
+    Erase,
+}
+
+/// 8 MiB PS2 Memory Card (512B data + 16B ECC/spare per page, 16 pages/block,
+/// 16,384 pages = 8,650,752 raw bytes). Allocated on demand when accessed.
 #[derive(Debug, Clone)]
 pub struct MemoryCard {
     pub inserted: bool,
     pub reads: u64,
     pub writes: u64,
+    pub erases: u64,
+    pub dirty: bool,
+    pub terminator: u8,
+    pub flag: u8,
+    pub active_page: u32,
+    pub transfer_offset: usize,
+    pub mode: McTransferMode,
     data: Option<Box<[u8]>>,
 }
 
@@ -163,6 +197,13 @@ impl Default for MemoryCard {
             inserted: true,
             reads: 0,
             writes: 0,
+            erases: 0,
+            dirty: false,
+            terminator: 0x55,
+            flag: 0x08, // Card inserted / not-yet-probed flag (cleared on 0x11)
+            active_page: 0,
+            transfer_offset: 0,
+            mode: McTransferMode::Idle,
             data: None,
         }
     }
@@ -171,7 +212,269 @@ impl Default for MemoryCard {
 impl MemoryCard {
     pub fn ensure_storage(&mut self) -> &mut [u8] {
         self.data
-            .get_or_insert_with(|| vec![0xFFu8; MEMCARD_SIZE].into_boxed_slice())
+            .get_or_insert_with(|| vec![0xFFu8; MEMCARD_RAW_SIZE].into_boxed_slice())
+    }
+
+    pub fn raw_bytes(&self) -> Option<&[u8]> {
+        self.data.as_deref()
+    }
+
+    /// Loads either a raw 8,650,752-byte `.ps2` image (528 B/page with ECC) or
+    /// an 8 MiB data-only image (512 B/page, padding 16-byte ECC with `0xFF`).
+    pub fn load_from_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.len() == MEMCARD_RAW_SIZE {
+            self.data = Some(bytes.to_vec().into_boxed_slice());
+        } else if bytes.len() == MEMCARD_SIZE {
+            let mut raw = vec![0xFFu8; MEMCARD_RAW_SIZE];
+            for page in 0..MEMCARD_TOTAL_PAGES {
+                let src = page * MEMCARD_PAGE_DATA_SIZE;
+                let dst = page * MEMCARD_PAGE_RAW_SIZE;
+                raw[dst..dst + MEMCARD_PAGE_DATA_SIZE]
+                    .copy_from_slice(&bytes[src..src + MEMCARD_PAGE_DATA_SIZE]);
+            }
+            self.data = Some(raw.into_boxed_slice());
+        } else {
+            return Err(format!(
+                "invalid PS2 Memory Card image size: {} bytes (expected {} raw or {} data)",
+                bytes.len(),
+                MEMCARD_RAW_SIZE,
+                MEMCARD_SIZE
+            ));
+        }
+        self.inserted = true;
+        self.dirty = false;
+        self.flag = 0x08;
+        self.mode = McTransferMode::Idle;
+        self.active_page = 0;
+        self.transfer_offset = 0;
+        Ok(())
+    }
+
+    pub fn load_from_file(&mut self, path: impl AsRef<Path>) -> Result<(), String> {
+        let bytes =
+            std::fs::read(path.as_ref()).map_err(|e| format!("failed to read memory card: {e}"))?;
+        self.load_from_bytes(&bytes)
+    }
+
+    pub fn save_to_file(&mut self, path: impl AsRef<Path>) -> Result<(), String> {
+        let raw = self.ensure_storage();
+        std::fs::write(path.as_ref(), raw)
+            .map_err(|e| format!("failed to write memory card: {e}"))?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// Reads the 512-byte user data slice of a page (returns 0xFF-filled slice if unallocated).
+    pub fn read_page_data(&self, page: u32) -> [u8; MEMCARD_PAGE_DATA_SIZE] {
+        let mut out = [0xFFu8; MEMCARD_PAGE_DATA_SIZE];
+        let p = page as usize;
+        if p < MEMCARD_TOTAL_PAGES
+            && let Some(raw) = self.data.as_deref()
+        {
+            let base = p * MEMCARD_PAGE_RAW_SIZE;
+            out.copy_from_slice(&raw[base..base + MEMCARD_PAGE_DATA_SIZE]);
+        }
+        out
+    }
+
+    /// Processes a PS2 Memory Card SIO2 packet (`cmd[0] == 0x81`).
+    pub fn process_packet(&mut self, cmd: &[u8]) -> Vec<u8> {
+        let len = cmd.len().max(4);
+        let mut out = vec![0xFFu8; len];
+        if cmd.len() < 2 || cmd[0] != 0x81 || !self.inserted {
+            return out;
+        }
+        let op = cmd[1];
+        let term = self.terminator;
+
+        match op {
+            0x11 | 0x12 => {
+                // Probe / Unknown flush
+                self.flag &= !0x08;
+                if len >= 4 {
+                    out[len - 2] = 0x2B;
+                    out[len - 1] = term;
+                }
+            }
+            0x21..=0x23 => {
+                // 0x21 = Erase Block, 0x22 = Write Sector, 0x23 = Read Sector
+                // Payload: [0x81, op, addr0, addr1, addr2, addr3, xor, 0x00, 0x00]
+                let mut ok = true;
+                if cmd.len() >= 7 {
+                    let page = u32::from_le_bytes([cmd[2], cmd[3], cmd[4], cmd[5]]);
+                    let expected_xor = xor_checksum(&cmd[2..6]);
+                    if cmd[6] != expected_xor || (page as usize) >= MEMCARD_TOTAL_PAGES {
+                        ok = false;
+                    } else {
+                        self.active_page = page;
+                        self.transfer_offset = 0;
+                        self.mode = match op {
+                            0x21 => McTransferMode::Erase,
+                            0x22 => McTransferMode::Write,
+                            _ => McTransferMode::Read,
+                        };
+                    }
+                }
+                if len >= 4 {
+                    out[len - 2] = 0x2B;
+                    out[len - 1] = if ok { term } else { 0x66 };
+                }
+            }
+            0x26 => {
+                // Get Specs: 512 bytes/page, 16 pages/block, 16384 total pages (8 MiB)
+                // Layout: [FF, FF, 2B, flags, ps_lo, ps_hi, ppb_lo, ppb_hi, tp0, tp1, tp2, tp3, xor, term]
+                // Compact 13-byte standard mcman layout (without extra flags byte):
+                // [FF, FF, 2B, 0x00, 0x02, 0x10, 0x00, 0x00, 0x40, 0x00, 0x00, xor, term]
+                let specs: [u8; 8] = [
+                    (MEMCARD_PAGE_DATA_SIZE & 0xFF) as u8,
+                    ((MEMCARD_PAGE_DATA_SIZE >> 8) & 0xFF) as u8,
+                    (MEMCARD_PAGES_PER_BLOCK & 0xFF) as u8,
+                    ((MEMCARD_PAGES_PER_BLOCK >> 8) & 0xFF) as u8,
+                    (MEMCARD_TOTAL_PAGES & 0xFF) as u8,
+                    ((MEMCARD_TOTAL_PAGES >> 8) & 0xFF) as u8,
+                    ((MEMCARD_TOTAL_PAGES >> 16) & 0xFF) as u8,
+                    ((MEMCARD_TOTAL_PAGES >> 24) & 0xFF) as u8,
+                ];
+                let chk = xor_checksum(&specs);
+                if len >= 13 {
+                    out[2] = 0x2B;
+                    out[3..11].copy_from_slice(&specs);
+                    out[11] = chk;
+                    out[12] = term;
+                } else if len >= 4 {
+                    out[len - 2] = 0x2B;
+                    out[len - 1] = term;
+                }
+            }
+            0x27 => {
+                // Set Terminator
+                if cmd.len() >= 3 {
+                    self.terminator = cmd[2];
+                }
+                if len >= 5 {
+                    out[3] = 0x2B;
+                    out[4] = self.terminator;
+                } else if len >= 4 {
+                    out[len - 2] = 0x2B;
+                    out[len - 1] = self.terminator;
+                }
+            }
+            0x28 => {
+                // Get Terminator
+                if len >= 5 {
+                    out[2] = 0x2B;
+                    out[3] = self.terminator;
+                    out[4] = 0x55;
+                } else if len >= 4 {
+                    out[len - 2] = 0x2B;
+                    out[len - 1] = self.terminator;
+                }
+            }
+            0x42 => {
+                // Write Data chunk: [0x81, 0x42, size, data[0..size], xor, 0x00, 0x00]
+                let n = cmd.get(2).copied().unwrap_or(0) as usize;
+                let mut ok = self.mode == McTransferMode::Write && n > 0 && cmd.len() >= 4 + n;
+                if ok {
+                    let payload = &cmd[3..3 + n];
+                    let provided_xor = cmd[3 + n];
+                    if xor_checksum(payload) != provided_xor {
+                        ok = false;
+                    } else {
+                        let page = self.active_page as usize;
+                        let off = self.transfer_offset;
+                        if page < MEMCARD_TOTAL_PAGES && off + n <= MEMCARD_PAGE_RAW_SIZE {
+                            let base = page * MEMCARD_PAGE_RAW_SIZE + off;
+                            let storage = self.ensure_storage();
+                            storage[base..base + n].copy_from_slice(payload);
+                            self.transfer_offset += n;
+                            self.writes += 1;
+                            self.dirty = true;
+                            self.flag &= !0x08;
+                        } else {
+                            ok = false;
+                        }
+                    }
+                }
+                if len >= 4 {
+                    out[len - 2] = 0x2B;
+                    out[len - 1] = if ok { term } else { 0x66 };
+                }
+            }
+            0x43 => {
+                // Read Data chunk: [0x81, 0x43, size, 0x00..., 0x00(xor), 0x00(term)]
+                // Reply: [0xFF, 0xFF, 0xFF, 0x2B, data[0..size], xor, term]
+                let n = cmd.get(2).copied().unwrap_or(0) as usize;
+                let page = self.active_page as usize;
+                let off = self.transfer_offset;
+                if self.mode == McTransferMode::Read
+                    && n > 0
+                    && page < MEMCARD_TOTAL_PAGES
+                    && off + n <= MEMCARD_PAGE_RAW_SIZE
+                    && len >= 6 + n
+                {
+                    let base = page * MEMCARD_PAGE_RAW_SIZE + off;
+                    let storage = self.ensure_storage();
+                    let slice = &storage[base..base + n];
+                    out[3] = 0x2B;
+                    out[4..4 + n].copy_from_slice(slice);
+                    out[4 + n] = xor_checksum(slice);
+                    out[5 + n] = term;
+                    self.transfer_offset += n;
+                    self.reads += 1;
+                } else if len >= 4 {
+                    out[len - 2] = 0x2B;
+                    out[len - 1] = 0x66;
+                }
+            }
+            0x81 => {
+                // Commit / End Read or Write transfer
+                self.mode = McTransferMode::Idle;
+                self.transfer_offset = 0;
+                if len >= 4 {
+                    out[len - 2] = 0x2B;
+                    out[len - 1] = term;
+                }
+            }
+            0x82 => {
+                // Erase Block Execute (16 pages starting at block-aligned active_page)
+                let mut ok = false;
+                if self.mode == McTransferMode::Erase {
+                    let block_page = (self.active_page as usize) & !(MEMCARD_PAGES_PER_BLOCK - 1);
+                    if block_page + MEMCARD_PAGES_PER_BLOCK <= MEMCARD_TOTAL_PAGES {
+                        let start = block_page * MEMCARD_PAGE_RAW_SIZE;
+                        let end = start + MEMCARD_PAGES_PER_BLOCK * MEMCARD_PAGE_RAW_SIZE;
+                        let storage = self.ensure_storage();
+                        storage[start..end].fill(0xFF);
+                        self.erases += 1;
+                        self.dirty = true;
+                        self.flag &= !0x08;
+                        ok = true;
+                    }
+                    self.mode = McTransferMode::Idle;
+                }
+                if len >= 4 {
+                    out[len - 2] = 0x2B;
+                    out[len - 1] = if ok { term } else { 0x66 };
+                }
+            }
+            0xBF | 0xF3 => {
+                // Auth Reset / MagicGate handshake stub ACK
+                if len >= 4 {
+                    out[len - 2] = 0x2B;
+                    out[len - 1] = term;
+                }
+            }
+            _ => {
+                // Unknown Memory Card subcommand: ACK header with card flag
+                if len >= 4 {
+                    out[1] = 0x5A;
+                    out[2] = 0x5D;
+                    out[3] = self.flag;
+                }
+            }
+        }
+
+        out
     }
 }
 
@@ -190,6 +493,7 @@ pub struct Sio2 {
     pub istat: u32,
     fifo_in: Vec<u8>,
     fifo_out: VecDeque<u8>,
+    irq_pending: bool,
     pub packets_processed: u64,
 }
 
@@ -214,8 +518,27 @@ impl Sio2 {
             istat: 0,
             fifo_in: Vec::with_capacity(256),
             fifo_out: VecDeque::with_capacity(256),
+            irq_pending: false,
             packets_processed: 0,
         }
+    }
+
+    pub fn take_irq_pending(&mut self) -> bool {
+        std::mem::take(&mut self.irq_pending)
+    }
+
+    pub fn fifo_in_slice(&self) -> &[u8] {
+        &self.fifo_in
+    }
+
+    pub fn fifo_out_vec(&self) -> Vec<u8> {
+        self.fifo_out.iter().copied().collect()
+    }
+
+    pub fn restore_fifos(&mut self, fifo_in: Vec<u8>, fifo_out: Vec<u8>, irq_pending: bool) {
+        self.fifo_in = fifo_in;
+        self.fifo_out = fifo_out.into_iter().collect();
+        self.irq_pending = irq_pending;
     }
 
     pub fn reset(&mut self) {
@@ -229,6 +552,7 @@ impl Sio2 {
         self.istat = 0;
         self.fifo_in.clear();
         self.fifo_out.clear();
+        self.irq_pending = false;
     }
 
     pub fn read32(&mut self, offset: u32) -> u32 {
@@ -316,16 +640,8 @@ impl Sio2 {
                 acked = true;
                 self.pad0.process_packet(pkt)
             } else if port == 0 && pkt.first() == Some(&0x81) && self.memcard0.inserted {
-                // Memory Card probe ACK (`0x81`)
                 acked = true;
-                self.memcard0.reads += 1;
-                let mut r = vec![0xFFu8; len];
-                if len >= 4 {
-                    r[1] = 0x5A;
-                    r[2] = 0x5D;
-                    r[3] = 0x00;
-                }
-                r
+                self.memcard0.process_packet(pkt)
             } else {
                 vec![0xFFu8; len]
             };
@@ -340,5 +656,6 @@ impl Sio2 {
         self.recv1 = if acked { 0x0000_1100 } else { 0x0001_D100 };
         self.ctrl &= !0x01;
         self.istat |= 1;
+        self.irq_pending = true;
     }
 }

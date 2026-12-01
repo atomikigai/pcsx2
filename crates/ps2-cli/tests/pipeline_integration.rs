@@ -1276,3 +1276,411 @@ fn vulkan_bgra_dmabuf_zero_copy_export_and_live_ram_hot_patch_jit_invalidation()
         assert!(insn.operands.contains("42"));
     }
 }
+
+#[test]
+fn memory_card_sio2_protocol_erase_write_read_xor_irq_and_persistence() {
+    use ps2_core::{MEMCARD_RAW_SIZE, MemoryCard, iop_irq};
+
+    let mut m = Ps2Machine::new();
+    let send_pkt = |m: &mut Ps2Machine, pkt: &[u8]| -> Vec<u8> {
+        let len = pkt.len();
+        m.sio2.write32(0x68, 0x0C); // reset FIFOs
+        m.sio2.write32(0x00, (len as u32) << 8); // SEND3[0]: port 0, length = len
+        m.sio2.write32(0x04, 0);
+        for &b in pkt {
+            m.sio2.write8(0x60, b);
+        }
+        // Trigger SIO2 transfer via IOP MMIO bus so IOP IRQ line is exercised end-to-end!
+        m.iop.i_stat = 0;
+        m.iop.write32(
+            0x1F80_8268,
+            0x01,
+            &mut m.mem,
+            &mut m.hw.sif,
+            &mut m.spu2,
+            &mut m.sio2,
+            &mut m.cdvd,
+        );
+        assert_ne!(
+            m.iop.i_stat & iop_irq::SIO2,
+            0,
+            "SIO2 transfer must assert IOP SIO2 IRQ bit 17"
+        );
+        assert_eq!(m.sio2.recv1, 0x0000_1100, "MemCard port 0 must ACK");
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            out.push(m.sio2.read8(0x64));
+        }
+        out
+    };
+
+    // 1. Probe (0x11)
+    let r_probe = send_pkt(&mut m, &[0x81, 0x11, 0x00, 0x00]);
+    assert_eq!(r_probe[2], 0x2B);
+    assert_eq!(r_probe[3], 0x55);
+
+    // 2. Get Specs (0x26): 512 bytes/page, 16 pages/block, 16384 total pages = 8 MiB
+    let r_specs = send_pkt(&mut m, &[0x81, 0x26, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(r_specs[2], 0x2B);
+    assert_eq!(u16::from_le_bytes([r_specs[3], r_specs[4]]), 512);
+    assert_eq!(u16::from_le_bytes([r_specs[5], r_specs[6]]), 16);
+    assert_eq!(
+        u32::from_le_bytes([r_specs[7], r_specs[8], r_specs[9], r_specs[10]]),
+        16_384
+    );
+    let specs_xor = r_specs[3..11].iter().fold(0u8, |a, &b| a ^ b);
+    assert_eq!(r_specs[11], specs_xor);
+    assert_eq!(r_specs[12], 0x55);
+
+    // 3. Write Sector (0x22) -> Write Data (0x42) -> Commit (0x81) on page 42
+    let page: u32 = 42;
+    let pbytes = page.to_le_bytes();
+    let pxor = pbytes.iter().fold(0u8, |a, &b| a ^ b);
+    let r_wsec = send_pkt(
+        &mut m,
+        &[
+            0x81, 0x22, pbytes[0], pbytes[1], pbytes[2], pbytes[3], pxor, 0, 0,
+        ],
+    );
+    assert_eq!(r_wsec[r_wsec.len() - 2..], [0x2B, 0x55]);
+
+    let payload = b"PS2-M7-SAVEDATA!";
+    let dxor = payload.iter().fold(0u8, |a, &b| a ^ b);
+    let mut wdata = vec![0x81, 0x42, payload.len() as u8];
+    wdata.extend_from_slice(payload);
+    wdata.push(dxor);
+    wdata.extend_from_slice(&[0x00, 0x00]);
+    let r_wdata = send_pkt(&mut m, &wdata);
+    assert_eq!(r_wdata[r_wdata.len() - 2..], [0x2B, 0x55]);
+    assert_eq!(m.sio2.memcard0.writes, 1);
+    assert!(m.sio2.memcard0.dirty);
+
+    let r_end = send_pkt(&mut m, &[0x81, 0x81, 0x00, 0x00]);
+    assert_eq!(r_end[2..4], [0x2B, 0x55]);
+
+    // 4. Read Sector (0x23) -> Read Data (0x43) -> Commit (0x81)
+    let r_rsec = send_pkt(
+        &mut m,
+        &[
+            0x81, 0x23, pbytes[0], pbytes[1], pbytes[2], pbytes[3], pxor, 0, 0,
+        ],
+    );
+    assert_eq!(r_rsec[r_rsec.len() - 2..], [0x2B, 0x55]);
+
+    let mut rcmd = vec![0x00u8; 6 + payload.len()];
+    rcmd[0] = 0x81;
+    rcmd[1] = 0x43;
+    rcmd[2] = payload.len() as u8;
+    let r_rdata = send_pkt(&mut m, &rcmd);
+    assert_eq!(r_rdata[3], 0x2B);
+    assert_eq!(&r_rdata[4..4 + payload.len()], payload);
+    assert_eq!(r_rdata[4 + payload.len()], dxor);
+    assert_eq!(r_rdata[5 + payload.len()], 0x55);
+    assert_eq!(m.sio2.memcard0.reads, 1);
+
+    // 5. Persist raw .ps2 image to disk and reload into a fresh MemoryCard
+    let tmp_mc = std::env::temp_dir().join("ps2_m7_test_memcard.ps2");
+    m.sio2.memcard0.save_to_file(&tmp_mc).expect("save .ps2");
+    let raw_len = std::fs::metadata(&tmp_mc).expect("stat .ps2").len() as usize;
+    assert_eq!(raw_len, MEMCARD_RAW_SIZE);
+
+    let mut fresh_mc = MemoryCard::default();
+    fresh_mc.load_from_file(&tmp_mc).expect("reload .ps2");
+    let _ = std::fs::remove_file(&tmp_mc);
+    assert_eq!(&fresh_mc.read_page_data(page)[..payload.len()], payload);
+
+    // 6. Erase Block (0x21) + Execute (0x82) wipes page 42 back to 0xFF
+    let r_esec = send_pkt(
+        &mut m,
+        &[
+            0x81, 0x21, pbytes[0], pbytes[1], pbytes[2], pbytes[3], pxor, 0, 0,
+        ],
+    );
+    assert_eq!(r_esec[r_esec.len() - 2..], [0x2B, 0x55]);
+    let r_eexec = send_pkt(&mut m, &[0x81, 0x82, 0x00, 0x00]);
+    assert_eq!(r_eexec[2..4], [0x2B, 0x55]);
+    assert_eq!(m.sio2.memcard0.erases, 1);
+    assert!(
+        m.sio2
+            .memcard0
+            .read_page_data(page)
+            .iter()
+            .all(|&b| b == 0xFF)
+    );
+}
+
+#[test]
+fn deterministic_binary_savestate_rle_roundtrip_and_checksum_guard() {
+    let mut m = Ps2Machine::new();
+    m.load_builtin_demo().expect("load demo ELF");
+    for _ in 0..3 {
+        m.run_frame();
+    }
+
+    // Mutate diverse subsystems (EE FPR, IOP, GS TEST_1/ZBUF_1, MemCard)
+    m.ee.fpr[7] = 123.5;
+    m.iop.gpr[5] = 0xCAFE_BABE;
+    m.gs.write_internal_reg(0x47, (1 << 16) | (2 << 17) | 1 | (5 << 1) | (0x40 << 4));
+    m.gs.write_internal_reg(0x4E, 70);
+    m.sio2.memcard0.ensure_storage()[0..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+
+    let snap = m.save_state_bytes();
+    assert_eq!(&snap[0..4], b"PS2S");
+    assert!(
+        snap.len() < 512 * 1024,
+        "RLE must compress ~48 MiB of sparse VM RAM/VRAM/MemCard to < 512 KiB, got {} bytes",
+        snap.len()
+    );
+
+    // Checksum corruption must fail cleanly without panicking
+    let mut corrupt = snap.clone();
+    let last = corrupt.len() - 1;
+    corrupt[last] ^= 0x01;
+    assert!(m.load_state_bytes(&corrupt).is_err());
+
+    let expected_pc = m.ee.pc;
+    let expected_cycle = m.scheduler.cycle();
+    let expected_frames = m.gs.stats.frames_presented;
+
+    // Advance 3 frames in a reference machine to compare deterministic continuation
+    let mut ref_m = Ps2Machine::new();
+    ref_m.load_builtin_demo().expect("load demo ELF");
+    ref_m.load_state_bytes(&snap).expect("restore into ref_m");
+    assert_eq!(ref_m.ee.pc, expected_pc);
+    assert_eq!(ref_m.ee.fpr[7], 123.5);
+    assert_eq!(ref_m.iop.gpr[5], 0xCAFE_BABE);
+    assert!(ref_m.gs.test_1.zte);
+    assert_eq!(ref_m.gs.zbuf_1.zbp_bytes, 70 * 2048 * 4);
+    assert_eq!(
+        &ref_m.sio2.memcard0.read_page_data(0)[0..4],
+        &[0xDE, 0xAD, 0xBE, 0xEF]
+    );
+
+    // Diverge original machine heavily, then restore snapshot & run 2 frames identically
+    for _ in 0..4 {
+        m.run_frame();
+    }
+    assert_ne!(m.scheduler.cycle(), expected_cycle);
+
+    m.load_state_bytes(&snap).expect("restore into m");
+    assert_eq!(m.scheduler.cycle(), expected_cycle);
+    assert_eq!(m.gs.stats.frames_presented, expected_frames);
+
+    for _ in 0..2 {
+        m.run_frame();
+        ref_m.run_frame();
+    }
+    assert_eq!(m.ee.pc, ref_m.ee.pc);
+    assert_eq!(m.ee.gpr, ref_m.ee.gpr);
+    assert_eq!(m.scheduler.cycle(), ref_m.scheduler.cycle());
+    assert_eq!(m.gs.vram(), ref_m.gs.vram());
+}
+
+#[test]
+fn gs_zbuffer_reverse_z_alpha_test_and_vulkan_dynamic_scissor_parity() {
+    use ps2_gs::{GsState, VulkanGsRenderer};
+
+    let mut gs = GsState::new();
+    // Configure ZBUF_1 at VRAM page 70 (non-overlapping with 320x224 framebuffer at page 0)
+    gs.write_internal_reg(0x4E, 70);
+    // TEST_1: ATE=1, ATST=5 (GEQUAL), AREF=0x40, AFAIL=0 (KEEP), ZTE=1, ZTST=2 (GEQUAL Reverse-Z)
+    let test_val: u64 = 1 | (5 << 1) | (0x40 << 4) | (1 << 16) | (2 << 17);
+    gs.write_internal_reg(0x47, test_val);
+    gs.write_internal_reg(0x40, (319u64 << 16) | (223u64 << 48)); // full screen scissor
+
+    let xyz = |x: u64, y: u64, z: u64| -> u64 {
+        ((x << 4) & 0xFFFF) | (((y << 4) & 0xFFFF) << 16) | (z << 32)
+    };
+
+    // 1. Draw NEAR red triangle (Z = 0x00C0_0000, A = 0x80 >= 0x40) FIRST
+    gs.write_internal_reg(0x00, 0x0003); // PRIM = flat triangle
+    gs.write_internal_reg(0x01, 0x8000_00FF); // Red
+    gs.write_internal_reg(0x05, xyz(60, 40, 0x00C0_0000));
+    gs.write_internal_reg(0x05, xyz(220, 40, 0x00C0_0000));
+    gs.write_internal_reg(0x05, xyz(140, 180, 0x00C0_0000));
+
+    // 2. Draw FAR blue triangle (Z = 0x0040_0000 < 0x00C0_0000) SECOND -> must lose Reverse-Z test!
+    gs.write_internal_reg(0x01, 0x80FF_0000); // Blue
+    gs.write_internal_reg(0x05, xyz(60, 40, 0x0040_0000));
+    gs.write_internal_reg(0x05, xyz(220, 40, 0x0040_0000));
+    gs.write_internal_reg(0x05, xyz(140, 180, 0x0040_0000));
+
+    // 3. Draw even-closer green triangle (Z = 0x00F0_0000) with alpha 0x10 < AREF 0x40 -> culled by alpha test!
+    gs.write_internal_reg(0x01, 0x1000_FF00); // Green, A=0x10
+    gs.write_internal_reg(0x05, xyz(60, 40, 0x00F0_0000));
+    gs.write_internal_reg(0x05, xyz(220, 40, 0x00F0_0000));
+    gs.write_internal_reg(0x05, xyz(140, 180, 0x00F0_0000));
+
+    // 4. Shrink SCISSOR_1 to [10..=30, 10..=30] and draw a huge yellow sprite (0..100, 0..100)
+    gs.write_internal_reg(0x40, 10u64 | (30u64 << 16) | (10u64 << 32) | (30u64 << 48));
+    gs.write_internal_reg(0x00, 0x0006); // PRIM = Sprite
+    gs.write_internal_reg(0x01, 0x8000_FFFF); // Yellow (R=255, G=255, B=0)
+    gs.write_internal_reg(0x05, xyz(0, 0, 0x00E0_0000));
+    gs.write_internal_reg(0x05, xyz(100, 100, 0x00E0_0000));
+
+    // Software GS verification
+    let mut sw_rgba = Vec::new();
+    gs.scanout_rgba(&mut sw_rgba);
+    let px = |buf: &[u8], x: usize, y: usize| -> [u8; 3] {
+        let i = (y * 320 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2]]
+    };
+    assert_eq!(
+        px(&sw_rgba, 140, 90),
+        [255, 0, 0],
+        "SW: NEAR red must beat FAR blue and alpha-culled green"
+    );
+    assert_eq!(
+        px(&sw_rgba, 20, 20),
+        [255, 255, 0],
+        "SW: inside scissor must be yellow"
+    );
+    assert_eq!(
+        px(&sw_rgba, 5, 5),
+        [0, 0, 0],
+        "SW: outside scissor must stay untouched"
+    );
+    assert_eq!(
+        px(&sw_rgba, 50, 20),
+        [0, 0, 0],
+        "SW: right of scissor must stay untouched"
+    );
+
+    // Vulkan GPU verification (when a Vulkan GPU is present)
+    if let Ok(mut vk) = VulkanGsRenderer::new(320, 224) {
+        let mut vk_rgba = Vec::new();
+        vk.render_scene(&gs, Some(&mut vk_rgba))
+            .expect("Vulkan Reverse-Z + dynamic scissor render");
+        let center = px(&vk_rgba, 140, 90);
+        assert!(
+            center[0] >= 245 && center[1] <= 10 && center[2] <= 10,
+            "Vulkan: NEAR red must win Reverse-Z test over FAR blue and alpha-culled green, got {center:?}"
+        );
+        let inside = px(&vk_rgba, 20, 20);
+        assert!(
+            inside[0] >= 245 && inside[1] >= 245 && inside[2] <= 10,
+            "Vulkan: inside dynamic scissor must be yellow, got {inside:?}"
+        );
+        assert_eq!(
+            px(&vk_rgba, 5, 5),
+            [0, 0, 0],
+            "Vulkan: outside dynamic scissor must be clipped"
+        );
+        assert_eq!(
+            px(&vk_rgba, 50, 20),
+            [0, 0, 0],
+            "Vulkan: right of dynamic scissor must be clipped"
+        );
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn native_x86_64_jit_cop1_fpu_sse_and_slt_matches_interpreter_bit_for_bit() {
+    use ps2_jit::{BlockCache, NativeJit};
+
+    // Helper encoders for R5900 COP1 / integer instructions
+    let r_type = |rs: u32, rt: u32, rd: u32, sa: u32, funct: u32| -> u32 {
+        (rs << 21) | (rt << 16) | (rd << 11) | (sa << 6) | funct
+    };
+    let i_type = |op: u32, rs: u32, rt: u32, imm: i16| -> u32 {
+        (op << 26) | (rs << 21) | (rt << 16) | ((imm as u16) as u32)
+    };
+    let cop1_s = |ft: u32, fs: u32, fd: u32, funct: u32| -> u32 {
+        (0x11 << 26) | (0x10 << 21) | (ft << 16) | (fs << 11) | (fd << 6) | funct
+    };
+
+    let program: &[u32] = &[
+        // Setup fastmem base $t0 = 0x0020_0000 and integer test values
+        i_type(0x0F, 0, 8, 0x0020), // lui $t0, 0x0020
+        i_type(0x09, 0, 9, -5),     // addiu $t1, $zero, -5
+        i_type(0x09, 0, 10, 10),    // addiu $t2, $zero, 10
+        r_type(9, 10, 11, 0, 0x2A), // slt  $t3, $t1, $t2  (-5 < 10 => 1)
+        r_type(9, 10, 12, 0, 0x2B), // sltu $t4, $t1, $t2  (0xFFF..FB < 10 => 0)
+        i_type(0x0A, 9, 13, -1),    // slti $t5, $t1, -1   (-5 < -1 => 1)
+        i_type(0x0B, 10, 14, 20),   // sltiu $t6, $t2, 20  (10 < 20 => 1)
+        // Load float constants from RAM via fastmem LWC1: [0]=9.0, [4]=-16.0, [8]=2.5
+        i_type(0x31, 8, 1, 0),  // lwc1 $f1, 0($t0)   = 9.0
+        i_type(0x31, 8, 2, 4),  // lwc1 $f2, 4($t0)   = -16.0
+        i_type(0x31, 8, 3, 8),  // lwc1 $f3, 8($t0)   = 2.5
+        cop1_s(3, 1, 4, 0x00),  // add.s  $f4, $f1, $f3  = 11.5
+        cop1_s(3, 4, 5, 0x01),  // sub.s  $f5, $f4, $f3  = 9.0
+        cop1_s(3, 5, 6, 0x02),  // mul.s  $f6, $f5, $f3  = 22.5
+        cop1_s(3, 6, 7, 0x03),  // div.s  $f7, $f6, $f3  = 9.0
+        cop1_s(2, 0, 8, 0x04),  // sqrt.s $f8, $f2       = sqrt(|-16.0|) = 4.0
+        cop1_s(0, 2, 9, 0x05),  // abs.s  $f9, $f2       = 16.0
+        cop1_s(0, 1, 10, 0x07), // neg.s  $f10, $f1      = -9.0
+        cop1_s(0, 8, 11, 0x06), // mov.s  $f11, $f8      = 4.0
+        cop1_s(1, 2, 12, 0x28), // max.s  $f12, $f2, $f1 = 9.0
+        cop1_s(1, 2, 13, 0x29), // min.s  $f13, $f2, $f1 = -16.0
+        // Store $f8 to RAM via fastmem SWC1, read back via MFC1 & MTC1
+        i_type(0x39, 8, 8, 16),                // swc1 $f8, 16($t0)
+        (0x11 << 26) | (15 << 16) | (8 << 11), // mfc1 $t7, $f8 (bits of 4.0f)
+        (0x11 << 26) | (0x04 << 21) | (15 << 16) | (14 << 11), // mtc1 $t7, $f14
+    ];
+
+    let setup = || -> Ps2Machine {
+        let mut m = Ps2Machine::new();
+        let base = 0x0010_0000usize;
+        for (i, &w) in program.iter().enumerate() {
+            m.mem.ram_mut()[base + i * 4..base + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let data_base = 0x0020_0000usize;
+        m.mem.ram_mut()[data_base..data_base + 4].copy_from_slice(&9.0f32.to_bits().to_le_bytes());
+        m.mem.ram_mut()[data_base + 4..data_base + 8]
+            .copy_from_slice(&(-16.0f32).to_bits().to_le_bytes());
+        m.mem.ram_mut()[data_base + 8..data_base + 12]
+            .copy_from_slice(&2.5f32.to_bits().to_le_bytes());
+        m.ee.reset_for_elf(base as u32);
+        m
+    };
+
+    // 1. Reference interpreter
+    let mut m_interp = setup();
+    for _ in 0..program.len() {
+        m_interp.step();
+    }
+
+    // 2. Tier-1 Micro-IR JIT
+    let mut m_ir = setup();
+    let mut ir_cache = BlockCache::new();
+    ir_cache.execute_block(&mut m_ir);
+
+    // 3. Tier-2 Native x86_64 SSE Dynarec
+    let mut m_native = setup();
+    let mut native = NativeJit::new(256 * 1024).expect("NativeJit");
+    native.execute_block(&mut m_native);
+
+    assert_eq!(
+        native.stats.fallback_ops_emitted, 0,
+        "all COP1 SSE + SLT/SLTU + fastmem LWC1/SWC1 ops must compile natively with 0 fallbacks!"
+    );
+
+    // Exact bit-for-bit parity across Interpreter, Tier-1 IR, and Tier-2 Native SSE!
+    assert_eq!(m_native.ee.gpr, m_interp.ee.gpr);
+    assert_eq!(m_ir.ee.gpr, m_interp.ee.gpr);
+    for i in 0..32 {
+        assert_eq!(
+            m_native.ee.fpr[i].to_bits(),
+            m_interp.ee.fpr[i].to_bits(),
+            "FPR $f{i} mismatch between Native SSE JIT and Interpreter"
+        );
+        assert_eq!(
+            m_ir.ee.fpr[i].to_bits(),
+            m_interp.ee.fpr[i].to_bits(),
+            "FPR $f{i} mismatch between Micro-IR JIT and Interpreter"
+        );
+    }
+    assert_eq!(m_native.ee.gpr_u64(11), 1); // slt
+    assert_eq!(m_native.ee.gpr_u64(12), 0); // sltu
+    assert_eq!(m_native.ee.gpr_u64(13), 1); // slti
+    assert_eq!(m_native.ee.gpr_u64(14), 1); // sltiu
+    assert_eq!(m_native.ee.fpr[8], 4.0); // sqrt(|-16|)
+    assert_eq!(m_native.ee.fpr[14], 4.0); // mfc1 + mtc1 roundtrip
+    let stored = u32::from_le_bytes(
+        m_native.mem.ram()[0x0020_0010..0x0020_0014]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(stored, 4.0f32.to_bits());
+}

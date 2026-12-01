@@ -487,6 +487,10 @@ impl VulkanGsRenderer {
         let color_blending =
             vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
 
+        let dynamic_states = [vk::DynamicState::SCISSOR];
+        let dynamic_state =
+            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
         let pipeline_layout = unsafe {
             device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts),
@@ -503,6 +507,7 @@ impl VulkanGsRenderer {
             .multisample_state(&multisampling)
             .depth_stencil_state(&depth_stencil)
             .color_blend_state(&color_blending)
+            .dynamic_state(&dynamic_state)
             .layout(pipeline_layout)
             .render_pass(render_pass)
             .subpass(0)];
@@ -845,20 +850,72 @@ impl VulkanGsRenderer {
         };
 
         let mut vert_count = 0usize;
-        let mut push_tri = |a: GpuVertex, b: GpuVertex, c: GpuVertex| {
-            if vert_count + 3 <= MAX_GPU_VERTICES {
+        let vbuf_mapped = self.vbuf_mapped;
+        let push_tri = |vc: &mut usize, a: GpuVertex, b: GpuVertex, c: GpuVertex| {
+            if *vc + 3 <= MAX_GPU_VERTICES {
                 unsafe {
-                    *self.vbuf_mapped.add(vert_count) = a;
-                    *self.vbuf_mapped.add(vert_count + 1) = b;
-                    *self.vbuf_mapped.add(vert_count + 2) = c;
+                    *vbuf_mapped.add(*vc) = a;
+                    *vbuf_mapped.add(*vc + 1) = b;
+                    *vbuf_mapped.add(*vc + 2) = c;
                 }
-                vert_count += 3;
+                *vc += 3;
+            }
+        };
+
+        struct ScissorBatch {
+            scissor: vk::Rect2D,
+            first_vertex: u32,
+            vertex_count: u32,
+        }
+        let mut batches: Vec<ScissorBatch> = Vec::with_capacity(16);
+        let fb_w = self.stats.width;
+        let fb_h = self.stats.height;
+        let to_scissor_rect = |s: (i32, i32, i32, i32)| -> vk::Rect2D {
+            let x0 = s.0.clamp(0, fb_w as i32);
+            let y0 = s.1.clamp(0, fb_h as i32);
+            let x1 = (s.2 + 1).clamp(x0, fb_w as i32);
+            let y1 = (s.3 + 1).clamp(y0, fb_h as i32);
+            vk::Rect2D {
+                offset: vk::Offset2D { x: x0, y: y0 },
+                extent: vk::Extent2D {
+                    width: (x1 - x0) as u32,
+                    height: (y1 - y0) as u32,
+                },
             }
         };
 
         let total = draw_calls.len().max(1) as f32;
         for (idx, dc) in draw_calls.iter().enumerate() {
-            let z = 0.99 - ((idx as f32) / total) * 0.9;
+            // Honour TEST_1 ZTST=NEVER and flat alpha test rejection
+            if dc.test_1.zte && dc.test_1.ztst == 0 {
+                continue;
+            }
+            if dc.test_1.ate && dc.test_1.afail == 0 && !dc.gouraud {
+                let sample_v = if dc.prim == PrimKind::Sprite {
+                    dc.vertices[1]
+                } else {
+                    dc.vertices[2]
+                };
+                if !dc.test_1.passes_alpha(sample_v.rgba[3]) {
+                    continue;
+                }
+            }
+
+            let batch_start = vert_count as u32;
+            let painter_z = 0.99 - ((idx as f32) / total) * 0.9;
+            // PS2 GS Reverse-Z (larger Z = closer) maps cleanly onto Vulkan LESS_OR_EQUAL [0..1]
+            let map_z = |vz: u32| -> f32 {
+                if dc.test_1.zte && dc.test_1.ztst >= 2 {
+                    let norm = if vz <= 0x00FF_FFFF {
+                        (vz as f32) / 16_777_215.0
+                    } else {
+                        (vz as f32) / (u32::MAX as f32)
+                    };
+                    (1.0 - norm).clamp(0.0001, 0.9999)
+                } else {
+                    painter_z
+                }
+            };
             let uv_scale = (
                 (dc.tex0.width.clamp(1, TEX_SLOT_DIM) as f32) / (TEX_SLOT_DIM as f32),
                 (dc.tex0.height.clamp(1, TEX_SLOT_DIM) as f32) / (TEX_SLOT_DIM as f32),
@@ -867,6 +924,7 @@ impl VulkanGsRenderer {
                 PrimKind::Sprite => {
                     let v0 = dc.vertices[0];
                     let v1 = dc.vertices[1];
+                    let z = map_z(v1.z);
                     let color = Some(v1.rgba);
                     let tl = Vertex {
                         x: v0.x.min(v1.x),
@@ -900,8 +958,8 @@ impl VulkanGsRenderer {
                     let g_tr = to_gpu_vert(tr, color, z, dc.textured, dc.alpha_blend, uv_scale);
                     let g_bl = to_gpu_vert(bl, color, z, dc.textured, dc.alpha_blend, uv_scale);
                     let g_br = to_gpu_vert(br, color, z, dc.textured, dc.alpha_blend, uv_scale);
-                    push_tri(g_tl, g_tr, g_br);
-                    push_tri(g_tl, g_br, g_bl);
+                    push_tri(&mut vert_count, g_tl, g_tr, g_br);
+                    push_tri(&mut vert_count, g_tl, g_br, g_bl);
                 }
                 PrimKind::Triangle | PrimKind::TriStrip | PrimKind::TriFan => {
                     let flat_color = if dc.gouraud {
@@ -910,10 +968,11 @@ impl VulkanGsRenderer {
                         Some(dc.vertices[2].rgba)
                     };
                     push_tri(
+                        &mut vert_count,
                         to_gpu_vert(
                             dc.vertices[0],
                             flat_color,
-                            z,
+                            map_z(dc.vertices[0].z),
                             dc.textured,
                             dc.alpha_blend,
                             uv_scale,
@@ -921,7 +980,7 @@ impl VulkanGsRenderer {
                         to_gpu_vert(
                             dc.vertices[1],
                             flat_color,
-                            z,
+                            map_z(dc.vertices[1].z),
                             dc.textured,
                             dc.alpha_blend,
                             uv_scale,
@@ -929,7 +988,7 @@ impl VulkanGsRenderer {
                         to_gpu_vert(
                             dc.vertices[2],
                             flat_color,
-                            z,
+                            map_z(dc.vertices[2].z),
                             dc.textured,
                             dc.alpha_blend,
                             uv_scale,
@@ -937,6 +996,21 @@ impl VulkanGsRenderer {
                     );
                 }
                 _ => {}
+            }
+            let emitted = (vert_count as u32) - batch_start;
+            if emitted > 0 {
+                let sc = to_scissor_rect(dc.scissor);
+                if let Some(last) = batches.last_mut()
+                    && last.scissor == sc
+                {
+                    last.vertex_count += emitted;
+                } else {
+                    batches.push(ScissorBatch {
+                        scissor: sc,
+                        first_vertex: batch_start,
+                        vertex_count: emitted,
+                    });
+                }
             }
         }
 
@@ -1013,8 +1087,17 @@ impl VulkanGsRenderer {
                 );
                 self.device
                     .cmd_bind_vertex_buffers(self.cmd_buf, 0, &[self.vbuf], &[0]);
-                self.device
-                    .cmd_draw(self.cmd_buf, vert_count as u32, 1, 0, 0);
+                for batch in &batches {
+                    self.device
+                        .cmd_set_scissor(self.cmd_buf, 0, &[batch.scissor]);
+                    self.device.cmd_draw(
+                        self.cmd_buf,
+                        batch.vertex_count,
+                        1,
+                        batch.first_vertex,
+                        0,
+                    );
+                }
             }
             self.device.cmd_end_render_pass(self.cmd_buf);
 

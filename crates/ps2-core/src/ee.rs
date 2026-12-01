@@ -112,7 +112,7 @@ pub struct EeCpu {
     pub fcr31: u32,
     pub insns_executed: u64,
     pub exceptions_taken: u64,
-    pending_exception_pc: Option<u32>,
+    pub(crate) pending_exception_pc: Option<u32>,
     pub halted: bool,
     pub last_syscall: Option<SyscallEvent>,
 }

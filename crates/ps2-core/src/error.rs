@@ -20,6 +20,9 @@ pub enum CoreError {
 
     #[error("segment load address 0x{addr:08X} ({size} bytes) out of EE RAM bounds")]
     SegmentOutOfBounds { addr: u32, size: u32 },
+
+    #[error("invalid PS2 save state: {0}")]
+    InvalidSaveState(&'static str),
 }
 
 pub type CoreResult<T> = Result<T, CoreError>;

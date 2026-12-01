@@ -10,7 +10,8 @@ pub mod vulkan_renderer;
 
 pub use gif::{GifFormat, GifTag};
 pub use software::{
-    Alpha1State, DrawCallRecord, GsPrivilegedRegs, GsState, GsStats, PrimKind, Tex0State, Vertex,
+    Alpha1State, DrawCallRecord, GsPrivilegedRegs, GsState, GsStats, PrimKind, Test1State,
+    Tex0State, Vertex, ZBuf1State,
 };
 pub use swizzle::{
     addr_psmct16, addr_psmct32, swizzle_psmct16, swizzle_psmct32, unswizzle_psmct16,

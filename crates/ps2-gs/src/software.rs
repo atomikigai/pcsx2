@@ -143,6 +143,102 @@ impl Alpha1State {
     }
 }
 
+/// Decoded GS `TEST_1` pixel test register (`0x47`: alpha test + depth test).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Test1State {
+    pub raw: u64,
+    /// Alpha Test Enable (bit 0).
+    pub ate: bool,
+    /// Alpha Test Method (bits 1..=3): 0=NEVER, 1=ALWAYS, 2=LESS, 3=LEQUAL,
+    /// 4=EQUAL, 5=GEQUAL, 6=GREATER, 7=NOTEQUAL.
+    pub atst: u8,
+    /// Alpha Reference value (bits 4..=11).
+    pub aref: u8,
+    /// Alpha Fail processing method (bits 12..=13): 0=KEEP, 1=FB_ONLY, 2=ZB_ONLY, 3=RGB_ONLY.
+    pub afail: u8,
+    /// Destination Alpha Test Enable (bit 14).
+    pub date: bool,
+    /// Destination Alpha Mode (bit 15).
+    pub datm: bool,
+    /// Depth Test Enable (bit 16).
+    pub zte: bool,
+    /// Depth Test Method (bits 17..=18): 0=NEVER, 1=ALWAYS, 2=GEQUAL, 3=GREATER.
+    pub ztst: u8,
+}
+
+impl Test1State {
+    #[inline]
+    pub const fn decode(val: u64) -> Self {
+        Self {
+            raw: val,
+            ate: (val & 1) != 0,
+            atst: ((val >> 1) & 0x7) as u8,
+            aref: ((val >> 4) & 0xFF) as u8,
+            afail: ((val >> 12) & 0x3) as u8,
+            date: ((val >> 14) & 1) != 0,
+            datm: ((val >> 15) & 1) != 0,
+            zte: ((val >> 16) & 1) != 0,
+            ztst: ((val >> 17) & 0x3) as u8,
+        }
+    }
+
+    #[inline]
+    pub const fn passes_alpha(self, alpha: u8) -> bool {
+        if !self.ate {
+            return true;
+        }
+        match self.atst {
+            0 => false,              // NEVER
+            1 => true,               // ALWAYS
+            2 => alpha < self.aref,  // LESS
+            3 => alpha <= self.aref, // LEQUAL
+            4 => alpha == self.aref, // EQUAL
+            5 => alpha >= self.aref, // GEQUAL
+            6 => alpha > self.aref,  // GREATER
+            _ => alpha != self.aref, // NOTEQUAL
+        }
+    }
+
+    /// PS2 GS uses Reverse-Z: larger Z values are closer to the camera.
+    #[inline]
+    pub const fn passes_depth(self, src_z: u32, dst_z: u32) -> bool {
+        if !self.zte {
+            return true;
+        }
+        match self.ztst {
+            0 => false,          // NEVER
+            1 => true,           // ALWAYS
+            2 => src_z >= dst_z, // GEQUAL
+            _ => src_z > dst_z,  // GREATER
+        }
+    }
+}
+
+/// Decoded GS `ZBUF_1` depth buffer configuration (`0x4E`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ZBuf1State {
+    pub raw: u64,
+    /// Base pointer in VRAM bytes (`zbp * 2048 * 4`).
+    pub zbp_bytes: usize,
+    /// Pixel storage format (`0=PSMZ32, 1=PSMZ24, 2=PSMZ16, 10=PSMZ16S`).
+    pub psm: u8,
+    /// Depth write mask (`true` = disable Z writes).
+    pub zmsk: bool,
+}
+
+impl ZBuf1State {
+    #[inline]
+    pub fn decode(val: u64) -> Self {
+        let zbp = (val & 0x1FF) as usize;
+        Self {
+            raw: val,
+            zbp_bytes: (zbp * 2048 * 4).min(GS_VRAM_SIZE.saturating_sub(4)),
+            psm: ((val >> 24) & 0xF) as u8,
+            zmsk: ((val >> 32) & 1) != 0,
+        }
+    }
+}
+
 /// A GS vertex in integer screen coordinates (after subtracting `XYOFFSET_1`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Vertex {
@@ -163,6 +259,9 @@ pub struct DrawCallRecord {
     pub textured: bool,
     pub alpha_blend: bool,
     pub tex0: Tex0State,
+    pub test_1: Test1State,
+    pub zbuf_1: ZBuf1State,
+    pub scissor: (i32, i32, i32, i32),
     pub vertex_count: u8,
     pub vertices: [Vertex; 3],
     pub pixels_written: u32,
@@ -223,8 +322,11 @@ pub struct GsState {
     pub current_uv: (f32, f32),
     pub tex0_1: Tex0State,
     pub alpha_1: Alpha1State,
+    pub test_1: Test1State,
+    pub zbuf_1: ZBuf1State,
     pub xy_offset: (i32, i32),
     pub scissor: (i32, i32, i32, i32), // (x0, y0, x1, y1) inclusive
+    zbuf_shadow: Vec<u32>,
 
     vertex_queue: [Vertex; 3],
     vertex_len: usize,
@@ -265,8 +367,11 @@ impl GsState {
             current_uv: (0.0, 0.0),
             tex0_1: Tex0State::default(),
             alpha_1: Alpha1State::default(),
+            test_1: Test1State::default(),
+            zbuf_1: ZBuf1State::default(),
             xy_offset: (0, 0),
             scissor: (0, 0, 319, 223),
+            zbuf_shadow: Vec::new(),
             vertex_queue: [Vertex::default(); 3],
             vertex_len: 0,
             dst_base_bytes: 0,
@@ -296,8 +401,11 @@ impl GsState {
         self.current_uv = (0.0, 0.0);
         self.tex0_1 = Tex0State::default();
         self.alpha_1 = Alpha1State::default();
+        self.test_1 = Test1State::default();
+        self.zbuf_1 = ZBuf1State::default();
         self.xy_offset = (0, 0);
         self.scissor = (0, 0, 319, 223);
+        self.zbuf_shadow.clear();
         self.vertex_len = 0;
         self.trx_active = false;
         self.gif_state = GifStreamState::default();
@@ -638,6 +746,12 @@ impl GsState {
             reg::ALPHA_1 => {
                 self.alpha_1 = Alpha1State::decode(value);
             }
+            reg::TEST_1 => {
+                self.test_1 = Test1State::decode(value);
+            }
+            reg::ZBUF_1 => {
+                self.zbuf_1 = ZBuf1State::decode(value);
+            }
             reg::XYZ2 | reg::XYZF2 => {
                 let x = (value & 0xFFFF) as i32;
                 let y = ((value >> 16) & 0xFFFF) as i32;
@@ -861,6 +975,9 @@ impl GsState {
                 textured,
                 alpha_blend,
                 tex0: self.tex0_1,
+                test_1: self.test_1,
+                zbuf_1: self.zbuf_1,
+                scissor: self.scissor,
                 vertex_count,
                 vertices,
                 pixels_written,
@@ -869,7 +986,61 @@ impl GsState {
     }
 
     #[inline]
-    fn write_pixel_clipped(&mut self, x: i32, y: i32, rgba: [u8; 4]) -> bool {
+    fn read_z(&self, x: usize, y: usize) -> u32 {
+        let stride = self.fb_width as usize;
+        let px_idx = y * stride + x;
+        if self.zbuf_1.zbp_bytes != self.fb_base_bytes {
+            let off = self.zbuf_1.zbp_bytes + px_idx * 4;
+            if off + 4 <= self.vram.len() {
+                return u32::from_le_bytes([
+                    self.vram[off],
+                    self.vram[off + 1],
+                    self.vram[off + 2],
+                    self.vram[off + 3],
+                ]);
+            }
+            return 0;
+        }
+        self.zbuf_shadow.get(px_idx).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    fn write_z(&mut self, x: usize, y: usize, z: u32) {
+        if self.zbuf_1.zmsk {
+            return;
+        }
+        let stride = self.fb_width as usize;
+        let px_idx = y * stride + x;
+        if self.zbuf_1.zbp_bytes != self.fb_base_bytes {
+            let off = self.zbuf_1.zbp_bytes + px_idx * 4;
+            if off + 4 <= self.vram.len() {
+                self.vram[off..off + 4].copy_from_slice(&z.to_le_bytes());
+            }
+        } else {
+            let needed = (self.fb_width as usize) * (self.fb_height as usize);
+            if self.zbuf_shadow.len() < needed {
+                self.zbuf_shadow.resize(needed, 0);
+            }
+            if px_idx < self.zbuf_shadow.len() {
+                self.zbuf_shadow[px_idx] = z;
+            }
+        }
+    }
+
+    /// Clears the software Z-buffer to `0` (PS2 Reverse-Z farthest depth).
+    pub fn clear_zbuffer(&mut self) {
+        let pixels = (self.fb_width as usize) * (self.fb_height as usize);
+        if self.zbuf_1.zbp_bytes != self.fb_base_bytes {
+            let end = (self.zbuf_1.zbp_bytes + pixels * 4).min(self.vram.len());
+            if self.zbuf_1.zbp_bytes < end {
+                self.vram[self.zbuf_1.zbp_bytes..end].fill(0);
+            }
+        }
+        self.zbuf_shadow.fill(0);
+    }
+
+    #[inline]
+    fn write_pixel_clipped(&mut self, x: i32, y: i32, z: u32, rgba: [u8; 4]) -> bool {
         let (sx0, sy0, sx1, sy1) = self.scissor;
         if x < sx0 || x > sx1 || y < sy0 || y > sy1 {
             return false;
@@ -877,17 +1048,41 @@ impl GsState {
         if x < 0 || y < 0 || x >= self.fb_width as i32 || y >= self.fb_height as i32 {
             return false;
         }
-        let offset =
-            self.fb_base_bytes + ((y as usize) * (self.fb_width as usize) + (x as usize)) * 4;
+        let alpha_ok = self.test_1.passes_alpha(rgba[3]);
+        if !alpha_ok && self.test_1.afail == 0 {
+            return false;
+        }
+        let xu = x as usize;
+        let yu = y as usize;
+        if self.test_1.zte {
+            let dst_z = self.read_z(xu, yu);
+            if !self.test_1.passes_depth(z, dst_z) {
+                return false;
+            }
+        }
+        let write_fb = alpha_ok || self.test_1.afail == 1 || self.test_1.afail == 3;
+        let write_zb = alpha_ok || self.test_1.afail == 2;
+        if write_zb && self.test_1.zte {
+            self.write_z(xu, yu, z);
+        }
+        if !write_fb {
+            return false;
+        }
+        let offset = self.fb_base_bytes + (yu * (self.fb_width as usize) + xu) * 4;
         if offset + 4 <= self.vram.len() {
-            self.vram[offset..offset + 4].copy_from_slice(&rgba);
+            if !alpha_ok && self.test_1.afail == 3 {
+                // RGB_ONLY: preserve destination alpha
+                self.vram[offset..offset + 3].copy_from_slice(&rgba[..3]);
+            } else {
+                self.vram[offset..offset + 4].copy_from_slice(&rgba);
+            }
             return true;
         }
         false
     }
 
     fn raster_point(&mut self, v: Vertex) -> u32 {
-        u32::from(self.write_pixel_clipped(v.x, v.y, v.rgba))
+        u32::from(self.write_pixel_clipped(v.x, v.y, v.z, v.rgba))
     }
 
     /// Fast horizontal span sprite rasterizer (auto-vectorizes to SSE2/AVX2 chunk stores).
@@ -908,18 +1103,30 @@ impl GsState {
         }
 
         let color = v1.rgba;
-        let stride = self.fb_width as usize;
-        let span_px = (x_max - x_min) as usize;
-        let mut total = 0u32;
+        if !self.test_1.ate && !self.test_1.zte {
+            let stride = self.fb_width as usize;
+            let span_px = (x_max - x_min) as usize;
+            let mut total = 0u32;
 
-        for y in y_min..y_max {
-            let row_start = self.fb_base_bytes + ((y as usize) * stride + (x_min as usize)) * 4;
-            let row_end = row_start + span_px * 4;
-            if row_end <= self.vram.len() {
-                for px in self.vram[row_start..row_end].as_chunks_mut::<4>().0 {
-                    *px = color;
+            for y in y_min..y_max {
+                let row_start = self.fb_base_bytes + ((y as usize) * stride + (x_min as usize)) * 4;
+                let row_end = row_start + span_px * 4;
+                if row_end <= self.vram.len() {
+                    for px in self.vram[row_start..row_end].as_chunks_mut::<4>().0 {
+                        *px = color;
+                    }
+                    total += span_px as u32;
                 }
-                total += span_px as u32;
+            }
+            return total;
+        }
+
+        let mut total = 0u32;
+        for y in y_min..y_max {
+            for x in x_min..x_max {
+                if self.write_pixel_clipped(x, y, v1.z, color) {
+                    total += 1;
+                }
             }
         }
         total
@@ -938,7 +1145,7 @@ impl GsState {
         let mut count = 0u32;
 
         loop {
-            if self.write_pixel_clipped(x0, y0, v1.rgba) {
+            if self.write_pixel_clipped(x0, y0, v1.z, v1.rgba) {
                 count += 1;
             }
             if x0 == x1 && y0 == y1 {
@@ -992,6 +1199,7 @@ impl GsState {
         };
 
         let stride = self.fb_width as usize;
+        let use_tests = self.test_1.zte || self.test_1.ate;
         let mut count = 0u32;
 
         for y in min_y..=max_y {
@@ -1017,14 +1225,30 @@ impl GsState {
                             + w2 * v2.rgba[2] as i64)
                             / area)
                             .clamp(0, 255) as u8;
-                        [r, g, b, 0xFF]
+                        let a = ((w0 * v0.rgba[3] as i64
+                            + w1 * v1.rgba[3] as i64
+                            + w2 * v2.rgba[3] as i64)
+                            / area)
+                            .clamp(0, 255) as u8;
+                        [r, g, b, a]
                     } else {
-                        [v2.rgba[0], v2.rgba[1], v2.rgba[2], 0xFF]
+                        v2.rgba
                     };
-                    let idx = row_base + (x as usize) * 4;
-                    if idx + 4 <= self.vram.len() {
-                        self.vram[idx..idx + 4].copy_from_slice(&color);
-                        count += 1;
+                    if use_tests {
+                        let z = (((w0 as u128) * (v0.z as u128)
+                            + (w1 as u128) * (v1.z as u128)
+                            + (w2 as u128) * (v2.z as u128))
+                            / (area as u128)) as u32;
+                        if self.write_pixel_clipped(x, y, z, color) {
+                            count += 1;
+                        }
+                    } else {
+                        let idx = row_base + (x as usize) * 4;
+                        if idx + 4 <= self.vram.len() {
+                            self.vram[idx..idx + 4]
+                                .copy_from_slice(&[color[0], color[1], color[2], 0xFF]);
+                            count += 1;
+                        }
                     }
                 }
             }

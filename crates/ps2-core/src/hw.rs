@@ -11,7 +11,7 @@ pub struct EeTimer {
     pub mode: u32,
     pub comp: u32,
     pub hold: u32,
-    sub_cycles: u32,
+    pub(crate) sub_cycles: u32,
 }
 
 impl EeTimer {

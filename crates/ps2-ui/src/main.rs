@@ -98,6 +98,7 @@ struct Ps2Studio {
     selected_fn_idx: usize,
     selected_insn_addr: u32,
     live_patches: BTreeMap<u32, u32>,
+    quick_save_slot: Option<Vec<u8>>,
     decompiled_cache: String,
 
     prev_gpr: [u128; 32],
@@ -181,6 +182,7 @@ impl Ps2Studio {
             selected_fn_idx,
             selected_insn_addr,
             live_patches: BTreeMap::new(),
+            quick_save_slot: None,
             decompiled_cache,
             prev_gpr,
             bgra_scratch: Vec::new(),
@@ -478,6 +480,38 @@ impl Ps2Studio {
         self.refresh_framebuffer_image();
     }
 
+    fn quick_save_state(&mut self) {
+        let blob = self.machine.save_state_bytes();
+        let kib = (blob.len() as f64) / 1024.0;
+        let frame = self.machine.gs.stats.frames_presented;
+        let pc = self.machine.ee.pc;
+        self.quick_save_slot = Some(blob);
+        self.status_note =
+            format!("Quick Save [Slot 0] · {kib:.1} KiB · Frame {frame} · PC 0x{pc:08X}");
+    }
+
+    fn quick_load_state(&mut self) {
+        let Some(blob) = self.quick_save_slot.clone() else {
+            self.status_note = "Quick Load: Slot 0 empty (press F5 to save)".to_string();
+            return;
+        };
+        match self.machine.load_state_bytes(&blob) {
+            Ok(()) => {
+                self.invalidate_jit_caches();
+                self.prev_gpr = self.machine.ee.gpr;
+                self.refresh_framebuffer_image();
+                self.refresh_re_views();
+                self.status_note = format!(
+                    "Quick Load [Slot 0] restored · Frame {} · PC 0x{:08X}",
+                    self.machine.gs.stats.frames_presented, self.machine.ee.pc
+                );
+            }
+            Err(err) => {
+                self.status_note = format!("Quick Load error: {err}");
+            }
+        }
+    }
+
     fn map_key_to_pad(key: &str) -> Option<u16> {
         match key {
             "up" | "w" => Some(pad_button::UP),
@@ -558,6 +592,7 @@ impl Ps2Studio {
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let savestate_controls = self.render_savestate_controls(cx);
         let theme = cx.theme();
         let running = self.running;
         let engine_label = match self.engine_mode {
@@ -693,7 +728,8 @@ impl Ps2Studio {
                                 this.audio_out.muted = !this.audio_out.muted;
                                 cx.notify();
                             })),
-                    ),
+                    )
+                    .child(savestate_controls),
             )
             .child(
                 h_flex()
@@ -727,6 +763,39 @@ impl Ps2Studio {
                             .child(self.primary_gpu_label()),
                     ),
             )
+    }
+
+    fn render_savestate_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        h_flex()
+            .gap_1()
+            .items_center()
+            .child(
+                Button::new("btn-quick-save")
+                    .small()
+                    .ghost()
+                    .tooltip("Save State to Slot 0 (F5)")
+                    .label("Save (F5)")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.quick_save_state();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("btn-quick-load")
+                    .small()
+                    .ghost()
+                    .tooltip("Restore State from Slot 0 (F8)")
+                    .label(if self.quick_save_slot.is_some() {
+                        "Load (F8) ●"
+                    } else {
+                        "Load (F8)"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.quick_load_state();
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
     }
 
     fn render_left_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1612,7 +1681,18 @@ impl Render for Ps2Studio {
             .id("ps2-studio-root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if let Some(mask) = Self::map_key_to_pad(ev.keystroke.key.as_str()) {
+                let key = ev.keystroke.key.as_str();
+                if key.eq_ignore_ascii_case("f5") {
+                    this.quick_save_state();
+                    cx.notify();
+                    return;
+                }
+                if key.eq_ignore_ascii_case("f8") {
+                    this.quick_load_state();
+                    cx.notify();
+                    return;
+                }
+                if let Some(mask) = Self::map_key_to_pad(key) {
                     this.machine.sio2.pad0.set_button(mask, true);
                     cx.notify();
                 }
@@ -1690,9 +1770,13 @@ impl Render for Ps2Studio {
                             }),
                     )
                     .left(div().text_xs().text_color(muted_fg).child(format!(
-                        "Breakpoints: {} · Patches: {} · Target: 2c / 4GB Bare-Metal",
+                        "Breakpoints: {} · Patches: {} · MC0: {}R/{}W/{}E · ZTE:{} · Target: 2c / 4GB",
                         self.machine.breakpoints.len(),
-                        self.live_patches.len()
+                        self.live_patches.len(),
+                        self.machine.sio2.memcard0.reads,
+                        self.machine.sio2.memcard0.writes,
+                        self.machine.sio2.memcard0.erases,
+                        u8::from(self.machine.gs.test_1.zte),
                     )))
                     .child(div().text_xs().text_color(muted_fg).child(format!(
                         "Pixels Rasterized: {}",

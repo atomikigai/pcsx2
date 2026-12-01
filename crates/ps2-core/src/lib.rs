@@ -17,6 +17,7 @@ pub mod hw;
 pub mod iop;
 pub mod machine;
 pub mod memory;
+pub mod savestate;
 pub mod scheduler;
 pub mod sif;
 pub mod sio2;
@@ -41,9 +42,13 @@ pub use memory::{
     BIOS_ROM_SIZE, IOP_RAM_SIZE, MAIN_RAM_SIZE, MemRegion, MemoryMap, SCRATCHPAD_SIZE,
     resolve_ee_addr,
 };
+pub use savestate::{SAVESTATE_MAGIC, SAVESTATE_VERSION, decode_machine, encode_machine};
 pub use scheduler::{CYCLES_PER_FRAME_NTSC, EE_CLOCK_HZ, EventKind, Scheduler};
 pub use sif::SifBridge;
-pub use sio2::{DualShock2, MEMCARD_SIZE, MemoryCard, Sio2, button as pad_button};
+pub use sio2::{
+    DualShock2, MEMCARD_PAGE_DATA_SIZE, MEMCARD_PAGE_RAW_SIZE, MEMCARD_RAW_SIZE, MEMCARD_SIZE,
+    McTransferMode, MemoryCard, Sio2, button as pad_button,
+};
 pub use spu2::{
     SPU2_RAM_SIZE, SPU2_SAMPLE_RATE_HZ, Spu2, Spu2Core, Spu2Voice, decode_adpcm_block,
     encode_adpcm_block,

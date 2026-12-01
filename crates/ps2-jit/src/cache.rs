@@ -304,12 +304,70 @@ fn eval_ir_op(machine: &mut Ps2Machine, op: IrOp, interpreted_insns: &mut u64) {
             let v = machine.ee.gpr[lhs as usize] ^ machine.ee.gpr[rhs as usize];
             machine.ee.set_gpr_u128(dst as usize, v);
         }
+        IrOp::Slt { dst, lhs, rhs } => {
+            let v = u64::from(machine.ee.gpr_i64(lhs as usize) < machine.ee.gpr_i64(rhs as usize));
+            machine.ee.set_gpr_u64(dst as usize, v);
+        }
+        IrOp::Sltu { dst, lhs, rhs } => {
+            let v = u64::from(machine.ee.gpr_u64(lhs as usize) < machine.ee.gpr_u64(rhs as usize));
+            machine.ee.set_gpr_u64(dst as usize, v);
+        }
+        IrOp::Slti { dst, src, imm } => {
+            let v = u64::from(machine.ee.gpr_i64(src as usize) < (imm as i64));
+            machine.ee.set_gpr_u64(dst as usize, v);
+        }
+        IrOp::Sltiu { dst, src, imm } => {
+            let v = u64::from(machine.ee.gpr_u64(src as usize) < (imm as i64) as u64);
+            machine.ee.set_gpr_u64(dst as usize, v);
+        }
+        IrOp::Mfc1 { rt, fs } => {
+            machine
+                .ee
+                .set_gpr_i32(rt as usize, machine.ee.fpr[fs as usize].to_bits() as i32);
+        }
+        IrOp::Mtc1 { rt, fs } => {
+            machine.ee.fpr[fs as usize] = f32::from_bits(machine.ee.gpr_u32(rt as usize));
+        }
+        IrOp::FAddS { fd, fs, ft } => {
+            machine.ee.fpr[fd as usize] = machine.ee.fpr[fs as usize] + machine.ee.fpr[ft as usize];
+        }
+        IrOp::FSubS { fd, fs, ft } => {
+            machine.ee.fpr[fd as usize] = machine.ee.fpr[fs as usize] - machine.ee.fpr[ft as usize];
+        }
+        IrOp::FMulS { fd, fs, ft } => {
+            machine.ee.fpr[fd as usize] = machine.ee.fpr[fs as usize] * machine.ee.fpr[ft as usize];
+        }
+        IrOp::FDivS { fd, fs, ft } => {
+            machine.ee.fpr[fd as usize] = machine.ee.fpr[fs as usize] / machine.ee.fpr[ft as usize];
+        }
+        IrOp::FSqrtS { fd, ft } => {
+            machine.ee.fpr[fd as usize] = machine.ee.fpr[ft as usize].abs().sqrt();
+        }
+        IrOp::FAbsS { fd, fs } => {
+            machine.ee.fpr[fd as usize] = machine.ee.fpr[fs as usize].abs();
+        }
+        IrOp::FMovS { fd, fs } => {
+            machine.ee.fpr[fd as usize] = machine.ee.fpr[fs as usize];
+        }
+        IrOp::FNegS { fd, fs } => {
+            machine.ee.fpr[fd as usize] = -machine.ee.fpr[fs as usize];
+        }
+        IrOp::FMaxS { fd, fs, ft } => {
+            machine.ee.fpr[fd as usize] =
+                machine.ee.fpr[fs as usize].max(machine.ee.fpr[ft as usize]);
+        }
+        IrOp::FMinS { fd, fs, ft } => {
+            machine.ee.fpr[fd as usize] =
+                machine.ee.fpr[fs as usize].min(machine.ee.fpr[ft as usize]);
+        }
         IrOp::Lw { pc, .. }
         | IrOp::Sw { pc, .. }
         | IrOp::Ld { pc, .. }
         | IrOp::Sd { pc, .. }
         | IrOp::Lq { pc, .. }
         | IrOp::Sq { pc, .. }
+        | IrOp::Lwc1 { pc, .. }
+        | IrOp::Swc1 { pc, .. }
         | IrOp::InterpretOne { pc } => {
             machine.ee.pc = pc;
             machine.step();

@@ -133,6 +133,52 @@ pub enum IrOp {
     Por { dst: u8, lhs: u8, rhs: u8 },
     /// 128-bit EE MMI bitwise XOR (`PXOR` -> SSE2 `pxor`).
     Pxor { dst: u8, lhs: u8, rhs: u8 },
+    /// 64-bit signed less-than (`SLT` -> `cmp` + `setl`).
+    Slt { dst: u8, lhs: u8, rhs: u8 },
+    /// 64-bit unsigned less-than (`SLTU` -> `cmp` + `setb`).
+    Sltu { dst: u8, lhs: u8, rhs: u8 },
+    /// 64-bit signed less-than immediate (`SLTI`).
+    Slti { dst: u8, src: u8, imm: i32 },
+    /// 64-bit unsigned less-than sign-extended immediate (`SLTIU`).
+    Sltiu { dst: u8, src: u8, imm: i32 },
+    /// COP1 move from FPU (`MFC1`, sign-extended 32->64).
+    Mfc1 { rt: u8, fs: u8 },
+    /// COP1 move to FPU (`MTC1`).
+    Mtc1 { rt: u8, fs: u8 },
+    /// COP1 scalar FP32 add (`ADD.S` -> SSE `addss`).
+    FAddS { fd: u8, fs: u8, ft: u8 },
+    /// COP1 scalar FP32 sub (`SUB.S` -> SSE `subss`).
+    FSubS { fd: u8, fs: u8, ft: u8 },
+    /// COP1 scalar FP32 mul (`MUL.S` -> SSE `mulss`).
+    FMulS { fd: u8, fs: u8, ft: u8 },
+    /// COP1 scalar FP32 div (`DIV.S` -> SSE `divss`).
+    FDivS { fd: u8, fs: u8, ft: u8 },
+    /// COP1 scalar FP32 sqrt of `|ft|` (`SQRT.S` -> mask sign + SSE `sqrtss`).
+    FSqrtS { fd: u8, ft: u8 },
+    /// COP1 scalar FP32 abs (`ABS.S`).
+    FAbsS { fd: u8, fs: u8 },
+    /// COP1 scalar FP32 move (`MOV.S`).
+    FMovS { fd: u8, fs: u8 },
+    /// COP1 scalar FP32 negate (`NEG.S`).
+    FNegS { fd: u8, fs: u8 },
+    /// COP1 scalar FP32 max (`MAX.S` -> SSE `maxss`).
+    FMaxS { fd: u8, fs: u8, ft: u8 },
+    /// COP1 scalar FP32 min (`MIN.S` -> SSE `minss`).
+    FMinS { fd: u8, fs: u8, ft: u8 },
+    /// Fastmem-eligible 32-bit FPU load (`LWC1`).
+    Lwc1 {
+        pc: u32,
+        ft: u8,
+        base: u8,
+        offset: i16,
+    },
+    /// Fastmem-eligible 32-bit FPU store (`SWC1`).
+    Swc1 {
+        pc: u32,
+        ft: u8,
+        base: u8,
+        offset: i16,
+    },
     /// Fallback: execute one architectural R5900 instruction at `pc` via interpreter.
     InterpretOne { pc: u32 },
 }
@@ -184,6 +230,16 @@ fn lift_simple_insn(pc: u32, word: u32) -> Option<IrOp> {
                 }
             }
         }
+        0x0A if rt != 0 => IrOp::Slti {
+            dst: rt,
+            src: rs,
+            imm: simm16 as i32,
+        },
+        0x0B if rt != 0 => IrOp::Sltiu {
+            dst: rt,
+            src: rs,
+            imm: simm16 as i32,
+        },
         0x0C if rt != 0 => IrOp::AndI64 {
             dst: rt,
             src: rs,
@@ -235,6 +291,16 @@ fn lift_simple_insn(pc: u32, word: u32) -> Option<IrOp> {
                 lhs: rs,
                 rhs: rt,
             },
+            0x2A => IrOp::Slt {
+                dst: rd,
+                lhs: rs,
+                rhs: rt,
+            },
+            0x2B => IrOp::Sltu {
+                dst: rd,
+                lhs: rs,
+                rhs: rt,
+            },
             0x2C | 0x2D => IrOp::Add64 {
                 dst: rd,
                 lhs: rs,
@@ -249,6 +315,48 @@ fn lift_simple_insn(pc: u32, word: u32) -> Option<IrOp> {
                 dst: rd,
                 src: rt,
                 shamt: sa,
+            },
+            _ => IrOp::InterpretOne { pc },
+        },
+        0x11 => match rs {
+            0x00 if rt != 0 => IrOp::Mfc1 { rt, fs: rd },
+            0x04 => IrOp::Mtc1 { rt, fs: rd },
+            0x10 => match funct {
+                0x00 => IrOp::FAddS {
+                    fd: sa,
+                    fs: rd,
+                    ft: rt,
+                },
+                0x01 => IrOp::FSubS {
+                    fd: sa,
+                    fs: rd,
+                    ft: rt,
+                },
+                0x02 => IrOp::FMulS {
+                    fd: sa,
+                    fs: rd,
+                    ft: rt,
+                },
+                0x03 => IrOp::FDivS {
+                    fd: sa,
+                    fs: rd,
+                    ft: rt,
+                },
+                0x04 => IrOp::FSqrtS { fd: sa, ft: rt },
+                0x05 => IrOp::FAbsS { fd: sa, fs: rd },
+                0x06 => IrOp::FMovS { fd: sa, fs: rd },
+                0x07 => IrOp::FNegS { fd: sa, fs: rd },
+                0x28 => IrOp::FMaxS {
+                    fd: sa,
+                    fs: rd,
+                    ft: rt,
+                },
+                0x29 => IrOp::FMinS {
+                    fd: sa,
+                    fs: rd,
+                    ft: rt,
+                },
+                _ => IrOp::InterpretOne { pc },
             },
             _ => IrOp::InterpretOne { pc },
         },
@@ -301,6 +409,18 @@ fn lift_simple_insn(pc: u32, word: u32) -> Option<IrOp> {
         0x2B => IrOp::Sw {
             pc,
             src: rt,
+            base: rs,
+            offset: simm16,
+        },
+        0x31 => IrOp::Lwc1 {
+            pc,
+            ft: rt,
+            base: rs,
+            offset: simm16,
+        },
+        0x39 => IrOp::Swc1 {
+            pc,
+            ft: rt,
             base: rs,
             offset: simm16,
         },

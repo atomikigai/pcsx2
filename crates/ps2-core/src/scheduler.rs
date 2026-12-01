@@ -144,4 +144,23 @@ impl Scheduler {
         }
         self.next_cycle = min_cycle;
     }
+
+    pub fn snapshot(&self) -> (u64, Vec<ScheduledEvent>) {
+        let mut out = Vec::with_capacity(self.len);
+        for ev in self.events[..self.len].iter().flatten() {
+            out.push(*ev);
+        }
+        (self.cycle, out)
+    }
+
+    pub fn restore(&mut self, cycle: u64, events: &[ScheduledEvent]) {
+        self.cycle = cycle;
+        self.events = [None; MAX_EVENTS];
+        self.len = 0;
+        for &ev in events.iter().take(MAX_EVENTS) {
+            self.events[self.len] = Some(ev);
+            self.len += 1;
+        }
+        self.recompute_next();
+    }
 }

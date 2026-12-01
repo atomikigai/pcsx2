@@ -69,6 +69,15 @@ enum Command {
         /// Optional output PPM framebuffer path.
         #[arg(long)]
         dump_ppm: Option<PathBuf>,
+        /// Optional PS2S binary save state to restore before running.
+        #[arg(long)]
+        load_state: Option<PathBuf>,
+        /// Optional PS2S binary save state path to write after running.
+        #[arg(long)]
+        save_state: Option<PathBuf>,
+        /// Optional 8 MiB `.ps2` Memory Card image (loaded if present, flushed if dirty).
+        #[arg(long)]
+        memcard: Option<PathBuf>,
     },
     /// Benchmark EE interpreter, Micro-IR JIT, Native x86_64 Dynarec, and Vulkan GS.
     Bench {
@@ -233,8 +242,28 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             file,
             frames,
             dump_ppm,
+            load_state,
+            save_state,
+            memcard,
         } => {
             let (mut machine, _) = load_machine_and_report(file.as_ref())?;
+            if let Some(mc_path) = &memcard
+                && mc_path.exists()
+            {
+                machine.sio2.memcard0.load_from_file(mc_path)?;
+                println!("Loaded Memory Card image from {}", mc_path.display());
+            }
+            if let Some(state_path) = &load_state {
+                machine
+                    .load_state_file(state_path)
+                    .map_err(|e| format!("failed to load state {}: {e}", state_path.display()))?;
+                println!(
+                    "Restored save state from {} (PC=0x{:08X}, cycle={})",
+                    state_path.display(),
+                    machine.ee.pc,
+                    machine.scheduler.cycle()
+                );
+            }
             let t0 = Instant::now();
             for _ in 0..frames {
                 machine.run_frame();
@@ -251,6 +280,22 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 machine.gs.stats.draw_calls,
                 machine.gs.stats.pixels_rasterized
             );
+            if let Some(state_path) = &save_state {
+                let bytes = machine
+                    .save_state_file(state_path)
+                    .map_err(|e| format!("failed to save state {}: {e}", state_path.display()))?;
+                println!(
+                    "Saved PS2S state ({:.1} KiB RLE) to {}",
+                    (bytes as f64) / 1024.0,
+                    state_path.display()
+                );
+            }
+            if let Some(mc_path) = &memcard
+                && machine.sio2.memcard0.dirty
+            {
+                machine.sio2.memcard0.save_to_file(mc_path)?;
+                println!("Flushed dirty Memory Card to {}", mc_path.display());
+            }
             if let Some(ppm_path) = dump_ppm {
                 let mut rgba = Vec::new();
                 machine.gs.scanout_rgba(&mut rgba);

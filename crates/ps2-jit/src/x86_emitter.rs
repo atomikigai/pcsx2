@@ -630,4 +630,126 @@ impl X86Emitter {
         self.emit(0x89);
         self.emit_mem_disp32(src.lo(), base, disp);
     }
+
+    // === M7: Integer comparison & EE COP1 scalar SSE FP32 instructions ===
+
+    /// `setl al` (sets AL = 1 if signed `<`, else 0)
+    pub fn setl_al(&mut self) {
+        self.buf.extend_from_slice(&[0x0F, 0x9C, 0xC0]);
+    }
+
+    /// `setb al` (sets AL = 1 if unsigned `<`, else 0)
+    pub fn setb_al(&mut self) {
+        self.buf.extend_from_slice(&[0x0F, 0x92, 0xC0]);
+    }
+
+    /// `movzx eax, al` (zero-extends AL into 64-bit RAX)
+    pub fn movzx_eax_al(&mut self) {
+        self.buf.extend_from_slice(&[0x0F, 0xB6, 0xC0]);
+    }
+
+    /// `xor dst32, imm32`
+    pub fn xor_ri32(&mut self, dst: Reg64, imm: u32) {
+        self.rex(false, 0, 0, dst.hi());
+        self.emit(0x81);
+        self.modrm(3, 6, dst.lo());
+        self.emit_u32(imm);
+    }
+
+    /// `movsxd dst64, dword ptr [base + disp32]`
+    pub fn load32_sx(&mut self, dst: Reg64, base: Reg64, disp: i32) {
+        self.rex(true, dst.hi(), 0, base.hi());
+        self.emit(0x63);
+        self.emit_mem_disp32(dst.lo(), base, disp);
+    }
+
+    /// `mov dst32, dword ptr [base + index]` (fastmem 32-bit zero-extended load)
+    pub fn load32_indexed(&mut self, dst: Reg64, base: Reg64, index: Reg64) {
+        self.rex(false, dst.hi(), index.hi(), base.hi());
+        self.emit(0x8B);
+        self.emit_mem_base_index(dst.lo(), base, index);
+    }
+
+    /// `movd xmm, src32`
+    pub fn movd_xmm_r32(&mut self, xmm: u8, src: Reg64) {
+        self.emit(0x66);
+        self.rex(false, (xmm >> 3) & 1, 0, src.hi());
+        self.emit(0x0F);
+        self.emit(0x6E);
+        self.modrm(3, xmm & 7, src.lo());
+    }
+
+    /// `movss xmm, dword ptr [base + disp32]`
+    pub fn movss_load(&mut self, xmm: u8, base: Reg64, disp: i32) {
+        self.emit(0xF3);
+        self.rex(false, (xmm >> 3) & 1, 0, base.hi());
+        self.emit(0x0F);
+        self.emit(0x10);
+        self.emit_mem_disp32(xmm & 7, base, disp);
+    }
+
+    /// `movss dword ptr [base + disp32], xmm`
+    pub fn movss_store(&mut self, base: Reg64, disp: i32, xmm: u8) {
+        self.emit(0xF3);
+        self.rex(false, (xmm >> 3) & 1, 0, base.hi());
+        self.emit(0x0F);
+        self.emit(0x11);
+        self.emit_mem_disp32(xmm & 7, base, disp);
+    }
+
+    /// `addss xmm_dst, xmm_src`
+    pub fn addss_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0xF3);
+        self.emit(0x0F);
+        self.emit(0x58);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `subss xmm_dst, xmm_src`
+    pub fn subss_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0xF3);
+        self.emit(0x0F);
+        self.emit(0x5C);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `mulss xmm_dst, xmm_src`
+    pub fn mulss_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0xF3);
+        self.emit(0x0F);
+        self.emit(0x59);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `divss xmm_dst, xmm_src`
+    pub fn divss_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0xF3);
+        self.emit(0x0F);
+        self.emit(0x5E);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `sqrtss xmm_dst, xmm_src`
+    pub fn sqrtss_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0xF3);
+        self.emit(0x0F);
+        self.emit(0x51);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `maxss xmm_dst, xmm_src`
+    pub fn maxss_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0xF3);
+        self.emit(0x0F);
+        self.emit(0x5F);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `minss xmm_dst, xmm_src`
+    pub fn minss_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0xF3);
+        self.emit(0x0F);
+        self.emit(0x5D);
+        self.modrm(3, dst & 7, src & 7);
+    }
 }

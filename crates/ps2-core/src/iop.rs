@@ -32,7 +32,7 @@ pub struct IopTimer {
     pub mode: u32,
     pub target: u32,
     pub is_32bit: bool,
-    sub_cycles: u32,
+    pub(crate) sub_cycles: u32,
 }
 
 impl IopTimer {
@@ -170,7 +170,7 @@ pub struct IopCpu {
     pub insns_executed: u64,
     pub dma_transfers: u64,
     pub irqs_delivered: u64,
-    cycle_accum: u64,
+    pub(crate) cycle_accum: u64,
 }
 
 impl Default for IopCpu {
@@ -762,6 +762,9 @@ impl IopCpu {
             }
         } else if (0x1F80_8200..=0x1F80_8283).contains(&paddr) {
             sio2.write32(paddr - 0x1F80_8200, val);
+            if sio2.take_irq_pending() {
+                self.raise_irq(iop_irq::SIO2);
+            }
         } else if (0x1F90_0000..0x1F90_0800).contains(&paddr) {
             let off = paddr - 0x1F90_0000;
             spu2.write16(off, val as u16);

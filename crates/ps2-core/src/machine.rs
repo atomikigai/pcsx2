@@ -170,6 +170,30 @@ impl Ps2Machine {
         Ok(bytes)
     }
 
+    /// Captures a deterministic, RLE-compressed, checksummed binary snapshot of the full VM.
+    pub fn save_state_bytes(&self) -> Vec<u8> {
+        crate::savestate::encode_machine(self)
+    }
+
+    /// Restores full VM state from a `PS2S` binary snapshot (verifying checksum first).
+    pub fn load_state_bytes(&mut self, bytes: &[u8]) -> CoreResult<()> {
+        crate::savestate::decode_machine(self, bytes)
+    }
+
+    /// Writes a binary save state snapshot to disk.
+    pub fn save_state_file(&self, path: impl AsRef<Path>) -> CoreResult<usize> {
+        let bytes = self.save_state_bytes();
+        let len = bytes.len();
+        std::fs::write(path, bytes)?;
+        Ok(len)
+    }
+
+    /// Loads and validates a binary save state snapshot from disk.
+    pub fn load_state_file(&mut self, path: impl AsRef<Path>) -> CoreResult<()> {
+        let bytes = std::fs::read(path)?;
+        self.load_state_bytes(&bytes)
+    }
+
     /// Resets hardware subsystems and PC to either the loaded ELF entry or BIOS reset vector.
     pub fn reset(&mut self) {
         self.dmac.reset();

@@ -141,6 +141,11 @@ impl Tlb {
         &self.entries
     }
 
+    pub fn restore_entries(&mut self, entries: [TlbEntry; TLB_ENTRY_COUNT]) {
+        self.entries = entries;
+        self.active_count = self.entries.iter().filter(|e| e.valid_slot).count() as u8;
+    }
+
     /// Writes a TLB entry at `index % 48` (`TLBWI` / `TLBWR`).
     pub fn write_entry(
         &mut self,
