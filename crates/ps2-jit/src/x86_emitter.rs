@@ -1,0 +1,554 @@
+//! Bare-metal x86_64 + SSE2 machine-code emitter (100% safe Rust byte generation).
+//!
+//! Register ABI inside compiled PS2 EE basic blocks (System V AMD64):
+//! - `rbx`: `*mut JitRuntimeCtx`
+//! - `r12`: `*mut u128` (`ee.gpr[0..32]`, stride 16 bytes)
+//! - `r13`: `*mut u8` (fastmem direct pointer to 32 MiB EE Main RAM)
+//! - `r14`: `*mut Ps2Machine`
+//! - `r15`: `extern "C" fn(*mut Ps2Machine, u32)` (slow-path interpreter helper)
+//! - `rax`, `rcx`, `rdx`, `rsi`, `rdi`, `r8`, `r9`: scratch registers
+//! - `xmm0`, `xmm1`: 128-bit SIMD scratch for EE `LQ`/`SQ` and MMI (`PADDW`, `PSUBW`, `PAND`, `POR`, `PXOR`)
+
+#![forbid(unsafe_code)]
+
+/// x86_64 general-purpose register encoding (`0..15`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Reg64 {
+    Rax = 0,
+    Rcx = 1,
+    Rdx = 2,
+    Rbx = 3,
+    Rsp = 4,
+    Rbp = 5,
+    Rsi = 6,
+    Rdi = 7,
+    R8 = 8,
+    R9 = 9,
+    R10 = 10,
+    R11 = 11,
+    R12 = 12,
+    R13 = 13,
+    R14 = 14,
+    R15 = 15,
+}
+
+impl Reg64 {
+    #[inline]
+    const fn lo(self) -> u8 {
+        (self as u8) & 7
+    }
+
+    #[inline]
+    const fn hi(self) -> u8 {
+        ((self as u8) >> 3) & 1
+    }
+}
+
+/// Forward jump patch handle for short/near branches.
+#[derive(Debug, Clone, Copy)]
+pub struct PatchRel32 {
+    disp_offset: usize,
+}
+
+/// x86_64 condition codes for `jcc rel32` (`0F 8x`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Jcc {
+    Ae = 0x83, // unsigned >=
+    E = 0x84,  // ==
+    Ne = 0x85, // !=
+    L = 0x8C,  // signed <
+    Ge = 0x8D, // signed >=
+    Le = 0x8E, // signed <=
+    G = 0x8F,  // signed >
+}
+
+/// Lightweight bare-metal x86_64 instruction encoder.
+#[derive(Default)]
+pub struct X86Emitter {
+    buf: Vec<u8>,
+}
+
+impl X86Emitter {
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap),
+        }
+    }
+
+    #[inline]
+    pub fn bytes(&self) -> &[u8] {
+        &self.buf
+    }
+
+    #[inline]
+    pub fn pos(&self) -> usize {
+        self.buf.len()
+    }
+
+    #[inline]
+    fn emit(&mut self, b: u8) {
+        self.buf.push(b);
+    }
+
+    #[inline]
+    fn emit_u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn emit_i32(&mut self, v: i32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn emit_u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn rex(&mut self, w: bool, r: u8, x: u8, b: u8) {
+        let byte = 0x40 | (u8::from(w) << 3) | ((r & 1) << 2) | ((x & 1) << 1) | (b & 1);
+        if byte != 0x40 {
+            self.emit(byte);
+        }
+    }
+
+    #[inline]
+    fn modrm(&mut self, mode: u8, reg: u8, rm: u8) {
+        self.emit(((mode & 3) << 6) | ((reg & 7) << 3) | (rm & 7));
+    }
+
+    /// Emits `[base + disp32]` ModR/M (+ SIB when `base.lo() == 4`, i.e. RSP/R12).
+    fn emit_mem_disp32(&mut self, reg_field: u8, base: Reg64, disp: i32) {
+        self.modrm(2, reg_field, base.lo());
+        if base.lo() == 4 {
+            // SIB: scale=0, index=4 (none), base=4 (rsp/r12)
+            self.emit(0x24);
+        }
+        self.emit_i32(disp);
+    }
+
+    /// Emits `[base + index]` ModR/M + SIB (scale=1, no displacement).
+    fn emit_mem_base_index(&mut self, reg_field: u8, base: Reg64, index: Reg64) {
+        debug_assert!(index != Reg64::Rsp, "RSP cannot be SIB index");
+        if base.lo() == 5 {
+            // RBP/R13 requires disp8=0 with SIB
+            self.modrm(1, reg_field, 4);
+            self.emit(((index.lo()) << 3) | base.lo());
+            self.emit(0);
+        } else {
+            self.modrm(0, reg_field, 4);
+            self.emit(((index.lo()) << 3) | base.lo());
+        }
+    }
+
+    pub fn push(&mut self, r: Reg64) {
+        self.rex(false, 0, 0, r.hi());
+        self.emit(0x50 + r.lo());
+    }
+
+    pub fn pop(&mut self, r: Reg64) {
+        self.rex(false, 0, 0, r.hi());
+        self.emit(0x58 + r.lo());
+    }
+
+    pub fn ret(&mut self) {
+        self.emit(0xC3);
+    }
+
+    /// `mov dst, src` (64-bit)
+    pub fn mov_rr64(&mut self, dst: Reg64, src: Reg64) {
+        self.rex(true, src.hi(), 0, dst.hi());
+        self.emit(0x89);
+        self.modrm(3, src.lo(), dst.lo());
+    }
+
+    /// `mov dst, imm64`
+    pub fn mov_ri64(&mut self, dst: Reg64, imm: u64) {
+        self.rex(true, 0, 0, dst.hi());
+        self.emit(0xB8 + dst.lo());
+        self.emit_u64(imm);
+    }
+
+    /// `mov dst32, imm32` (zero-extends to 64 bits)
+    pub fn mov_ri32(&mut self, dst: Reg64, imm: u32) {
+        self.rex(false, 0, 0, dst.hi());
+        self.emit(0xB8 + dst.lo());
+        self.emit_u32(imm);
+    }
+
+    /// `movsxd dst64, src32` (sign-extends 32-bit register to 64 bits — MIPS 32-bit semantics!)
+    pub fn movsxd_rr(&mut self, dst: Reg64, src: Reg64) {
+        self.rex(true, dst.hi(), 0, src.hi());
+        self.emit(0x63);
+        self.modrm(3, dst.lo(), src.lo());
+    }
+
+    /// `mov dst64, [base + disp32]`
+    pub fn load64(&mut self, dst: Reg64, base: Reg64, disp: i32) {
+        self.rex(true, dst.hi(), 0, base.hi());
+        self.emit(0x8B);
+        self.emit_mem_disp32(dst.lo(), base, disp);
+    }
+
+    /// `mov [base + disp32], src64`
+    pub fn store64(&mut self, base: Reg64, disp: i32, src: Reg64) {
+        self.rex(true, src.hi(), 0, base.hi());
+        self.emit(0x89);
+        self.emit_mem_disp32(src.lo(), base, disp);
+    }
+
+    /// `mov dst32, [base + disp32]` (zero-extends to 64 bits)
+    pub fn load32(&mut self, dst: Reg64, base: Reg64, disp: i32) {
+        self.rex(false, dst.hi(), 0, base.hi());
+        self.emit(0x8B);
+        self.emit_mem_disp32(dst.lo(), base, disp);
+    }
+
+    /// `mov [base + disp32], src32`
+    pub fn store32(&mut self, base: Reg64, disp: i32, src: Reg64) {
+        self.rex(false, src.hi(), 0, base.hi());
+        self.emit(0x89);
+        self.emit_mem_disp32(src.lo(), base, disp);
+    }
+
+    /// `add dword ptr [base + disp32], imm32`
+    pub fn add_mem32_imm(&mut self, base: Reg64, disp: i32, imm: u32) {
+        self.rex(false, 0, 0, base.hi());
+        self.emit(0x81);
+        self.emit_mem_disp32(0, base, disp);
+        self.emit_u32(imm);
+    }
+
+    /// `mov dword ptr [base + disp32], imm32`
+    pub fn store32_imm(&mut self, base: Reg64, disp: i32, imm: u32) {
+        self.rex(false, 0, 0, base.hi());
+        self.emit(0xC7);
+        self.emit_mem_disp32(0, base, disp);
+        self.emit_u32(imm);
+    }
+
+    /// `movsxd dst64, dword ptr [base + index]` (fastmem 32-bit sign-extended load!)
+    pub fn load32_sx_indexed(&mut self, dst: Reg64, base: Reg64, index: Reg64) {
+        self.rex(true, dst.hi(), index.hi(), base.hi());
+        self.emit(0x63);
+        self.emit_mem_base_index(dst.lo(), base, index);
+    }
+
+    /// `mov dword ptr [base + index], src32` (fastmem 32-bit store!)
+    pub fn store32_indexed(&mut self, base: Reg64, index: Reg64, src: Reg64) {
+        self.rex(false, src.hi(), index.hi(), base.hi());
+        self.emit(0x89);
+        self.emit_mem_base_index(src.lo(), base, index);
+    }
+
+    /// `mov dst64, qword ptr [base + index]` (fastmem 64-bit load!)
+    pub fn load64_indexed(&mut self, dst: Reg64, base: Reg64, index: Reg64) {
+        self.rex(true, dst.hi(), index.hi(), base.hi());
+        self.emit(0x8B);
+        self.emit_mem_base_index(dst.lo(), base, index);
+    }
+
+    /// `mov qword ptr [base + index], src64` (fastmem 64-bit store!)
+    pub fn store64_indexed(&mut self, base: Reg64, index: Reg64, src: Reg64) {
+        self.rex(true, src.hi(), index.hi(), base.hi());
+        self.emit(0x89);
+        self.emit_mem_base_index(src.lo(), base, index);
+    }
+
+    /// `add dst32, src32`
+    pub fn add_rr32(&mut self, dst: Reg64, src: Reg64) {
+        self.rex(false, src.hi(), 0, dst.hi());
+        self.emit(0x01);
+        self.modrm(3, src.lo(), dst.lo());
+    }
+
+    /// `sub dst32, src32`
+    pub fn sub_rr32(&mut self, dst: Reg64, src: Reg64) {
+        self.rex(false, src.hi(), 0, dst.hi());
+        self.emit(0x29);
+        self.modrm(3, src.lo(), dst.lo());
+    }
+
+    /// `add dst32, imm32`
+    pub fn add_ri32(&mut self, dst: Reg64, imm: i32) {
+        self.rex(false, 0, 0, dst.hi());
+        self.emit(0x81);
+        self.modrm(3, 0, dst.lo());
+        self.emit_i32(imm);
+    }
+
+    /// `add dst64, src64`
+    pub fn add_rr64(&mut self, dst: Reg64, src: Reg64) {
+        self.rex(true, src.hi(), 0, dst.hi());
+        self.emit(0x01);
+        self.modrm(3, src.lo(), dst.lo());
+    }
+
+    /// `sub dst64, src64`
+    pub fn sub_rr64(&mut self, dst: Reg64, src: Reg64) {
+        self.rex(true, src.hi(), 0, dst.hi());
+        self.emit(0x29);
+        self.modrm(3, src.lo(), dst.lo());
+    }
+
+    /// `and dst64, src64`
+    pub fn and_rr64(&mut self, dst: Reg64, src: Reg64) {
+        self.rex(true, src.hi(), 0, dst.hi());
+        self.emit(0x21);
+        self.modrm(3, src.lo(), dst.lo());
+    }
+
+    /// `or dst64, src64`
+    pub fn or_rr64(&mut self, dst: Reg64, src: Reg64) {
+        self.rex(true, src.hi(), 0, dst.hi());
+        self.emit(0x09);
+        self.modrm(3, src.lo(), dst.lo());
+    }
+
+    /// `xor dst64, src64`
+    pub fn xor_rr64(&mut self, dst: Reg64, src: Reg64) {
+        self.rex(true, src.hi(), 0, dst.hi());
+        self.emit(0x31);
+        self.modrm(3, src.lo(), dst.lo());
+    }
+
+    /// `and dst32, imm32`
+    pub fn and_ri32(&mut self, dst: Reg64, imm: u32) {
+        self.rex(false, 0, 0, dst.hi());
+        self.emit(0x81);
+        self.modrm(3, 4, dst.lo());
+        self.emit_u32(imm);
+    }
+
+    /// `cmp dst32, imm32`
+    pub fn cmp_ri32(&mut self, dst: Reg64, imm: u32) {
+        self.rex(false, 0, 0, dst.hi());
+        self.emit(0x81);
+        self.modrm(3, 7, dst.lo());
+        self.emit_u32(imm);
+    }
+
+    /// `cmp lhs32, rhs32`
+    pub fn cmp_rr32(&mut self, lhs: Reg64, rhs: Reg64) {
+        self.rex(false, rhs.hi(), 0, lhs.hi());
+        self.emit(0x39);
+        self.modrm(3, rhs.lo(), lhs.lo());
+    }
+
+    /// `cmp lhs64, rhs64`
+    pub fn cmp_rr64(&mut self, lhs: Reg64, rhs: Reg64) {
+        self.rex(true, rhs.hi(), 0, lhs.hi());
+        self.emit(0x39);
+        self.modrm(3, rhs.lo(), lhs.lo());
+    }
+
+    /// `test lhs64, rhs64`
+    pub fn test_rr64(&mut self, lhs: Reg64, rhs: Reg64) {
+        self.rex(true, rhs.hi(), 0, lhs.hi());
+        self.emit(0x85);
+        self.modrm(3, rhs.lo(), lhs.lo());
+    }
+
+    /// `sub dst32, imm32`
+    pub fn sub_ri32(&mut self, dst: Reg64, imm: u32) {
+        self.rex(false, 0, 0, dst.hi());
+        self.emit(0x81);
+        self.modrm(3, 5, dst.lo());
+        self.emit_u32(imm);
+    }
+
+    /// `jcc rel32` (forward conditional branch)
+    pub fn jcc_rel32(&mut self, cc: Jcc) -> PatchRel32 {
+        self.emit(0x0F);
+        self.emit(cc as u8);
+        let disp_offset = self.buf.len();
+        self.emit_i32(0);
+        PatchRel32 { disp_offset }
+    }
+
+    /// `jmp target_pos` (backward or known-offset jump inside current block)
+    pub fn jmp_to(&mut self, target_pos: usize) {
+        self.emit(0xE9);
+        let next_rip = (self.buf.len() + 4) as isize;
+        let rel = (target_pos as isize - next_rip) as i32;
+        self.emit_i32(rel);
+    }
+
+    /// `jcc target_pos` (conditional backward or known-offset jump inside current block)
+    pub fn jcc_to(&mut self, cc: Jcc, target_pos: usize) {
+        self.emit(0x0F);
+        self.emit(cc as u8);
+        let next_rip = (self.buf.len() + 4) as isize;
+        let rel = (target_pos as isize - next_rip) as i32;
+        self.emit_i32(rel);
+    }
+
+    /// `jcc rel32` targeting an absolute offset inside the shared `ExecCodeCache`
+    /// (enables direct native cross-block chaining between distinct compiled PS2 blocks!).
+    pub fn jcc_abs_cache_offset(
+        &mut self,
+        cc: Jcc,
+        block_base_offset: usize,
+        target_cache_offset: usize,
+    ) {
+        self.emit(0x0F);
+        self.emit(cc as u8);
+        let next_rip = (block_base_offset + self.buf.len() + 4) as isize;
+        let rel = (target_cache_offset as isize - next_rip) as i32;
+        self.emit_i32(rel);
+    }
+
+    /// `shl dst32, imm8`
+    pub fn shl_ri32(&mut self, dst: Reg64, shamt: u8) {
+        self.rex(false, 0, 0, dst.hi());
+        self.emit(0xC1);
+        self.modrm(3, 4, dst.lo());
+        self.emit(shamt & 31);
+    }
+
+    /// `shr dst32, imm8`
+    pub fn shr_ri32(&mut self, dst: Reg64, shamt: u8) {
+        self.rex(false, 0, 0, dst.hi());
+        self.emit(0xC1);
+        self.modrm(3, 5, dst.lo());
+        self.emit(shamt & 31);
+    }
+
+    /// `sar dst32, imm8`
+    pub fn sar_ri32(&mut self, dst: Reg64, shamt: u8) {
+        self.rex(false, 0, 0, dst.hi());
+        self.emit(0xC1);
+        self.modrm(3, 7, dst.lo());
+        self.emit(shamt & 31);
+    }
+
+    /// `shl dst64, imm8`
+    pub fn shl_ri64(&mut self, dst: Reg64, shamt: u8) {
+        self.rex(true, 0, 0, dst.hi());
+        self.emit(0xC1);
+        self.modrm(3, 4, dst.lo());
+        self.emit(shamt & 63);
+    }
+
+    /// `call r64`
+    pub fn call_r64(&mut self, target: Reg64) {
+        self.rex(false, 0, 0, target.hi());
+        self.emit(0xFF);
+        self.modrm(3, 2, target.lo());
+    }
+
+    /// `jae rel32` (unsigned `>=` forward branch)
+    pub fn jae_rel32(&mut self) -> PatchRel32 {
+        self.emit(0x0F);
+        self.emit(0x83);
+        let disp_offset = self.buf.len();
+        self.emit_i32(0);
+        PatchRel32 { disp_offset }
+    }
+
+    /// `jmp rel32` (unconditional forward jump)
+    pub fn jmp_rel32(&mut self) -> PatchRel32 {
+        self.emit(0xE9);
+        let disp_offset = self.buf.len();
+        self.emit_i32(0);
+        PatchRel32 { disp_offset }
+    }
+
+    /// Patches a forward `rel32` jump to target the current emitter cursor.
+    pub fn patch_here(&mut self, patch: PatchRel32) {
+        let target = self.buf.len() as isize;
+        let next_rip = (patch.disp_offset + 4) as isize;
+        let rel = (target - next_rip) as i32;
+        self.buf[patch.disp_offset..patch.disp_offset + 4].copy_from_slice(&rel.to_le_bytes());
+    }
+
+    // === 128-bit SSE2 SIMD instructions (EE LQ/SQ & MMI PADDW/PSUBW/PAND/POR/PXOR) ===
+
+    /// `movq xmm, r64` (zero-extends 64-bit GPR into lower 64 bits of 128-bit XMM register!)
+    pub fn movq_xmm_r64(&mut self, xmm: u8, src: Reg64) {
+        self.emit(0x66);
+        self.rex(true, (xmm >> 3) & 1, 0, src.hi());
+        self.emit(0x0F);
+        self.emit(0x6E);
+        self.modrm(3, xmm & 7, src.lo());
+    }
+
+    /// `movdqu xmm, [base + disp32]`
+    pub fn movdqu_load(&mut self, xmm: u8, base: Reg64, disp: i32) {
+        self.emit(0xF3);
+        self.rex(false, (xmm >> 3) & 1, 0, base.hi());
+        self.emit(0x0F);
+        self.emit(0x6F);
+        self.emit_mem_disp32(xmm & 7, base, disp);
+    }
+
+    /// `movdqu [base + disp32], xmm`
+    pub fn movdqu_store(&mut self, base: Reg64, disp: i32, xmm: u8) {
+        self.emit(0xF3);
+        self.rex(false, (xmm >> 3) & 1, 0, base.hi());
+        self.emit(0x0F);
+        self.emit(0x7F);
+        self.emit_mem_disp32(xmm & 7, base, disp);
+    }
+
+    /// `movdqu xmm, [base + index]` (fastmem 128-bit EE `LQ`!)
+    pub fn movdqu_load_indexed(&mut self, xmm: u8, base: Reg64, index: Reg64) {
+        self.emit(0xF3);
+        self.rex(false, (xmm >> 3) & 1, index.hi(), base.hi());
+        self.emit(0x0F);
+        self.emit(0x6F);
+        self.emit_mem_base_index(xmm & 7, base, index);
+    }
+
+    /// `movdqu [base + index], xmm` (fastmem 128-bit EE `SQ`!)
+    pub fn movdqu_store_indexed(&mut self, base: Reg64, index: Reg64, xmm: u8) {
+        self.emit(0xF3);
+        self.rex(false, (xmm >> 3) & 1, index.hi(), base.hi());
+        self.emit(0x0F);
+        self.emit(0x7F);
+        self.emit_mem_base_index(xmm & 7, base, index);
+    }
+
+    /// `paddd xmm_dst, xmm_src` (4×32-bit SIMD add -> PS2 EE `PADDW`)
+    pub fn paddd_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0xFE);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `psubd xmm_dst, xmm_src` (4×32-bit SIMD sub -> PS2 EE `PSUBW`)
+    pub fn psubd_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0xFA);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `pand xmm_dst, xmm_src` (128-bit SIMD AND -> PS2 EE `PAND`)
+    pub fn pand_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0xDB);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `por xmm_dst, xmm_src` (128-bit SIMD OR -> PS2 EE `POR`)
+    pub fn por_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0xEB);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `pxor xmm_dst, xmm_src` (128-bit SIMD XOR -> PS2 EE `PXOR`)
+    pub fn pxor_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0xEF);
+        self.modrm(3, dst & 7, src & 7);
+    }
+}

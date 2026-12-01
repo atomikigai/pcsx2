@@ -1,0 +1,376 @@
+//! Top-level `Ps2Machine` orchestrating EE CPU, MemoryMap, DMAC, HW, GS, Scheduler,
+//! breakpoints, and live reverse-engineering telemetry.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use ps2_gs::GsState;
+
+use crate::bios::BiosInfo;
+use crate::cdvd::Iso9660Disc;
+use crate::demo::build_builtin_demo_elf;
+use crate::dmac::Dmac;
+use crate::ee::{EeCpu, SyscallEvent};
+use crate::elf::ElfImage;
+use crate::error::CoreResult;
+use crate::hw::{EeHw, Intc};
+use crate::iop::IopCpu;
+use crate::memory::MemoryMap;
+use crate::scheduler::{CYCLES_PER_FRAME_NTSC, CYCLES_PER_HBLANK, EventKind, Scheduler};
+use crate::sio2::Sio2;
+use crate::spu2::Spu2;
+use crate::vif::VifUnit;
+use crate::vu::VuUnit;
+
+const MAX_SYSCALL_LOG: usize = 128;
+const TRACE_RING_CAP: usize = 256;
+
+/// Single entry in the live EE execution trace ring buffer.
+#[derive(Debug, Clone, Copy)]
+pub struct TraceEntry {
+    pub cycle: u64,
+    pub pc: u32,
+    pub opcode: u32,
+}
+
+/// Reason `run_cycles` / `run_frame` returned control to the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    CycleBudgetReached,
+    FrameComplete,
+    BreakpointHit(u32),
+    Halted,
+}
+
+/// Complete PlayStation 2 virtual machine instance.
+pub struct Ps2Machine {
+    pub ee: EeCpu,
+    pub iop: IopCpu,
+    pub vu0: VuUnit,
+    pub vu1: VuUnit,
+    pub vif0: VifUnit,
+    pub vif1: VifUnit,
+    pub spu2: Spu2,
+    pub sio2: Sio2,
+    pub mem: MemoryMap,
+    pub dmac: Dmac,
+    pub hw: EeHw,
+    pub gs: GsState,
+    pub scheduler: Scheduler,
+
+    pub loaded_elf: Option<ElfImage>,
+    pub loaded_bios: Option<BiosInfo>,
+    pub loaded_iso: Option<Iso9660Disc>,
+    pub breakpoints: BTreeSet<u32>,
+    pub trace_enabled: bool,
+    trace_ring: Vec<TraceEntry>,
+    trace_cursor: usize,
+    syscall_log: Vec<SyscallEvent>,
+}
+
+impl Default for Ps2Machine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Ps2Machine {
+    pub fn new() -> Self {
+        Self {
+            ee: EeCpu::new(),
+            iop: IopCpu::new(),
+            vu0: VuUnit::new_vu0(),
+            vu1: VuUnit::new_vu1(),
+            vif0: VifUnit::new(),
+            vif1: VifUnit::new(),
+            spu2: Spu2::new(),
+            sio2: Sio2::new(),
+            mem: MemoryMap::new(),
+            dmac: Dmac::new(),
+            hw: EeHw::default(),
+            gs: GsState::new(),
+            scheduler: Scheduler::new(),
+            loaded_elf: None,
+            loaded_bios: None,
+            loaded_iso: None,
+            breakpoints: BTreeSet::new(),
+            trace_enabled: false,
+            trace_ring: Vec::with_capacity(TRACE_RING_CAP),
+            trace_cursor: 0,
+            syscall_log: Vec::with_capacity(MAX_SYSCALL_LOG),
+        }
+    }
+
+    /// Loads a PS2 BIOS ROM image from bytes and parses its `ROMDIR`.
+    pub fn load_bios_bytes(&mut self, data: &[u8]) -> CoreResult<&BiosInfo> {
+        let info = BiosInfo::parse(data)?;
+        self.mem.load_bios_bytes(data);
+        self.loaded_bios = Some(info);
+        self.iop.enabled = true;
+        self.reset();
+        Ok(self.loaded_bios.as_ref().expect("just set"))
+    }
+
+    /// Loads a PS2 BIOS ROM file from disk.
+    pub fn load_bios_file(&mut self, path: impl AsRef<Path>) -> CoreResult<&BiosInfo> {
+        let bytes = std::fs::read(path)?;
+        self.load_bios_bytes(&bytes)
+    }
+
+    /// Loads a PS2 ELF32 binary from bytes into EE Main RAM and prepares CPU boot state.
+    pub fn load_elf_bytes(&mut self, data: &[u8]) -> CoreResult<&ElfImage> {
+        let elf = ElfImage::parse(data)?;
+        self.mem.reset_volatile();
+        self.dmac.reset();
+        self.hw.reset();
+        self.gs.reset();
+        self.scheduler.reset();
+        self.syscall_log.clear();
+        self.trace_ring.clear();
+        self.trace_cursor = 0;
+
+        elf.load_into_ram(data, &mut self.mem)?;
+        self.ee.reset_for_elf(elf.entry_point);
+        self.loaded_elf = Some(elf);
+        Ok(self.loaded_elf.as_ref().expect("just set"))
+    }
+
+    /// Loads a PS2 ELF32 binary from disk.
+    pub fn load_elf_file(&mut self, path: impl AsRef<Path>) -> CoreResult<&ElfImage> {
+        let bytes = std::fs::read(path)?;
+        self.load_elf_bytes(&bytes)
+    }
+
+    /// Loads a PS2 ISO9660 disc image from bytes (`SYSTEM.CNF` -> `BOOT2` ELF).
+    pub fn load_iso_bytes(&mut self, data: &[u8]) -> CoreResult<(&Iso9660Disc, String)> {
+        let disc = Iso9660Disc::parse(data)?;
+        let (boot_name, elf_bytes) = disc.extract_boot_elf(data)?;
+        self.load_elf_bytes(&elf_bytes)?;
+        self.loaded_iso = Some(disc);
+        Ok((self.loaded_iso.as_ref().expect("just set"), boot_name))
+    }
+
+    /// Loads a PS2 ISO9660 disc image from disk.
+    pub fn load_iso_file(&mut self, path: impl AsRef<Path>) -> CoreResult<(&Iso9660Disc, String)> {
+        let bytes = std::fs::read(path)?;
+        self.load_iso_bytes(&bytes)
+    }
+
+    /// Loads the built-in bare-metal PS2 R5900 demo ELF (zero external assets needed).
+    pub fn load_builtin_demo(&mut self) -> CoreResult<Vec<u8>> {
+        let bytes = build_builtin_demo_elf();
+        self.load_elf_bytes(&bytes)?;
+        Ok(bytes)
+    }
+
+    /// Resets hardware subsystems and PC to either the loaded ELF entry or BIOS reset vector.
+    pub fn reset(&mut self) {
+        self.dmac.reset();
+        self.hw.reset();
+        self.gs.reset();
+        self.scheduler.reset();
+        self.iop.reset();
+        self.vu0.reset();
+        self.vu1.reset();
+        self.vif0.reset();
+        self.vif1.reset();
+        self.spu2.reset();
+        self.sio2.reset();
+        self.syscall_log.clear();
+        self.trace_ring.clear();
+        self.trace_cursor = 0;
+        if let Some(elf) = &self.loaded_elf {
+            self.ee.reset_for_elf(elf.entry_point);
+        } else {
+            self.ee.reset_boot_state();
+        }
+    }
+
+    pub fn toggle_breakpoint(&mut self, addr: u32) -> bool {
+        let aligned = addr & !3;
+        if !self.breakpoints.remove(&aligned) {
+            self.breakpoints.insert(aligned);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn syscall_log(&self) -> &[SyscallEvent] {
+        &self.syscall_log
+    }
+
+    pub fn recent_trace(&self) -> &[TraceEntry] {
+        &self.trace_ring
+    }
+
+    /// Executes a single EE R5900 instruction and advances hardware timers & scheduler.
+    pub fn step(&mut self) -> StopReason {
+        if self.ee.halted {
+            return StopReason::Halted;
+        }
+
+        let pc = self.ee.pc;
+        if self.trace_enabled {
+            let entry = TraceEntry {
+                cycle: self.scheduler.cycle(),
+                pc,
+                opcode: self.mem.fetch_u32(pc),
+            };
+            if self.trace_ring.len() < TRACE_RING_CAP {
+                self.trace_ring.push(entry);
+            } else {
+                self.trace_ring[self.trace_cursor] = entry;
+                self.trace_cursor = (self.trace_cursor + 1) % TRACE_RING_CAP;
+            }
+        }
+
+        let cycles = self.ee.step(
+            &mut self.mem,
+            &mut self.dmac,
+            &mut self.hw,
+            &mut self.gs,
+            &mut self.vif0,
+            &mut self.vif1,
+            &mut self.vu0,
+            &mut self.vu1,
+        );
+
+        if let Some(ev) = self.ee.last_syscall.take() {
+            if self.syscall_log.len() >= MAX_SYSCALL_LOG {
+                self.syscall_log.remove(0);
+            }
+            self.syscall_log.push(ev);
+        }
+
+        self.hw.tick_timers(cycles as u32);
+        self.iop.sync_ee_cycles(
+            cycles,
+            &mut self.mem,
+            &mut self.hw.sif,
+            &mut self.spu2,
+            &mut self.sio2,
+        );
+        self.scheduler.advance(cycles);
+        self.process_due_events();
+
+        if self.ee.halted {
+            StopReason::Halted
+        } else {
+            StopReason::CycleBudgetReached
+        }
+    }
+
+    /// Runs up to `max_cycles` EE cycles, stopping early on breakpoint or halt.
+    pub fn run_cycles(&mut self, max_cycles: u64) -> StopReason {
+        let target_cycle = self.scheduler.cycle().saturating_add(max_cycles);
+        let has_bp = !self.breakpoints.is_empty();
+
+        while self.scheduler.cycle() < target_cycle {
+            if self.ee.halted {
+                return StopReason::Halted;
+            }
+            if has_bp && self.breakpoints.contains(&self.ee.pc) {
+                return StopReason::BreakpointHit(self.ee.pc);
+            }
+            self.step();
+        }
+        StopReason::CycleBudgetReached
+    }
+
+    /// Runs until the next VBlank frame completes (or hits a breakpoint / safety cap).
+    pub fn run_frame(&mut self) -> StopReason {
+        self.gs.clear_frame_capture();
+        let start_frame = self.gs.stats.frames_presented;
+        let has_bp = !self.breakpoints.is_empty();
+        // Keep per-frame step budget fast & responsive on software/interpreter mode
+        // while delivering genuine VBlank timing.
+        let mut steps = 0u64;
+        const MAX_STEPS_PER_FRAME: u64 = 50_000;
+
+        while self.gs.stats.frames_presented == start_frame && steps < MAX_STEPS_PER_FRAME {
+            if self.ee.halted {
+                return StopReason::Halted;
+            }
+            if has_bp && steps > 0 && self.breakpoints.contains(&self.ee.pc) {
+                return StopReason::BreakpointHit(self.ee.pc);
+            }
+
+            let cycles = self.ee.step(
+                &mut self.mem,
+                &mut self.dmac,
+                &mut self.hw,
+                &mut self.gs,
+                &mut self.vif0,
+                &mut self.vif1,
+                &mut self.vu0,
+                &mut self.vu1,
+            );
+            if let Some(ev) = self.ee.last_syscall.take() {
+                if self.syscall_log.len() >= MAX_SYSCALL_LOG {
+                    self.syscall_log.remove(0);
+                }
+                self.syscall_log.push(ev);
+            }
+
+            // Fast-forward idle VBlank polling loops: once frame draw setup finishes and
+            // CPU spins waiting for CSR.VSINT, hop directly to the next scheduled event
+            // (HBlank -> ... -> VBlankStart) so every hardware event fires in exact order.
+            let advance = if steps >= 512
+                && (steps & 31) == 0
+                && self.gs.stats.frames_presented == start_frame
+            {
+                self.scheduler
+                    .next_event_cycle()
+                    .saturating_sub(self.scheduler.cycle())
+                    .max(cycles)
+            } else {
+                cycles
+            };
+
+            self.hw.tick_timers(cycles as u32);
+            self.iop.sync_ee_cycles(
+                cycles,
+                &mut self.mem,
+                &mut self.hw.sif,
+                &mut self.spu2,
+                &mut self.sio2,
+            );
+            self.scheduler.advance(advance);
+            self.process_due_events();
+            steps += 1;
+        }
+
+        // Ensure a VBlank completes when stepping an interpreter frame cap
+        if self.gs.stats.frames_presented == start_frame {
+            self.gs.begin_vblank();
+            self.hw.intc.raise(Intc::IRQ_VBLANK_START);
+        }
+
+        StopReason::FrameComplete
+    }
+
+    fn process_due_events(&mut self) {
+        while let Some(ev) = self.scheduler.pop_due() {
+            match ev.kind {
+                EventKind::HBlank => {
+                    self.hw.tick_hblank();
+                    self.scheduler
+                        .schedule(CYCLES_PER_HBLANK, EventKind::HBlank);
+                }
+                EventKind::VBlankStart => {
+                    self.gs.begin_vblank();
+                    self.hw.intc.raise(Intc::IRQ_VBLANK_START);
+                    self.scheduler
+                        .schedule(CYCLES_PER_FRAME_NTSC, EventKind::VBlankStart);
+                }
+                EventKind::VBlankEnd => {
+                    self.hw.intc.raise(Intc::IRQ_VBLANK_END);
+                }
+                _ => {}
+            }
+        }
+    }
+}

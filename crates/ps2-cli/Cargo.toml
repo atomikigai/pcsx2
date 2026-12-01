@@ -1,0 +1,20 @@
+[package]
+name = "ps2-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ps2-cli"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+ps2-core.workspace = true
+ps2-gs.workspace = true
+ps2-jit.workspace = true
+ps2-re.workspace = true
+
+[lints]
+workspace = true

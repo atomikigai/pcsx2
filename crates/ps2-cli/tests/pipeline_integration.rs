@@ -1,0 +1,918 @@
+//! End-to-end integration tests verifying the full real PS2 hardware, JIT, GS,
+//! BIOS ROMDIR, and reverse-engineering/decompilation pipelines.
+
+#![forbid(unsafe_code)]
+
+use ps2_core::{BiosInfo, Ps2Machine};
+use ps2_gs::PrimKind;
+use ps2_jit::{BlockCache, HostCpuCaps};
+use ps2_re::AnalysisReport;
+
+#[test]
+fn full_pipeline_elf_ee_dmac_gif_gs_renders_animated_pixels() {
+    let mut machine = Ps2Machine::new();
+    machine
+        .load_builtin_demo()
+        .expect("built-in R5900 ELF must parse and load into EE RAM");
+
+    // Run 3 real frames through EE R5900 -> DMAC GIF Path 3 -> GIFtag -> Software GS
+    for _ in 0..3 {
+        machine.run_frame();
+    }
+
+    assert!(
+        machine.ee.insns_executed > 500,
+        "EE must execute real instructions"
+    );
+    assert!(
+        machine.syscall_log().iter().any(|s| s.name == "SetGsCrt"),
+        "SetGsCrt HLE syscall must be recorded"
+    );
+    assert!(
+        machine.syscall_log().iter().any(|s| s.name == "FlushCache"),
+        "FlushCache HLE syscall must be recorded"
+    );
+    assert!(
+        machine.dmac.total_transfers >= 3,
+        "DMAC GIF Path 3 transfers must execute"
+    );
+    assert!(
+        machine.gs.stats.draw_calls >= 9,
+        "backdrop + triangle + bar must draw each frame"
+    );
+    assert!(
+        machine
+            .gs
+            .captured_draw_calls()
+            .iter()
+            .any(|d| d.prim == PrimKind::Triangle && d.gouraud),
+        "RE frame inspector must capture Gouraud triangle draw call"
+    );
+
+    // Scan out live framebuffer and verify non-black, multi-color rasterized pixels
+    let mut rgba = Vec::new();
+    machine.gs.scanout_rgba(&mut rgba);
+    assert_eq!(rgba.len(), (320 * 224 * 4) as usize);
+
+    // Corner pixel (2, 2) should match backdrop navy (#0D1321)
+    let corner_idx = (2 * 320 + 2) * 4;
+    assert_eq!(&rgba[corner_idx..corner_idx + 4], &[0x0D, 0x13, 0x21, 0xFF]);
+
+    // Interior triangle pixel around (160, 150) should be distinctly colored (Gouraud blended)
+    let tri_idx = (150 * 320 + 160) * 4;
+    assert_ne!(
+        &rgba[tri_idx..tri_idx + 3],
+        &[0x0D, 0x13, 0x21],
+        "Gouraud RGB triangle interior must differ from backdrop"
+    );
+}
+
+#[test]
+fn re_engine_discovers_functions_xrefs_and_decompiles_hw_registers() {
+    let mut machine = Ps2Machine::new();
+    machine.load_builtin_demo().expect("load demo");
+    let elf = machine.loaded_elf.clone().expect("loaded elf");
+    let report = AnalysisReport::analyze_elf(&elf, &machine.mem);
+
+    let names: Vec<&str> = report.functions.iter().map(|f| f.name.as_str()).collect();
+    assert!(names.contains(&"_start"));
+    assert!(names.contains(&"init_gs"));
+    assert!(names.contains(&"render_frame"));
+    assert!(names.contains(&"submit_gif_dma"));
+    assert!(names.contains(&"wait_vblank"));
+
+    // Verify XREFs: `init_gs` must be called by `_start`
+    let init_fn = report
+        .functions
+        .iter()
+        .find(|f| f.name == "init_gs")
+        .unwrap();
+    assert!(
+        !init_fn.callers.is_empty(),
+        "XREF caller for init_gs must be populated"
+    );
+
+    // Verify C-like decompiler lifts hardware register names and EE syscalls
+    let init_c = report
+        .decompile_by_query("init_gs")
+        .expect("decompile init_gs");
+    assert!(
+        init_c.contains("ee_syscall_SetGsCrt"),
+        "decompiler must lift SetGsCrt:\n{init_c}"
+    );
+    assert!(
+        init_c.contains("GS_DISPFB1"),
+        "decompiler must name GS_DISPFB1:\n{init_c}"
+    );
+
+    let dma_c = report
+        .decompile_by_query("submit_gif_dma")
+        .expect("decompile submit_gif_dma");
+    assert!(
+        dma_c.contains("D2_CHCR_GIF"),
+        "decompiler must name D2_CHCR_GIF:\n{dma_c}"
+    );
+}
+
+#[test]
+fn micro_ir_jit_matches_reference_interpreter_state() {
+    let mut ref_machine = Ps2Machine::new();
+    ref_machine.load_builtin_demo().expect("load demo");
+
+    let mut jit_machine = Ps2Machine::new();
+    jit_machine.load_builtin_demo().expect("load demo");
+    let mut cache = BlockCache::new();
+
+    // Run the JIT block cache through initial setup (`_start` -> `init_gs` -> `render_frame`)
+    for _ in 0..8 {
+        cache.execute_block(&mut jit_machine);
+    }
+    assert!(cache.stats.blocks_compiled >= 3);
+    assert!(
+        cache.stats.total_fused_consts > 0,
+        "LUI+ORI pairs must be fused in Micro-IR"
+    );
+
+    // Step the reference interpreter until the exact same instruction count
+    let target_insns = jit_machine.ee.insns_executed;
+    while ref_machine.ee.insns_executed < target_insns {
+        ref_machine.step();
+    }
+
+    assert_eq!(jit_machine.ee.pc, ref_machine.ee.pc, "PC must match 1:1");
+    assert_eq!(
+        jit_machine.ee.gpr, ref_machine.ee.gpr,
+        "all 32 128-bit GPRs must match 1:1"
+    );
+    assert_eq!(
+        jit_machine.gs.stats.draw_calls, ref_machine.gs.stats.draw_calls,
+        "GS draw calls must match 1:1"
+    );
+
+    let caps = HostCpuCaps::detect();
+    assert!(caps.logical_cores >= 1);
+}
+
+#[test]
+fn bios_romdir_parser_decodes_synthetic_rom0_image() {
+    // Construct a minimal synthetic 64 KiB ROM0 image containing RESET + ROMDIR + ROMVER
+    let mut rom = vec![0u8; 64 * 1024];
+    let romdir_off = 0x1000usize;
+    let romver_bytes = b"0220AC20060210\0\0";
+
+    // Entry 0: RESET (size = 0x1000)
+    rom[romdir_off..romdir_off + 5].copy_from_slice(b"RESET");
+    rom[romdir_off + 12..romdir_off + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+
+    // Entry 1: ROMDIR (size = 0x40)
+    rom[romdir_off + 16..romdir_off + 22].copy_from_slice(b"ROMDIR");
+    rom[romdir_off + 28..romdir_off + 32].copy_from_slice(&0x40u32.to_le_bytes());
+
+    // Entry 2: ROMVER (size = 0x10, located at offset 0x1040)
+    rom[romdir_off + 32..romdir_off + 38].copy_from_slice(b"ROMVER");
+    rom[romdir_off + 44..romdir_off + 48].copy_from_slice(&0x10u32.to_le_bytes());
+
+    rom[0x1040..0x1050].copy_from_slice(romver_bytes);
+
+    let info = BiosInfo::parse(&rom).expect("synthetic ROMDIR must parse");
+    assert_eq!(info.version_str, "02.20");
+    assert_eq!(info.region, "USA (NTSC-U)");
+    assert_eq!(info.build_date, "2006-02-10");
+    assert_eq!(info.modules.len(), 3);
+}
+
+#[test]
+fn dual_cpu_ee_iop_tlb_and_sif_dma_handshake_works_end_to_end() {
+    use ps2_core::ee::cop0;
+
+    let mut machine = Ps2Machine::new();
+    machine.ee.reset_for_elf(0x0010_0000);
+    // 1. Install a 4 KiB TLB mapping via COP0 registers + TLBWI:
+    //    Virtual 0x4000_0000 -> Physical 0x0015_0000 (Valid=1, Dirty=1, Global=1)
+    let entry_lo0 = ((0x0015_0000u32 >> 12) << 6) | 0x7; // PFN | D | V | G
+    let entry_lo1 = ((0x0015_1000u32 >> 12) << 6) | 0x7;
+    machine.ee.cop0[cop0::INDEX] = 0;
+    machine.ee.cop0[cop0::PAGEMASK] = 0; // 4 KiB pages
+    machine.ee.cop0[cop0::ENTRYHI] = 0x4000_0000;
+    machine.ee.cop0[cop0::ENTRYLO0] = entry_lo0;
+    machine.ee.cop0[cop0::ENTRYLO1] = entry_lo1;
+
+    // Assemble tiny EE program at 0x0010_0000:
+    //   TLBWI;
+    //   write 0xCAFE_BABE to virtual 0x4000_0000 (must land in physical RAM 0x0015_0000);
+    //   fire EE SIF1 DMA (1 qword from 0x0015_0000 to SIF1 FIFO);
+    //   signal MSFLG = 0x1;
+    //   wait loop until SMFLG bit 0 is set by IOP, then pull SIF0 DMA into 0x0016_0000 and BREAK.
+    let ee_prog: [u32; 22] = [
+        0x4200_0002, // tlbwi
+        0x3C08_4000, // lui  $t0, 0x4000       ($t0 = 0x4000_0000 virtual!)
+        0x3C09_CAFE, // lui  $t1, 0xCAFE
+        0x3529_BABE, // ori  $t1, $t1, 0xBABE
+        0xAD09_0000, // sw   $t1, 0($t0)       (store via TLB!)
+        // Fire EE SIF1 DMA (0x1000_C400): MADR=0x0015_0000, QWC=1, CHCR=0x0101
+        0x3C0A_1000, // lui  $t2, 0x1000
+        0x354A_C400, // ori  $t2, $t2, 0xC400
+        0x3C0B_0015, // lui  $t3, 0x0015
+        0xAD4B_0010, // sw   $t3, 0x10($t2)    (D6_MADR)
+        0x240C_0001, // addiu $t4, $zero, 1
+        0xAD4C_0020, // sw   $t4, 0x20($t2)    (D6_QWC = 1)
+        0x240D_0101, // addiu $t5, $zero, 0x101
+        0xAD4D_0000, // sw   $t5, 0x00($t2)    (D6_CHCR.STR = 1 -> EE->IOP FIFO)
+        // Set MSFLG bit 0 (0x1000_F220)
+        0x3C0A_1000, // lui  $t2, 0x1000
+        0x354A_F200, // ori  $t2, $t2, 0xF200
+        0xAD4C_0020, // sw   $t4, 0x20($t2)    (MSFLG |= 1)
+        // Poll SMFLG (0x1000_F230) bit 0
+        0x8D4E_0030, // lw   $t6, 0x30($t2)    (loop pc = +0x40)
+        0x31CE_0001, // andi $t6, $t6, 1
+        0x11C0_FFFD, // beq  $t6, $zero, -3
+        0x0000_0000, // nop
+        // Pull SIF0 reply into 0x0016_0000 (done via DMAC SIF0) then BREAK
+        0x0000_000D, // break
+        0x0000_0000,
+    ];
+    for (i, &w) in ee_prog.iter().enumerate() {
+        let off = 0x0010_0000 + i * 4;
+        machine.mem.ram_mut()[off..off + 4].copy_from_slice(&w.to_le_bytes());
+    }
+
+    // 2. Load real R3000A program into IOP RAM @ 0x0001_0000:
+    //    Wait for MSFLG bit 0 (0x1D00_0020);
+    //    Pull 4 words from SIF1 FIFO into IOP RAM 0x0002_0000 via IOP DMA ch10 (0x1F80_1530);
+    //    Read word[0], add 1 (0xCAFE_BABF), store at IOP RAM 0x0003_0000;
+    //    Push 4 words back to EE via IOP DMA ch9 SIF0 (0x1F80_1520);
+    //    Set SMFLG bit 0 (0x1D00_0030) and BREAK!
+    let iop_prog: [u32; 28] = [
+        0x3C08_1D00, // lui  $t0, 0x1D00       (IOP SIF base)
+        0x8D09_0020, // lw   $t1, 0x20($t0)    (MSFLG)
+        0x3129_0001, // andi $t1, $t1, 1
+        0x1120_FFFD, // beq  $t1, $zero, -3
+        0x0000_0000, // nop
+        // IOP DMA ch10 SIF1 (0x1F80_1530): MADR=0x20000, BCR=4, CHCR=0x0100_0000
+        0x3C0A_1F80, // lui  $t2, 0x1F80
+        0x354A_1530, // ori  $t2, $t2, 0x1530
+        0x3C0B_0002, // lui  $t3, 0x0002
+        0xAD4B_0000, // sw   $t3, 0($t2)       (MADR)
+        0x240C_0004, // addiu $t4, $zero, 4
+        0xAD4C_0004, // sw   $t4, 4($t2)       (BCR = 4 words)
+        0x3C0D_0100, // lui  $t5, 0x0100       (CHCR start bit 24)
+        0xAD4D_0008, // sw   $t5, 8($t2)       (trigger SIF1 -> IOP RAM)
+        // Transform received payload: word[0] + 1 -> 0x0003_0000
+        0x8D6E_0000, // lw   $t6, 0($t3)       ($t6 = 0xCAFE_BABE)
+        0x25CE_0001, // addiu $t6, $t6, 1      ($t6 = 0xCAFE_BABF)
+        0x3C0F_0003, // lui  $t7, 0x0003
+        0xADEE_0000, // sw   $t6, 0($t7)
+        // IOP DMA ch9 SIF0 (0x1F80_1520): push 4 words from 0x0003_0000 to EE
+        0x3C0A_1F80, // lui  $t2, 0x1F80
+        0x354A_1520, // ori  $t2, $t2, 0x1520
+        0xAD4F_0000, // sw   $t7, 0($t2)       (MADR = 0x0003_0000)
+        0xAD4C_0004, // sw   $t4, 4($t2)       (BCR = 4 words)
+        0xAD4D_0008, // sw   $t5, 8($t2)       (trigger IOP RAM -> SIF0)
+        // Signal SMFLG bit 0
+        0x2410_0001, // addiu $s0, $zero, 1
+        0xAD10_0030, // sw   $s0, 0x30($t0)    (SMFLG |= 1)
+        0x0000_000D, // break
+        0x0000_0000,
+        0x0000_0000,
+        0x0000_0000,
+    ];
+    machine
+        .iop
+        .load_program(&mut machine.mem, 0x0001_0000, &iop_prog);
+
+    // 3. Run synchronized EE + IOP until EE breaks after receiving IOP's SMFLG handshake!
+    let reason = machine.run_cycles(2000);
+    assert_eq!(
+        reason,
+        ps2_core::StopReason::Halted,
+        "EE must finish after IOP handshake"
+    );
+    // EE runs 8x faster than IOP, so EE halts 1 IOP cycle before IOP executes its trailing BREAK.
+    machine.iop.step(
+        &mut machine.mem,
+        &mut machine.hw.sif,
+        &mut machine.spu2,
+        &mut machine.sio2,
+    );
+    assert!(machine.iop.halted, "IOP must finish SIF0 reply and halt");
+    assert!(
+        machine.ee.tlb.hits >= 1,
+        "EE TLB must have translated 0x4000_0000"
+    );
+
+    // Verify TLB write landed in physical RAM 0x0015_0000
+    let phys_word = u32::from_le_bytes(
+        machine.mem.ram()[0x0015_0000..0x0015_0004]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(phys_word, 0xCAFE_BABE);
+
+    // Verify IOP received 0xCAFE_BABE via SIF1, transformed it to 0xCAFE_BABF, and queued SIF0!
+    assert_eq!(machine.hw.sif.ee_to_iop_words, 4);
+    assert_eq!(machine.hw.sif.iop_to_ee_words, 4);
+    let reply_qw = machine.hw.sif.pop_sif0_qword().expect("SIF0 reply qword");
+    assert_eq!(reply_qw as u32, 0xCAFE_BABF);
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn native_x86_64_dynarec_with_fastmem_and_sse2_mmi_matches_interpreter_bit_for_bit() {
+    use ps2_jit::NativeJit;
+
+    // 1. Differential test on the full built-in PS2 ELF (ALU, 64-bit shifts, fastmem SD/SW/LD/LW,
+    //    MMIO GS writes, DMAC GIF Path 3 kick, and syscalls!)
+    let mut ref_m = Ps2Machine::new();
+    ref_m.load_builtin_demo().expect("load demo");
+
+    let mut jit_m = Ps2Machine::new();
+    jit_m.load_builtin_demo().expect("load demo");
+    let mut native = NativeJit::new(4 * 1024 * 1024).expect("mmap W^X code cache");
+
+    for _ in 0..10 {
+        native.execute_block(&mut jit_m);
+    }
+    assert!(native.stats.blocks_compiled >= 3);
+    assert!(native.stats.code_bytes_emitted > 200);
+    assert!(
+        native.stats.native_ops_emitted > 100,
+        "must emit native x86_64 ops"
+    );
+
+    let target_insns = jit_m.ee.insns_executed;
+    while ref_m.ee.insns_executed < target_insns {
+        ref_m.step();
+    }
+
+    assert_eq!(
+        jit_m.ee.pc, ref_m.ee.pc,
+        "native x86_64 JIT PC must match interpreter"
+    );
+    assert_eq!(
+        jit_m.ee.gpr, ref_m.ee.gpr,
+        "all 32 128-bit GPRs must match bit-for-bit"
+    );
+    assert_eq!(
+        jit_m.gs.stats.draw_calls, ref_m.gs.stats.draw_calls,
+        "GS draw calls must match 1:1"
+    );
+    assert_eq!(
+        &jit_m.mem.ram()[0x0012_0000..0x0012_0140],
+        &ref_m.mem.ram()[0x0012_0000..0x0012_0140],
+        "GIF packet buffer built via fastmem SD must match bit-for-bit"
+    );
+
+    // 2. Verify native SSE2 lowering for 128-bit EE `LQ`, `PADDW`, `PXOR`, `SQ`!
+    let mut ref_simd = Ps2Machine::new();
+    let mut jit_simd = Ps2Machine::new();
+    let vec_a: u128 = 0x0001_0002_0003_0004_0005_0006_0007_0008;
+    let vec_b: u128 = 0x1000_2000_3000_4000_5000_6000_7000_8000;
+    for m in [&mut ref_simd, &mut jit_simd] {
+        m.mem.ram_mut()[0x0020_0000..0x0020_0010].copy_from_slice(&vec_a.to_le_bytes());
+        m.mem.ram_mut()[0x0020_0010..0x0020_0020].copy_from_slice(&vec_b.to_le_bytes());
+        let simd_prog: [u32; 7] = [
+            0x3C08_0020,                                               // lui $t0, 0x0020
+            0x7909_0000, // lq  $t1, 0($t0)     (128-bit fastmem SSE2 load)
+            0x790A_0010, // lq  $t2, 16($t0)
+            (0x1C << 26) | (9 << 21) | (10 << 16) | (11 << 11) | 0x08, // paddw $t3, $t1, $t2
+            (0x1C << 26) | (11 << 21) | (10 << 16) | (12 << 11) | (0x13 << 6) | 0x09, // pxor  $t4, $t3, $t2
+            0x7D0C_0020, // sq  $t4, 32($t0)    (128-bit fastmem SSE2 store)
+            0x0000_000D, // break
+        ];
+        for (i, &w) in simd_prog.iter().enumerate() {
+            let off = 0x0010_0000 + i * 4;
+            m.mem.ram_mut()[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        m.ee.reset_for_elf(0x0010_0000);
+    }
+
+    let mut native2 = NativeJit::new(256 * 1024).expect("code cache");
+    native2.execute_block(&mut jit_simd);
+    while !ref_simd.ee.halted {
+        ref_simd.step();
+    }
+
+    assert!(jit_simd.ee.halted);
+    assert_eq!(
+        jit_simd.ee.gpr, ref_simd.ee.gpr,
+        "128-bit SSE2 MMI registers must match 1:1"
+    );
+    assert_eq!(
+        &jit_simd.mem.ram()[0x0020_0020..0x0020_0030],
+        &ref_simd.mem.ram()[0x0020_0020..0x0020_0030],
+        "128-bit SQ output must match 1:1"
+    );
+}
+
+#[test]
+fn gs_vram_swizzle_psmct32_and_psmct16_roundtrip_and_vulkan_gpu_frame_submit() {
+    use ps2_gs::{
+        VulkanGsRenderer, addr_psmct16, addr_psmct32, probe_vulkan, swizzle_psmct16,
+        swizzle_psmct32, unswizzle_psmct16, unswizzle_psmct32,
+    };
+
+    // 1. Verify PSMCT32 swizzle is bijective across a full 128x64 (2x2 pages) region
+    let mut vram = vec![0u8; 4 * 1024 * 1024];
+    let (w32, h32) = (128u32, 64u32);
+    let mut src32 = vec![0u8; (w32 * h32 * 4) as usize];
+    for y in 0..h32 {
+        for x in 0..w32 {
+            let idx = ((y * w32 + x) * 4) as usize;
+            src32[idx..idx + 4].copy_from_slice(&[x as u8, y as u8, (x ^ y) as u8, 0xFF]);
+        }
+    }
+    assert_ne!(
+        addr_psmct32(0, 2, 1, 0),
+        4 * 2,
+        "swizzle must follow GS block/column layout"
+    );
+    swizzle_psmct32(&mut vram, 0, 2, w32, h32, &src32);
+    let mut dst32 = vec![0u8; src32.len()];
+    unswizzle_psmct32(&vram, 0, 2, w32, h32, &mut dst32);
+    assert_eq!(
+        dst32, src32,
+        "PSMCT32 swizzle/unswizzle must round-trip losslessly"
+    );
+
+    // 2. Verify PSMCT16 swizzle round-trip across a full 128x128 (2x2 pages) region
+    vram.fill(0);
+    let (w16, h16) = (128u32, 128u32);
+    let mut src16 = vec![0u16; (w16 * h16) as usize];
+    for y in 0..h16 {
+        for x in 0..w16 {
+            src16[(y * w16 + x) as usize] = ((y as u16) << 8) | (x as u16);
+        }
+    }
+    assert!(
+        addr_psmct16(0, 2, 63, 63) < 8192,
+        "pixel (63,63) must stay within page 0"
+    );
+    swizzle_psmct16(&mut vram, 0, 2, w16, h16, &src16);
+    let mut dst16 = vec![0u16; src16.len()];
+    unswizzle_psmct16(&vram, 0, 2, w16, h16, &mut dst16);
+    assert_eq!(
+        dst16, src16,
+        "PSMCT16 swizzle/unswizzle must round-trip losslessly"
+    );
+
+    // 3. Submit a real rendered PS2 GS frame through native Vulkan (`ash`) VkImage and verify GPU readback!
+    let vk_info = probe_vulkan();
+    if vk_info.available {
+        let mut machine = Ps2Machine::new();
+        machine.load_builtin_demo().expect("load demo");
+        machine.run_frame();
+        let mut rgba = Vec::new();
+        machine.gs.scanout_rgba(&mut rgba);
+
+        let mut vk_gs = VulkanGsRenderer::new(machine.gs.fb_width, machine.gs.fb_height)
+            .expect("VulkanGsRenderer must initialize on available Vulkan GPU");
+        let mut gpu_readback = Vec::new();
+        vk_gs
+            .submit_frame(&rgba, Some(&mut gpu_readback))
+            .expect("GPU VkImage upload + readback must succeed");
+
+        assert_eq!(vk_gs.stats.frames_submitted, 1);
+        assert_eq!(
+            gpu_readback, rgba,
+            "Device-local GPU VkImage readback must match GS framebuffer bit-for-bit"
+        );
+
+        // 4. Hardware GPU Graphics Pipeline (`gs_prim.vert/frag.spv` + D32_SFLOAT Z-buffer):
+        //    Rasterize the exact same PS2 GS draw calls directly on the RTX 4060 GPU!
+        let mut gpu_rendered = Vec::new();
+        let tris = vk_gs
+            .render_draw_calls(machine.gs.captured_draw_calls(), Some(&mut gpu_rendered))
+            .expect("Vulkan hardware graphics pipeline must rasterize GS draw calls");
+        assert!(
+            tris >= 5,
+            "backdrop (2 tris) + Gouraud triangle (1) + bar (2) = 5+ GPU tris"
+        );
+        assert_eq!(gpu_rendered.len(), rgba.len());
+
+        // Verify GPU-rasterized backdrop corner (#0D1321) matches Software GS
+        let corner = (2 * 320 + 2) * 4;
+        assert_eq!(
+            &gpu_rendered[corner..corner + 4],
+            &[0x0D, 0x13, 0x21, 0xFF],
+            "GPU-rendered backdrop pixel must match #0D1321"
+        );
+        // Verify GPU-rasterized Gouraud triangle interior (160, 150) closely matches Software GS
+        let tri_px = (150 * 320 + 160) * 4;
+        for ch in 0..3 {
+            let diff = (gpu_rendered[tri_px + ch] as i32 - rgba[tri_px + ch] as i32).abs();
+            assert!(
+                diff <= 6,
+                "GPU Gouraud channel {ch} diverged from Software GS: gpu={} sw={}",
+                gpu_rendered[tri_px + ch],
+                rgba[tri_px + ch]
+            );
+        }
+    }
+}
+
+#[test]
+fn vif1_vu1_vliw_3d_transform_xgkick_to_gs_and_iso9660_boot_work_end_to_end() {
+    use ps2_core::{build_builtin_demo_elf, build_synthetic_ps2_iso};
+    use ps2_gs::{GifFormat, GifTag, PrimKind};
+
+    // 1. Test real ISO9660 disc boot: synthesize ISO -> SYSTEM.CNF -> extract SLUS_999.99 ELF -> run frame!
+    let demo_elf = build_builtin_demo_elf();
+    let iso_bytes = build_synthetic_ps2_iso("PCSX2RS_TEST_DISC", &demo_elf);
+    let mut iso_machine = Ps2Machine::new();
+    let (disc, boot_name) = iso_machine
+        .load_iso_bytes(&iso_bytes)
+        .expect("ISO9660 disc must parse and boot BOOT2 ELF");
+    assert_eq!(disc.volume_id, "PCSX2RS_TEST_DISC");
+    assert_eq!(boot_name, "SLUS_999.99");
+    iso_machine.run_frame();
+    assert!(
+        iso_machine.gs.stats.draw_calls >= 3,
+        "ISO-booted ELF must draw GS frames"
+    );
+
+    // 2. Test full PS2 3D Path 1 pipeline:
+    //    EE VIF1 DMA -> MPG (upload VU1 VLIW microcode) -> UNPACK V4-32 (upload 4x4 matrix,
+    //    3D vertex, and GIFtag packet into VU1 Data RAM) -> MSCAL (execute VU1 VLIW matrix
+    //    transform + XGKICK) -> GS renders the VU1-transformed primitive!
+    let mut m = Ps2Machine::new();
+
+    // Build a VIF1 packet stream at EE RAM 0x0018_0000:
+    let mut vif_words: Vec<u32> = Vec::new();
+
+    // (a) UNPACK V4-32 (cmd=0x6C, num=10 qwords, dest=0) into VU1 Data RAM[0..10]:
+    //   qw 0..3: 4x4 transform matrix (scales X,Y by 2.0 and translates by (100, 50, 0))
+    //   qw 4:    input 3D vertex (10.0, 20.0, 5.0, 1.0) -> expected transformed = (120.0, 90.0, 5.0, 1.0)
+    //   qw 5:    GIFtag(nloop=3, eop=true, PACKED, nreg=1, A+D) for a GS Sprite at qw 5..9
+    //   qw 6:    PRIM = SPRITE (6)
+    //   qw 7:    RGBAQ = bright cyan (#00E5FF)
+    //   qw 8:    XYZ2 v0 = (20<<4, 20<<4)
+    //   qw 9:    XYZ2 v1 = (120<<4, 90<<4)
+    vif_words.push((0x6C << 24) | (10 << 16)); // UNPACK V4-32, 10 qwords @ VU1 addr 0
+
+    let push_vec4 = |v: &mut Vec<u32>, f: [f32; 4]| {
+        for lane in f {
+            v.push(lane.to_bits());
+        }
+    };
+    let push_qw = |v: &mut Vec<u32>, qw: u128| {
+        let b = qw.to_le_bytes();
+        for c in b.as_chunks::<4>().0 {
+            v.push(u32::from_le_bytes(*c));
+        }
+    };
+    // 4x4 column-major matrix
+    push_vec4(&mut vif_words, [2.0, 0.0, 0.0, 0.0]); // col 0 (qw 0)
+    push_vec4(&mut vif_words, [0.0, 2.0, 0.0, 0.0]); // col 1 (qw 1)
+    push_vec4(&mut vif_words, [0.0, 0.0, 1.0, 0.0]); // col 2 (qw 2)
+    push_vec4(&mut vif_words, [100.0, 50.0, 0.0, 1.0]); // col 3 translation (qw 3)
+    push_vec4(&mut vif_words, [10.0, 20.0, 5.0, 1.0]); // input vertex (qw 4)
+
+    let tag = GifTag {
+        nloop: 4,
+        eop: true,
+        pre: false,
+        prim: 0,
+        format: GifFormat::Packed,
+        nreg: 1,
+        regs: 0xE,
+    }
+    .encode();
+    push_qw(&mut vif_words, tag); // qw 5
+    push_qw(&mut vif_words, 6u128); // qw 6: PRIM = SPRITE (reg 0x00)
+    push_qw(&mut vif_words, 0x80FF_E500u128 | ((0x01u128) << 64)); // qw 7: RGBAQ
+    let v0 = (20u128 * 16) | ((20u128 * 16) << 16);
+    let v1 = (120u128 * 16) | ((90u128 * 16) << 16);
+    push_qw(&mut vif_words, v0 | ((0x05u128) << 64)); // qw 8: XYZ2 v0
+    push_qw(&mut vif_words, v1 | ((0x05u128) << 64)); // qw 9: XYZ2 v1
+
+    // (b) MPG (cmd=0x4A, num=10 VLIW insns, addr=0): upload real VU1 microprogram!
+    //   Loads matrix cols into vf1..vf4, vertex into vf5, computes:
+    //     MULAx ACC, vf1, vf5.x
+    //     MADDAy ACC, vf2, vf5.y
+    //     MADDAz ACC, vf3, vf5.z
+    //     MADDw vf6, vf4, vf5.w
+    //   Stores transformed vf6 into VU1 Data RAM[10], sets vi1=5, and executes XGKICK vi1!
+    let vu_nop_upper: u32 = 0x0000_02FF; // special2 NOP
+    let vu_nop_lower: u32 = 0x8000_033C;
+    let vu_lq = |ft: u32, imm: u32| -> u32 { (0xF << 21) | (ft << 16) | (imm & 0x7FF) };
+    let vu_sq =
+        |fs: u32, imm: u32| -> u32 { (0x01 << 25) | (0xF << 21) | (fs << 11) | (imm & 0x7FF) };
+    let vu_mula_bc = |fs: u32, ft: u32, bc: u32| -> u32 {
+        let sub = 0x18 + bc;
+        (0xF << 21) | (ft << 16) | (fs << 11) | ((sub >> 2) << 6) | 0x3C | (sub & 3)
+    };
+    let vu_madda_bc = |fs: u32, ft: u32, bc: u32| -> u32 {
+        let sub = 0x08 + bc;
+        (0xF << 21) | (ft << 16) | (fs << 11) | ((sub >> 2) << 6) | 0x3C | (sub & 3)
+    };
+    let vu_madd_bc = |fd: u32, fs: u32, ft: u32, bc: u32| -> u32 {
+        (0xF << 21) | (ft << 16) | (fs << 11) | (fd << 6) | (0x08 + bc)
+    };
+    let vu_iaddiu = |it: u32, imm: u32| -> u32 { (0x08 << 25) | (it << 16) | (imm & 0x7FF) };
+    let vu_xgkick = |is: u32| -> u32 {
+        let sub = 0x6Cu32;
+        (0x40 << 25) | (is << 11) | ((sub >> 2) << 6) | 0x3C | (sub & 3)
+    };
+
+    let micro: [(u32, u32); 10] = [
+        (vu_lq(1, 0), vu_nop_upper),
+        (vu_lq(2, 1), vu_nop_upper),
+        (vu_lq(3, 2), vu_nop_upper),
+        (vu_lq(4, 3), vu_nop_upper),
+        (vu_lq(5, 4), vu_nop_upper),
+        (vu_iaddiu(1, 5), vu_mula_bc(1, 5, 0)), // vi1 = 5 | MULAx ACC, vf1, vf5.x
+        (vu_nop_lower, vu_madda_bc(2, 5, 1)),   // MADDAy ACC, vf2, vf5.y
+        (vu_nop_lower, vu_madda_bc(3, 5, 2)),   // MADDAz ACC, vf3, vf5.z
+        (vu_xgkick(1), vu_madd_bc(6, 4, 5, 3) | (1 << 30)), // XGKICK vi1 | MADDw[E] vf6, vf4, vf5.w
+        (vu_sq(6, 10), vu_nop_upper),           // delay slot: SQ vf6, 10(vi0)
+    ];
+
+    vif_words.push((0x4A << 24) | ((micro.len() as u32) << 16)); // MPG @ 0
+    for (lo, hi) in micro {
+        vif_words.push(lo);
+        vif_words.push(hi);
+    }
+
+    // (c) MSCAL 0 (cmd=0x14, imm=0): launch VU1 microprogram!
+    vif_words.push(0x14 << 24);
+    while !vif_words.len().is_multiple_of(4) {
+        vif_words.push(0); // pad to 128-bit qword boundary with VIF NOPs
+    }
+
+    // Write VIF1 stream into EE Main RAM at 0x0018_0000 and kick DMAC VIF1 Normal DMA via EE!
+    let base = 0x0018_0000usize;
+    for (i, &w) in vif_words.iter().enumerate() {
+        m.mem.ram_mut()[base + i * 4..base + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let qwc = (vif_words.len() / 4) as u32;
+    let ee_kick: [u32; 9] = [
+        0x3C08_1000,       // lui $t0, 0x1000
+        0x3508_9000,       // ori $t0, $t0, 0x9000 (D1_CHCR_VIF1)
+        0x3C09_0018,       // lui $t1, 0x0018      (MADR = 0x0018_0000)
+        0xAD09_0010,       // sw  $t1, 0x10($t0)
+        0x240A_0000 | qwc, // addiu $t2, $zero, qwc
+        0xAD0A_0020,       // sw  $t2, 0x20($t0)
+        0x240B_0101,       // addiu $t3, $zero, 0x0101 (DIR=1, STR=1)
+        0xAD0B_0000,       // sw  $t3, 0x00($t0)   (fire VIF1 DMA!)
+        0x0000_000D,       // break
+    ];
+    for (i, &w) in ee_kick.iter().enumerate() {
+        let off = 0x0010_0000 + i * 4;
+        m.mem.ram_mut()[off..off + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    m.ee.reset_for_elf(0x0010_0000);
+    m.run_cycles(64);
+
+    assert!(m.ee.halted);
+    assert_eq!(
+        m.vif1.mscal_launches, 1,
+        "VIF1 must have launched VU1 via MSCAL"
+    );
+    assert_eq!(
+        m.vu1.xgkick_count, 1,
+        "VU1 must have kicked Path 1 GIF packet via XGKICK"
+    );
+    // Verify 4x4 matrix * (10, 20, 5, 1) == (120, 90, 5, 1) stored at VU1 Data RAM[10]!
+    let transformed = m.vu1.read_data_vec4(10);
+    assert_eq!(transformed, [120.0, 90.0, 5.0, 1.0]);
+    // Verify GS rasterized the XGKICK sprite directly into VRAM!
+    assert_eq!(m.gs.stats.draw_calls, 1);
+    assert_eq!(m.gs.captured_draw_calls()[0].prim, PrimKind::Sprite);
+    assert_eq!(m.gs.captured_draw_calls()[0].pixels_written, 100 * 70);
+}
+
+#[test]
+fn spu2_adpcm_decode_mix_and_sio2_dualshock2_spi_poll_via_iop() {
+    use ps2_core::{encode_adpcm_block, pad_button};
+
+    let mut m = Ps2Machine::new();
+
+    // 1. Encode a real 28-sample triangle wave into a 16-byte Sony ADPCM block (looping)
+    //    and load it into SPU2 Sound RAM @ 0x2000.
+    let mut wave = [0i16; 28];
+    for (i, sample) in wave.iter_mut().enumerate() {
+        *sample = ((i as i16 - 14) * 1400).clamp(-20_000, 20_000);
+    }
+    let adpcm = encode_adpcm_block(&wave, 0x07); // LOOP_START | LOOP_REPEAT | LOOP_END
+    m.spu2.ram_mut()[0x2000..0x2010].copy_from_slice(&adpcm);
+
+    // Press CROSS + START on DualShock 2 port 0!
+    m.sio2.pad0.set_button(pad_button::CROSS, true);
+    m.sio2.pad0.set_button(pad_button::START, true);
+
+    // 2. Run a real IOP R3000A program that:
+    //    - Sets SPU2 Core 0 Voice 0 start addr = 0x2000 (0x1000 halfwords), pitch = 0x1000, keys on KON0
+    //    - Sends a real 9-byte DualShock 2 `0x42` Read Data SPI packet through SIO2 (0x1F80_8200)
+    //    - Reads back the 9-byte DualShock 2 reply from SIO2 FIFO_OUT into IOP RAM 0x0004_0000!
+    let iop_prog: [u32; 36] = [
+        // SPU2 Core 0 base = 0x1F90_0000
+        0x3C08_1F90, // lui  $t0, 0x1F90
+        0x2409_1000, // addiu $t1, $zero, 0x1000  (pitch = 1.0x = 48 kHz; also start_addr_lo = 0x1000 halfwords = 0x2000 B)
+        0xA509_0004, // sh   $t1, 0x0004($t0)     (V0 pitch)
+        0xA500_01C0, // sh   $zero, 0x01C0($t0)   (V0 SSAH = 0)
+        0xA509_01C2, // sh   $t1, 0x01C2($t0)     (V0 SSAL = 0x1000 -> byte 0x2000)
+        0x240A_0001, // addiu $t2, $zero, 1
+        0xA50A_01A0, // sh   $t2, 0x01A0($t0)     (KON0 bit 0 -> key on voice 0!)
+        // SIO2 base = 0x1F80_8200
+        0x3C0B_1F80, // lui  $t3, 0x1F80
+        0x356B_8200, // ori  $t3, $t3, 0x8200
+        // SEND3[0] = port 0, len = 9 bytes -> (9 << 8) = 0x0900
+        0x240C_0900, // addiu $t4, $zero, 0x0900
+        0xAD6C_0000, // sw   $t4, 0x00($t3)       (SEND3[0])
+        0xAD60_0004, // sw   $zero, 0x04($t3)     (SEND3[1] = 0 terminator)
+        // Push 9-byte DualShock 2 poll packet: [0x01, 0x42, 0, 0, 0, 0, 0, 0, 0]
+        0x240D_0001, // addiu $t5, $zero, 0x01
+        0xA16D_0060, // sb   $t5, 0x60($t3)       (FIFO_IN = 0x01)
+        0x240D_0042, // addiu $t5, $zero, 0x42
+        0xA16D_0060, // sb   $t5, 0x60($t3)       (FIFO_IN = 0x42 Read Data)
+        0xA160_0060, // sb   $zero, 0x60($t3)
+        0xA160_0060, // sb   $zero, 0x60($t3)
+        0xA160_0060, // sb   $zero, 0x60($t3)
+        0xA160_0060, // sb   $zero, 0x60($t3)
+        0xA160_0060, // sb   $zero, 0x60($t3)
+        0xA160_0060, // sb   $zero, 0x60($t3)
+        0xA160_0060, // sb   $zero, 0x60($t3)
+        // Start SIO2 transfer (CTRL = 1)
+        0xAD6A_0068, // sw   $t2, 0x68($t3)
+        // Read 5 reply bytes into IOP RAM 0x0004_0000
+        0x3C0E_0004, // lui  $t6, 0x0004
+        0x916F_0064, // lbu  $t7, 0x64($t3)       (byte 0: 0xFF)
+        0xA1CF_0000, // sb   $t7, 0($t6)
+        0x916F_0064, // lbu  $t7, 0x64($t3)       (byte 1: 0x73 analog ID)
+        0xA1CF_0001, // sb   $t7, 1($t6)
+        0x916F_0064, // lbu  $t7, 0x64($t3)       (byte 2: 0x5A ACK)
+        0xA1CF_0002, // sb   $t7, 2($t6)
+        0x916F_0064, // lbu  $t7, 0x64($t3)       (byte 3: buttons lo)
+        0xA1CF_0003, // sb   $t7, 3($t6)
+        0x916F_0064, // lbu  $t7, 0x64($t3)       (byte 4: buttons hi)
+        0xA1CF_0004, // sb   $t7, 4($t6)
+        0x0000_000D, // break
+    ];
+    m.iop.load_program(&mut m.mem, 0x0001_0000, &iop_prog);
+    while !m.iop.halted {
+        m.iop
+            .step(&mut m.mem, &mut m.hw.sif, &mut m.spu2, &mut m.sio2);
+    }
+
+    // Verify SPU2 Voice 0 keyed on and produces non-silent stereo 48 kHz PCM audio!
+    assert_eq!(m.spu2.active_voice_count(), 1);
+    let pcm = m.spu2.mix_samples(64);
+    assert_eq!(pcm.len(), 64);
+    assert!(
+        m.spu2.last_peak_level > 1000,
+        "SPU2 must output real ADPCM audio"
+    );
+
+    // Verify DualShock 2 SPI reply captured by IOP matches analog ID + pressed buttons!
+    let reply = &m.mem.iop_ram()[0x0004_0000..0x0004_0005];
+    assert_eq!(reply[1], 0x73, "DualShock 2 Analog mode ID");
+    assert_eq!(reply[2], 0x5A, "DualShock 2 ACK byte");
+    let buttons = u16::from_le_bytes([reply[3], reply[4]]);
+    assert_eq!(buttons, !(pad_button::CROSS | pad_button::START));
+}
+
+#[test]
+fn vulkan_textured_psmt8_clut_and_alpha_blending_renders_on_rtx_gpu() {
+    use ps2_gs::{GsState, VulkanGsRenderer, probe_vulkan, software::reg as gs_reg};
+
+    if !probe_vulkan().available {
+        return;
+    }
+
+    let mut gs = GsState::new();
+    // 1. Place texture & CLUT in GS VRAM above the 320x224 framebuffer (0x00000..0x46000):
+    //    TBP0 = 2048 (0x80000) and CBP = 2112 (0x84000), matching real PS2 VRAM layout!
+    //    palette[1] = bright emerald (#10E880, alpha 0xFF)
+    let tbp0 = 2048u64;
+    let cbp = 2112u64;
+    let tbp_bytes = (tbp0 as usize) * 256;
+    let cbp_bytes = (cbp as usize) * 256;
+    gs.vram_mut()[cbp_bytes + 4..cbp_bytes + 8].copy_from_slice(&[0x10, 0xE8, 0x80, 0xFF]);
+    // Fill 8x8 texels (stride 64 bytes because TBW=1 -> 64 px) with palette index 1
+    for y in 0..8 {
+        for x in 0..8 {
+            gs.vram_mut()[tbp_bytes + y * 64 + x] = 1;
+        }
+    }
+
+    // 2. Program TEX0_1: TBP0=2048, TBW=1, PSM=0x13 (PSMT8), TW=3 (8px), TH=3 (8px), CBP=2112
+    let tex0 = tbp0 | (1u64 << 14) | (0x13u64 << 20) | (3u64 << 26) | (3u64 << 30) | (cbp << 37);
+    gs.write_internal_reg(gs_reg::TEX0_1, tex0);
+
+    // Draw 1: Solid dark blue backdrop (320x224)
+    gs.write_internal_reg(gs_reg::PRIM, 6); // SPRITE
+    gs.write_internal_reg(gs_reg::RGBAQ, 0x80C0_2010); // R=0x10, G=0x20, B=0xC0
+    gs.write_internal_reg(gs_reg::XYZ2, 0);
+    gs.write_internal_reg(gs_reg::XYZ2, (320 * 16) | ((224 * 16) << 16));
+
+    // Draw 2: Textured PSMT8+CLUT sprite (40..140, 40..140) with white modulation (#FFFFFF)
+    gs.write_internal_reg(gs_reg::PRIM, 6 | (1 << 4)); // SPRITE | TME
+    gs.write_internal_reg(gs_reg::RGBAQ, 0x80FF_FFFF);
+    gs.write_internal_reg(gs_reg::UV, 0);
+    gs.write_internal_reg(gs_reg::XYZ2, (40 * 16) | ((40 * 16) << 16));
+    gs.write_internal_reg(gs_reg::UV, (8 * 16) | ((8 * 16) << 16));
+    gs.write_internal_reg(gs_reg::XYZ2, (140 * 16) | ((140 * 16) << 16));
+
+    // Draw 3: 50% alpha-blended red quad (180..260, 40..140) over blue backdrop (alpha = 0x40 -> 0.5)
+    gs.write_internal_reg(gs_reg::PRIM, 6 | (1 << 6)); // SPRITE | ABE
+    gs.write_internal_reg(gs_reg::RGBAQ, 0x4000_00FF); // R=255, G=0, B=0, A=0x40 (50%)
+    gs.write_internal_reg(gs_reg::XYZ2, (180 * 16) | ((40 * 16) << 16));
+    gs.write_internal_reg(gs_reg::XYZ2, (260 * 16) | ((140 * 16) << 16));
+
+    // 3. Render on real Vulkan RTX 4060 GPU pipeline!
+    let mut vk = VulkanGsRenderer::new(320, 224).expect("VulkanGsRenderer init");
+    let mut gpu_rgba = Vec::new();
+    let tris = vk
+        .render_scene(&gs, Some(&mut gpu_rgba))
+        .expect("Vulkan textured+blended render_scene");
+    assert_eq!(tris, 6);
+    assert!(
+        vk.stats.texture_uploads >= 2,
+        "must upload decoded PSMT8+CLUT texture to GPU"
+    );
+
+    // Verify textured sprite pixel (90, 90) sampled the CLUT emerald color (#10E880)
+    let tex_px = (90 * 320 + 90) * 4;
+    assert_eq!(&gpu_rgba[tex_px..tex_px + 3], &[0x10, 0xE8, 0x80]);
+
+    // Verify 50% alpha-blended red over blue pixel (220, 90): R≈135, B≈96
+    let blend_px = (90 * 320 + 220) * 4;
+    assert!(
+        gpu_rgba[blend_px] > 110 && gpu_rgba[blend_px + 2] > 70,
+        "alpha blend must combine red + blue: got {:?}",
+        &gpu_rgba[blend_px..blend_px + 4]
+    );
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn vu_avx2_fma_cross_block_chaining_and_structured_decompiler_work() {
+    use ps2_jit::{NativeJit, transform_vertices_fast, transform_vertices_scalar};
+
+    // 1. VU AVX2+FMA 4x4 matrix * 4096 vertices must match scalar within f32 FMA tolerance
+    let mat = [
+        [1.5, 0.25, -0.5, 0.0],
+        [-0.25, 2.0, 0.125, 0.0],
+        [0.5, -0.125, 0.75, 0.0],
+        [100.0, 50.0, 10.0, 1.0],
+    ];
+    let in_v: Vec<[f32; 4]> = (0..4096)
+        .map(|i| [i as f32 * 0.1, -(i as f32) * 0.05, 2.0, 1.0])
+        .collect();
+    let mut out_scalar = vec![[0.0f32; 4]; 4096];
+    let mut out_simd = vec![[0.0f32; 4]; 4096];
+    transform_vertices_scalar(&mat, &in_v, &mut out_scalar);
+    let _backend = transform_vertices_fast(&mat, &in_v, &mut out_simd);
+    for (s, v) in out_scalar.iter().zip(out_simd.iter()) {
+        for lane in 0..4 {
+            assert!((s[lane] - v[lane]).abs() < 1e-3);
+        }
+    }
+
+    // 2. Cross-Block Native x86_64 Chaining between two distinct blocks A (0x100000) <-> B (0x100040)!
+    let mut ref_m = Ps2Machine::new();
+    let mut jit_m = Ps2Machine::new();
+    for m in [&mut ref_m, &mut jit_m] {
+        // Block A @ 0x0010_0000: addiu $t0, $t0, 3; j 0x0010_0040; nop
+        let blk_a: [u32; 3] = [0x2508_0003, 0x0804_0010, 0x0000_0000];
+        // Block B @ 0x0010_0040: addiu $t0, $t0, 5; j 0x0010_0000; nop
+        let blk_b: [u32; 3] = [0x2508_0005, 0x0804_0000, 0x0000_0000];
+        for (i, &w) in blk_a.iter().enumerate() {
+            m.mem.ram_mut()[0x0010_0000 + i * 4..0x0010_0004 + i * 4]
+                .copy_from_slice(&w.to_le_bytes());
+        }
+        for (i, &w) in blk_b.iter().enumerate() {
+            m.mem.ram_mut()[0x0010_0040 + i * 4..0x0010_0044 + i * 4]
+                .copy_from_slice(&w.to_le_bytes());
+        }
+        m.ee.reset_for_elf(0x0010_0000);
+    }
+
+    let mut nj = NativeJit::new(256 * 1024).expect("code cache");
+    nj.execute_budget(&mut jit_m, 600);
+    assert!(
+        nj.stats.cross_block_chains >= 1,
+        "Block B must directly chain into already-compiled Block A in W^X code cache"
+    );
+    while ref_m.ee.insns_executed < jit_m.ee.insns_executed {
+        ref_m.step();
+    }
+    assert_eq!(jit_m.ee.pc, ref_m.ee.pc);
+    assert_eq!(
+        jit_m.ee.gpr[8], ref_m.ee.gpr[8],
+        "cross-block chained sum must match 1:1"
+    );
+
+    // 3. Verify structured `do { ... } while (...)` decompilation on `wait_vblank`!
+    let mut demo = Ps2Machine::new();
+    demo.load_builtin_demo().expect("load demo");
+    let elf = demo.loaded_elf.clone().expect("elf");
+    let report = AnalysisReport::analyze_elf(&elf, &demo.mem);
+    let vblank_c = report
+        .decompile_by_query("wait_vblank")
+        .expect("decompile wait_vblank");
+    assert!(
+        vblank_c.contains("do {") && vblank_c.contains("} while (t0 == zero);"),
+        "decompiler must reconstruct structured do/while loop:\n{vblank_c}"
+    );
+}

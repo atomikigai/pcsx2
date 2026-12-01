@@ -1,0 +1,424 @@
+//! PlayStation 2 SPU2 Audio Processor: 2 cores × 24 voices (48 hardware voices),
+//! 2 MiB Sound RAM, exact Sony 4-bit ADPCM decoder, and 48 kHz stereo PCM mixer.
+
+#![forbid(unsafe_code)]
+
+/// SPU2 Sound RAM capacity: 2 MiB (1,048,576 × 16-bit halfwords).
+pub const SPU2_RAM_SIZE: usize = 2 * 1024 * 1024;
+pub const SPU2_SAMPLE_RATE_HZ: u32 = 48_000;
+pub const VOICES_PER_CORE: usize = 24;
+
+/// Official Sony PS1/PS2 ADPCM IIR prediction filter coefficients (6-bit fixed-point).
+const ADPCM_FILTER_POS: [i32; 5] = [0, 60, 115, 98, 122];
+const ADPCM_FILTER_NEG: [i32; 5] = [0, 0, -52, -55, -60];
+
+/// Decodes one 16-byte Sony ADPCM block into 28 signed 16-bit PCM samples.
+/// Returns `(samples, loop_flags)` and updates `(prev1, prev2)` filter history.
+pub fn decode_adpcm_block(
+    ram: &[u8],
+    byte_addr: usize,
+    prev1: &mut i32,
+    prev2: &mut i32,
+) -> ([i16; 28], u8) {
+    let base = byte_addr & (SPU2_RAM_SIZE - 16);
+    let hdr0 = ram[base];
+    let flags = ram[base + 1];
+
+    let shift = (hdr0 & 0x0F).min(12) as u32;
+    let filter = ((hdr0 >> 4) as usize).min(4);
+    let f0 = ADPCM_FILTER_POS[filter];
+    let f1 = ADPCM_FILTER_NEG[filter];
+
+    let mut out = [0i16; 28];
+    let mut s1 = *prev1;
+    let mut s2 = *prev2;
+
+    for i in 0..14 {
+        let byte = ram[base + 2 + i];
+        let nibbles = [byte & 0x0F, (byte >> 4) & 0x0F];
+        for (j, nib) in nibbles.into_iter().enumerate() {
+            // Sign-extend 4-bit nibble into top of i16, then arithmetic-shift right by `shift`.
+            let raw = (((nib as i16) << 12) as i32) >> shift;
+            let pred = (s1 * f0 + s2 * f1 + 32) >> 6;
+            let sample = (raw + pred).clamp(i16::MIN as i32, i16::MAX as i32);
+            out[i * 2 + j] = sample as i16;
+            s2 = s1;
+            s1 = sample;
+        }
+    }
+
+    *prev1 = s1;
+    *prev2 = s2;
+    (out, flags)
+}
+
+/// Encodes 28 PCM samples into a valid 16-byte Sony ADPCM block (filter 0, auto shift)
+/// for deterministic integration tests and tooling.
+pub fn encode_adpcm_block(samples: &[i16; 28], flags: u8) -> [u8; 16] {
+    let max_abs = samples.iter().map(|&s| (s as i32).abs()).max().unwrap_or(0);
+    // Find minimal shift (0..=12) so every sample fits in signed 4-bit (-8..=7)
+    let mut shift = 12u32;
+    for s in 0..=12u32 {
+        let step = 1i32 << (12 - s);
+        if max_abs <= 7 * step {
+            shift = s;
+            break;
+        }
+    }
+    let mut block = [0u8; 16];
+    block[0] = shift as u8; // filter 0
+    block[1] = flags;
+    let inv_shift = 12 - shift;
+    for i in 0..14 {
+        let q0 = ((samples[i * 2] as i32) >> inv_shift).clamp(-8, 7) as u8 & 0x0F;
+        let q1 = ((samples[i * 2 + 1] as i32) >> inv_shift).clamp(-8, 7) as u8 & 0x0F;
+        block[2 + i] = q0 | (q1 << 4);
+    }
+    block
+}
+
+/// Single SPU2 hardware voice.
+#[derive(Debug, Clone)]
+pub struct Spu2Voice {
+    pub vol_l: i16,
+    pub vol_r: i16,
+    /// 4.12 fixed-point pitch (`0x1000` == 48 kHz 1:1 playback).
+    pub pitch: u16,
+    pub start_addr: u32,
+    pub loop_addr: u32,
+    pub cur_addr: u32,
+    pub adsr1: u16,
+    pub adsr2: u16,
+    pub active: bool,
+
+    decoded: [i16; 28],
+    block_flags: u8,
+    phase: u32,
+    prev1: i32,
+    prev2: i32,
+}
+
+impl Default for Spu2Voice {
+    fn default() -> Self {
+        Self {
+            vol_l: 0x3FFF,
+            vol_r: 0x3FFF,
+            pitch: 0x1000,
+            start_addr: 0,
+            loop_addr: 0,
+            cur_addr: 0,
+            adsr1: 0,
+            adsr2: 0,
+            active: false,
+            decoded: [0; 28],
+            block_flags: 0,
+            phase: 0,
+            prev1: 0,
+            prev2: 0,
+        }
+    }
+}
+
+impl Spu2Voice {
+    pub fn key_on(&mut self, ram: &[u8]) -> bool {
+        self.active = true;
+        self.cur_addr = self.start_addr & ((SPU2_RAM_SIZE as u32) - 16);
+        self.phase = 0;
+        self.prev1 = 0;
+        self.prev2 = 0;
+        let (blk, flags) = decode_adpcm_block(
+            ram,
+            self.cur_addr as usize,
+            &mut self.prev1,
+            &mut self.prev2,
+        );
+        self.decoded = blk;
+        self.block_flags = flags;
+        if (flags & 0x04) != 0 {
+            self.loop_addr = self.cur_addr;
+        }
+        true
+    }
+
+    pub fn key_off(&mut self) {
+        self.active = false;
+    }
+
+    /// Generates one stereo sample pair `(left, right)` and advances ADPCM playback phase.
+    fn next_sample(&mut self, ram: &[u8], blocks_decoded: &mut u64) -> (i32, i32) {
+        if !self.active {
+            return (0, 0);
+        }
+        let idx = (self.phase >> 12) as usize;
+        let sample = self.decoded[idx.min(27)] as i32;
+        let left = (sample * (self.vol_l as i32)) >> 14;
+        let right = (sample * (self.vol_r as i32)) >> 14;
+
+        let step = (self.pitch as u32).clamp(1, 0x4000);
+        self.phase = self.phase.wrapping_add(step);
+        while (self.phase >> 12) >= 28 {
+            self.phase -= 28 << 12;
+            if (self.block_flags & 0x01) != 0 {
+                // LOOP_END flag
+                if (self.block_flags & 0x02) != 0 {
+                    // LOOP_REPEAT: jump to loop_addr
+                    self.cur_addr = self.loop_addr & ((SPU2_RAM_SIZE as u32) - 16);
+                } else {
+                    self.active = false;
+                    break;
+                }
+            } else {
+                self.cur_addr = (self.cur_addr + 16) & ((SPU2_RAM_SIZE as u32) - 16);
+            }
+            let (blk, flags) = decode_adpcm_block(
+                ram,
+                self.cur_addr as usize,
+                &mut self.prev1,
+                &mut self.prev2,
+            );
+            self.decoded = blk;
+            self.block_flags = flags;
+            *blocks_decoded += 1;
+            if (flags & 0x04) != 0 {
+                self.loop_addr = self.cur_addr;
+            }
+        }
+        (left, right)
+    }
+}
+
+/// One of the two SPU2 hardware cores (24 voices each).
+#[derive(Debug, Clone)]
+pub struct Spu2Core {
+    pub voices: [Spu2Voice; VOICES_PER_CORE],
+    pub attr: u16,
+    pub transfer_addr: u32,
+    pub master_vol_l: i16,
+    pub master_vol_r: i16,
+}
+
+impl Default for Spu2Core {
+    fn default() -> Self {
+        Self {
+            voices: std::array::from_fn(|_| Spu2Voice::default()),
+            attr: 0,
+            transfer_addr: 0,
+            master_vol_l: 0x3FFF,
+            master_vol_r: 0x3FFF,
+        }
+    }
+}
+
+/// Complete PS2 SPU2 subsystem (Core 0 + Core 1, 2 MiB Sound RAM, 48 kHz stereo mixer).
+pub struct Spu2 {
+    pub cores: [Spu2Core; 2],
+    ram: Box<[u8]>,
+    mix_buf: Vec<(i16, i16)>,
+    pub samples_generated: u64,
+    pub adpcm_blocks_decoded: u64,
+    pub last_peak_level: u16,
+}
+
+impl Default for Spu2 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Spu2 {
+    pub fn new() -> Self {
+        Self {
+            cores: [Spu2Core::default(), Spu2Core::default()],
+            ram: vec![0u8; SPU2_RAM_SIZE].into_boxed_slice(),
+            mix_buf: Vec::with_capacity(1024),
+            samples_generated: 0,
+            adpcm_blocks_decoded: 0,
+            last_peak_level: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.cores = [Spu2Core::default(), Spu2Core::default()];
+        self.ram.fill(0);
+        self.mix_buf.clear();
+        self.samples_generated = 0;
+        self.adpcm_blocks_decoded = 0;
+        self.last_peak_level = 0;
+    }
+
+    #[inline]
+    pub fn ram(&self) -> &[u8] {
+        &self.ram
+    }
+
+    #[inline]
+    pub fn ram_mut(&mut self) -> &mut [u8] {
+        &mut self.ram
+    }
+
+    pub fn active_voice_count(&self) -> usize {
+        self.cores
+            .iter()
+            .flat_map(|c| c.voices.iter())
+            .filter(|v| v.active)
+            .count()
+    }
+
+    /// Reads a 16-bit SPU2 MMIO register (`offset` relative to IOP `0x1F90_0000`).
+    pub fn read16(&self, offset: u32) -> u16 {
+        let core_idx = if offset >= 0x400 { 1 } else { 0 };
+        let rel = offset & 0x3FF;
+        let core = &self.cores[core_idx];
+
+        if rel < 0x180 {
+            let v = (rel / 0x10) as usize;
+            return match rel & 0x0E {
+                0x00 => core.voices[v].vol_l as u16,
+                0x02 => core.voices[v].vol_r as u16,
+                0x04 => core.voices[v].pitch,
+                0x06 => core.voices[v].adsr1,
+                0x08 => core.voices[v].adsr2,
+                _ => 0,
+            };
+        }
+        match rel {
+            0x19A => core.attr,
+            0x1A8 => ((core.transfer_addr >> 17) & 0xFFFF) as u16,
+            0x1AA => ((core.transfer_addr >> 1) & 0xFFFF) as u16,
+            0x344 => core.attr & 0x3F, // STATX ready
+            _ => 0,
+        }
+    }
+
+    /// Writes a 16-bit SPU2 MMIO register (`offset` relative to IOP `0x1F90_0000`).
+    pub fn write16(&mut self, offset: u32, val: u16) {
+        let core_idx = if offset >= 0x400 { 1 } else { 0 };
+        let rel = offset & 0x3FF;
+
+        if rel < 0x180 {
+            let v = (rel / 0x10) as usize;
+            let voice = &mut self.cores[core_idx].voices[v];
+            match rel & 0x0E {
+                0x00 => voice.vol_l = val as i16,
+                0x02 => voice.vol_r = val as i16,
+                0x04 => voice.pitch = val,
+                0x06 => voice.adsr1 = val,
+                0x08 => voice.adsr2 = val,
+                _ => {}
+            }
+            return;
+        }
+
+        // Voice start/loop addresses (`0x1C0..0x2E0`, 12 bytes per voice)
+        if (0x1C0..0x2E0).contains(&rel) {
+            let v = ((rel - 0x1C0) / 12) as usize;
+            let field = (rel - 0x1C0) % 12;
+            if v < VOICES_PER_CORE {
+                let voice = &mut self.cores[core_idx].voices[v];
+                match field {
+                    0 => {
+                        voice.start_addr =
+                            (voice.start_addr & 0x1_FFFE) | (((val as u32) & 0xF) << 17);
+                    }
+                    2 => {
+                        voice.start_addr = (voice.start_addr & !0x1_FFFE) | ((val as u32) << 1);
+                    }
+                    4 => {
+                        voice.loop_addr =
+                            (voice.loop_addr & 0x1_FFFE) | (((val as u32) & 0xF) << 17);
+                    }
+                    6 => {
+                        voice.loop_addr = (voice.loop_addr & !0x1_FFFE) | ((val as u32) << 1);
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+
+        match rel {
+            0x19A => self.cores[core_idx].attr = val,
+            // KON0 (voices 0..16) / KON1 (voices 16..24)
+            0x1A0 => {
+                for bit in 0..16 {
+                    if (val & (1 << bit)) != 0 && self.cores[core_idx].voices[bit].key_on(&self.ram)
+                    {
+                        self.adpcm_blocks_decoded += 1;
+                    }
+                }
+            }
+            0x1A2 => {
+                for bit in 0..8 {
+                    if (val & (1 << bit)) != 0
+                        && self.cores[core_idx].voices[16 + bit].key_on(&self.ram)
+                    {
+                        self.adpcm_blocks_decoded += 1;
+                    }
+                }
+            }
+            // KOFF0 / KOFF1
+            0x1A4 => {
+                for (bit, voice) in self.cores[core_idx].voices.iter_mut().enumerate().take(16) {
+                    if (val & (1 << bit)) != 0 {
+                        voice.key_off();
+                    }
+                }
+            }
+            0x1A6 => {
+                for (bit, voice) in self.cores[core_idx].voices[16..24].iter_mut().enumerate() {
+                    if (val & (1 << bit)) != 0 {
+                        voice.key_off();
+                    }
+                }
+            }
+            // TSAH / TSAL (Sound RAM transfer address in 16-bit halfwords)
+            0x1A8 => {
+                let c = &mut self.cores[core_idx];
+                c.transfer_addr = (c.transfer_addr & 0x1_FFFE) | (((val as u32) & 0xF) << 17);
+            }
+            0x1AA => {
+                let c = &mut self.cores[core_idx];
+                c.transfer_addr = (c.transfer_addr & !0x1_FFFE) | ((val as u32) << 1);
+            }
+            // Manual PIO Sound RAM write (`DATA`)
+            0x1AC => {
+                let addr = (self.cores[core_idx].transfer_addr as usize) & (SPU2_RAM_SIZE - 2);
+                self.ram[addr..addr + 2].copy_from_slice(&val.to_le_bytes());
+                self.cores[core_idx].transfer_addr =
+                    (self.cores[core_idx].transfer_addr + 2) & ((SPU2_RAM_SIZE as u32) - 1);
+            }
+            _ => {}
+        }
+    }
+
+    /// Mixes `sample_count` 48 kHz stereo PCM frames across all 48 hardware voices.
+    pub fn mix_samples(&mut self, sample_count: usize) -> &[(i16, i16)] {
+        self.mix_buf.clear();
+        self.mix_buf.reserve(sample_count);
+        let mut peak = 0u16;
+
+        for _ in 0..sample_count {
+            let mut sum_l = 0i32;
+            let mut sum_r = 0i32;
+            for core in &mut self.cores {
+                let mut core_l = 0i32;
+                let mut core_r = 0i32;
+                for voice in &mut core.voices {
+                    let (vl, vr) = voice.next_sample(&self.ram, &mut self.adpcm_blocks_decoded);
+                    core_l += vl;
+                    core_r += vr;
+                }
+                sum_l += (core_l * (core.master_vol_l as i32)) >> 14;
+                sum_r += (core_r * (core.master_vol_r as i32)) >> 14;
+            }
+            let out_l = sum_l.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            let out_r = sum_r.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            peak = peak.max(out_l.unsigned_abs()).max(out_r.unsigned_abs());
+            self.mix_buf.push((out_l, out_r));
+        }
+
+        self.samples_generated += sample_count as u64;
+        self.last_peak_level = peak;
+        &self.mix_buf
+    }
+}

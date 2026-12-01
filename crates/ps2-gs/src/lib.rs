@@ -1,0 +1,20 @@
+//! Graphics Synthesizer (GS) subsystem: GIF packet decoder, bare-metal software
+//! rasterizer, exact `PSMCT32`/`PSMCT16` VRAM swizzle, draw-call capture for reverse
+//! engineering, and native Vulkan (`ash`) backend discovery + GPU renderer.
+
+pub mod gif;
+pub mod software;
+pub mod swizzle;
+pub mod vulkan;
+pub mod vulkan_renderer;
+
+pub use gif::{GifFormat, GifTag};
+pub use software::{
+    Alpha1State, DrawCallRecord, GsPrivilegedRegs, GsState, GsStats, PrimKind, Tex0State, Vertex,
+};
+pub use swizzle::{
+    addr_psmct16, addr_psmct32, swizzle_psmct16, swizzle_psmct32, unswizzle_psmct16,
+    unswizzle_psmct32,
+};
+pub use vulkan::{VulkanBackendInfo, VulkanDeviceKind, VulkanDeviceSummary, probe_vulkan};
+pub use vulkan_renderer::{VulkanGsRenderer, VulkanRendererStats};

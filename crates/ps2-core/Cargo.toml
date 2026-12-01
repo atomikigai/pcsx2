@@ -1,0 +1,13 @@
+[package]
+name = "ps2-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ps2-gs.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

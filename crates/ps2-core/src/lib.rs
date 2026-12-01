@@ -1,0 +1,51 @@
+//! PlayStation 2 bare-metal core emulation library.
+//!
+//! Provides the Emotion Engine (R5900 + COP0 + FPU + MMI), EE memory bus, deterministic
+//! cycle scheduler, DMAC (including GIF Path 3), hardware timers/INTC/SIF, ELF32 & BIOS
+//! `ROMDIR` loaders, and a built-in R5900 demo binary for self-contained verification.
+
+#![forbid(unsafe_code)]
+
+pub mod bios;
+pub mod cdvd;
+pub mod demo;
+pub mod dmac;
+pub mod ee;
+pub mod elf;
+pub mod error;
+pub mod hw;
+pub mod iop;
+pub mod machine;
+pub mod memory;
+pub mod scheduler;
+pub mod sif;
+pub mod sio2;
+pub mod spu2;
+pub mod tlb;
+pub mod vif;
+pub mod vu;
+
+pub use bios::{BiosInfo, RomDirEntry};
+pub use cdvd::{Iso9660Disc, IsoEntry, SystemCnf, build_synthetic_ps2_iso};
+pub use demo::build_builtin_demo_elf;
+pub use dmac::{DmaChannelId, DmaTransferEvent, Dmac};
+pub use ee::{EeCpu, GPR_NAMES, SyscallEvent, syscall_name};
+pub use elf::{ElfImage, ElfSection, ElfSegment, ElfSymbol};
+pub use error::{CoreError, CoreResult};
+pub use hw::{EeHw, EeTimer, Intc};
+pub use iop::{IopCpu, IopDmaChannel};
+pub use machine::{Ps2Machine, StopReason, TraceEntry};
+pub use memory::{
+    BIOS_ROM_SIZE, IOP_RAM_SIZE, MAIN_RAM_SIZE, MemRegion, MemoryMap, SCRATCHPAD_SIZE,
+    resolve_ee_addr,
+};
+pub use scheduler::{CYCLES_PER_FRAME_NTSC, EE_CLOCK_HZ, EventKind, Scheduler};
+pub use sif::SifBridge;
+pub use sio2::{DualShock2, MEMCARD_SIZE, MemoryCard, Sio2, button as pad_button};
+pub use spu2::{
+    SPU2_RAM_SIZE, SPU2_SAMPLE_RATE_HZ, Spu2, Spu2Core, Spu2Voice, decode_adpcm_block,
+    encode_adpcm_block,
+};
+pub use tlb::{TLB_ENTRY_COUNT, Tlb, TlbEntry, TlbLookup};
+pub use vif::VifUnit;
+pub use vu::{VU0_CODE_SIZE, VU0_DATA_SIZE, VU1_CODE_SIZE, VU1_DATA_SIZE, VuUnit};

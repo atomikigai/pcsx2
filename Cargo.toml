@@ -1,0 +1,73 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ps2-gs",
+    "crates/ps2-core",
+    "crates/ps2-jit",
+    "crates/ps2-re",
+    "crates/ps2-cli",
+    "crates/ps2-ui",
+]
+default-members = [
+    "crates/ps2-gs",
+    "crates/ps2-core",
+    "crates/ps2-jit",
+    "crates/ps2-re",
+    "crates/ps2-cli",
+    "crates/ps2-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+ps2-gs = { path = "crates/ps2-gs" }
+ps2-core = { path = "crates/ps2-core" }
+ps2-jit = { path = "crates/ps2-jit" }
+ps2-re = { path = "crates/ps2-re" }
+
+# Native Vulkan bindings for bare-metal GS backend
+ash = "0.38"
+libc = "0.2"
+thiserror = "2"
+clap = { version = "4.5", features = ["derive"] }
+image = { version = "0.25", default-features = false }
+smallvec = "1"
+smol = "2"
+
+# High-performance GPUI desktop UI kit (local sibling checkout)
+gpui-kit = { path = "../gpui-kit/crates/kit", default-features = false, features = ["gpui-fast", "component", "assets", "x11"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+redundant_clone = "deny"
+
+[profile.dev]
+debug = "limited"
+split-debuginfo = "unpacked"
+
+# Keep GPUI and text/layout stack fast even in debug builds
+[profile.dev.package]
+resvg = { opt-level = 3 }
+taffy = { opt-level = 3 }
+ttf-parser = { opt-level = 3 }
+smol = { opt-level = 3 }
+gpui-fast = { opt-level = 3 }
+gpui-fast-platform = { opt-level = 3 }
+gpui-pre = { opt-level = 3 }
+gpui-pre-platform = { opt-level = 3 }
+gpui-pre-sum-tree = { opt-level = 3 }
+ropey = { opt-level = 3 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

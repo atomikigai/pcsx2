@@ -1,0 +1,997 @@
+//! Software Graphics Synthesizer (GS) implementation with 4 MiB VRAM, GIF
+//! command stream processor, flat/Gouraud rasterizer, scanout, and RE draw-call capture.
+
+#![forbid(unsafe_code)]
+
+use crate::gif::{GifFormat, GifTag};
+
+/// PS2 GS VRAM size: 4 MiB.
+pub const GS_VRAM_SIZE: usize = 4 * 1024 * 1024;
+
+/// Maximum draw calls retained per frame for live RE inspection.
+pub const MAX_CAPTURED_DRAW_CALLS: usize = 512;
+
+/// GS internal register addresses (used by `A+D` and `REGLIST` GIF transfers).
+pub mod reg {
+    pub const PRIM: u8 = 0x00;
+    pub const RGBAQ: u8 = 0x01;
+    pub const ST: u8 = 0x02;
+    pub const UV: u8 = 0x03;
+    pub const XYZF2: u8 = 0x04;
+    pub const XYZ2: u8 = 0x05;
+    pub const TEX0_1: u8 = 0x06;
+    pub const CLAMP_1: u8 = 0x08;
+    pub const XYZF3: u8 = 0x0C;
+    pub const XYZ3: u8 = 0x0D;
+    pub const XYOFFSET_1: u8 = 0x18;
+    pub const PRMODECONT: u8 = 0x1A;
+    pub const SCISSOR_1: u8 = 0x40;
+    pub const ALPHA_1: u8 = 0x42;
+    pub const TEST_1: u8 = 0x47;
+    pub const FRAME_1: u8 = 0x4C;
+    pub const ZBUF_1: u8 = 0x4E;
+    pub const BITBLTBUF: u8 = 0x50;
+    pub const TRXPOS: u8 = 0x51;
+    pub const TRXREG: u8 = 0x52;
+    pub const TRXDIR: u8 = 0x53;
+    pub const HWREG: u8 = 0x54;
+    pub const FINISH: u8 = 0x61;
+    pub const LABEL: u8 = 0x62;
+    pub const NOP: u8 = 0x0F;
+}
+
+/// GS primitive types (`PRIM.PRIM`, 3 bits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrimKind {
+    Point = 0,
+    Line = 1,
+    LineStrip = 2,
+    Triangle = 3,
+    TriStrip = 4,
+    TriFan = 5,
+    Sprite = 6,
+    Reserved = 7,
+}
+
+impl PrimKind {
+    #[inline]
+    pub const fn from_bits(bits: u8) -> Self {
+        match bits & 0x7 {
+            0 => Self::Point,
+            1 => Self::Line,
+            2 => Self::LineStrip,
+            3 => Self::Triangle,
+            4 => Self::TriStrip,
+            5 => Self::TriFan,
+            6 => Self::Sprite,
+            _ => Self::Reserved,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Point => "POINT",
+            Self::Line => "LINE",
+            Self::LineStrip => "LINE_STRIP",
+            Self::Triangle => "TRIANGLE",
+            Self::TriStrip => "TRI_STRIP",
+            Self::TriFan => "TRI_FAN",
+            Self::Sprite => "SPRITE",
+            Self::Reserved => "RESERVED",
+        }
+    }
+}
+
+/// Decoded GS `TEX0_1` texture descriptor (supports `PSMCT32`, `PSMCT16`, `PSMT8`+CLUT).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tex0State {
+    pub tbp0_bytes: usize,
+    pub tbw_px: u32,
+    pub psm: u8,
+    pub width: u32,
+    pub height: u32,
+    pub tcc: bool,
+    pub tfx: u8,
+    pub cbp_bytes: usize,
+    pub cpsm: u8,
+}
+
+impl Tex0State {
+    pub fn decode(val: u64) -> Self {
+        let tbp0 = (val & 0x3FFF) as usize;
+        let tbw = ((val >> 14) & 0x3F) as u32;
+        let psm = ((val >> 20) & 0x3F) as u8;
+        let tw = (((val >> 26) & 0xF) as u32).min(10);
+        let th = (((val >> 30) & 0xF) as u32).min(10);
+        let tcc = ((val >> 34) & 1) != 0;
+        let tfx = ((val >> 35) & 3) as u8;
+        let cbp = ((val >> 37) & 0x3FFF) as usize;
+        let cpsm = ((val >> 51) & 0xF) as u8;
+        Self {
+            tbp0_bytes: (tbp0 * 64 * 4).min(GS_VRAM_SIZE.saturating_sub(4)),
+            tbw_px: (tbw.max(1) * 64).min(1024),
+            psm,
+            width: 1u32 << tw,
+            height: 1u32 << th,
+            tcc,
+            tfx,
+            cbp_bytes: (cbp * 64 * 4).min(GS_VRAM_SIZE.saturating_sub(4)),
+            cpsm,
+        }
+    }
+}
+
+/// Decoded GS `ALPHA_1` blending equation `(A - B) * C / 128 + D`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Alpha1State {
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+    pub fix: u8,
+}
+
+impl Alpha1State {
+    pub fn decode(val: u64) -> Self {
+        Self {
+            a: (val & 3) as u8,
+            b: ((val >> 2) & 3) as u8,
+            c: ((val >> 4) & 3) as u8,
+            d: ((val >> 6) & 3) as u8,
+            fix: ((val >> 32) & 0xFF) as u8,
+        }
+    }
+}
+
+/// A GS vertex in integer screen coordinates (after subtracting `XYOFFSET_1`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Vertex {
+    pub x: i32,
+    pub y: i32,
+    pub z: u32,
+    pub rgba: [u8; 4],
+    pub u: f32,
+    pub v: f32,
+}
+
+/// Captured GS draw call for reverse-engineering, frame debugging, and Vulkan GPU rendering.
+#[derive(Debug, Clone, Copy)]
+pub struct DrawCallRecord {
+    pub index: u64,
+    pub prim: PrimKind,
+    pub gouraud: bool,
+    pub textured: bool,
+    pub alpha_blend: bool,
+    pub tex0: Tex0State,
+    pub vertex_count: u8,
+    pub vertices: [Vertex; 3],
+    pub pixels_written: u32,
+}
+
+/// GS privileged registers mapped at EE `0x1200_0000..0x1200_2000`.
+#[derive(Debug, Clone, Default)]
+pub struct GsPrivilegedRegs {
+    pub pmode: u64,
+    pub smode2: u64,
+    pub dispfb1: u64,
+    pub display1: u64,
+    pub dispfb2: u64,
+    pub display2: u64,
+    pub extbuf: u64,
+    pub extdata: u64,
+    pub extwrite: u64,
+    pub bgcolor: u64,
+    pub csr: u64,
+    pub imr: u64,
+    pub busdir: u64,
+    pub siglblid: u64,
+}
+
+/// Runtime GS telemetry counters.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GsStats {
+    pub gif_tags_processed: u64,
+    pub qwords_received: u64,
+    pub draw_calls: u64,
+    pub pixels_rasterized: u64,
+    pub vram_uploads: u64,
+    pub frames_presented: u64,
+}
+
+/// Internal GIF streaming state machine.
+#[derive(Debug, Clone, Copy, Default)]
+struct GifStreamState {
+    active_tag: Option<GifTag>,
+    loops_remaining: u16,
+    reg_index: u8,
+}
+
+/// Software GS engine with 4 MiB linear VRAM and live draw-call inspector.
+pub struct GsState {
+    vram: Box<[u8]>,
+    pub priv_regs: GsPrivilegedRegs,
+    pub stats: GsStats,
+
+    // Framebuffer geometry (PSMCT32 linear layout in M1; swizzle upgrades in M2)
+    pub fb_base_bytes: usize,
+    pub fb_width: u32,
+    pub fb_height: u32,
+
+    // Primitive & vertex state
+    pub prim_raw: u16,
+    pub current_rgba: [u8; 4],
+    pub current_uv: (f32, f32),
+    pub tex0_1: Tex0State,
+    pub alpha_1: Alpha1State,
+    pub xy_offset: (i32, i32),
+    pub scissor: (i32, i32, i32, i32), // (x0, y0, x1, y1) inclusive
+
+    vertex_queue: [Vertex; 3],
+    vertex_len: usize,
+
+    // Host-to-local transfer state (BITBLTBUF / TRXPOS / TRXREG / TRXDIR)
+    dst_base_bytes: usize,
+    dst_stride_px: u32,
+    trx_dst_x: u32,
+    trx_dst_y: u32,
+    trx_w: u32,
+    trx_h: u32,
+    trx_cur_x: u32,
+    trx_cur_y: u32,
+    trx_active: bool,
+
+    gif_state: GifStreamState,
+    draw_calls: Vec<DrawCallRecord>,
+}
+
+impl Default for GsState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GsState {
+    /// Creates a fresh GS instance with zeroed 4 MiB VRAM and a 320×224 default display.
+    pub fn new() -> Self {
+        Self {
+            vram: vec![0u8; GS_VRAM_SIZE].into_boxed_slice(),
+            priv_regs: GsPrivilegedRegs::default(),
+            stats: GsStats::default(),
+            fb_base_bytes: 0,
+            fb_width: 320,
+            fb_height: 224,
+            prim_raw: 0,
+            current_rgba: [0xFF, 0xFF, 0xFF, 0x80],
+            current_uv: (0.0, 0.0),
+            tex0_1: Tex0State::default(),
+            alpha_1: Alpha1State::default(),
+            xy_offset: (0, 0),
+            scissor: (0, 0, 319, 223),
+            vertex_queue: [Vertex::default(); 3],
+            vertex_len: 0,
+            dst_base_bytes: 0,
+            dst_stride_px: 320,
+            trx_dst_x: 0,
+            trx_dst_y: 0,
+            trx_w: 0,
+            trx_h: 0,
+            trx_cur_x: 0,
+            trx_cur_y: 0,
+            trx_active: false,
+            gif_state: GifStreamState::default(),
+            draw_calls: Vec::with_capacity(MAX_CAPTURED_DRAW_CALLS),
+        }
+    }
+
+    /// Resets VRAM, registers, stats, and captured draw calls.
+    pub fn reset(&mut self) {
+        self.vram.fill(0);
+        self.priv_regs = GsPrivilegedRegs::default();
+        self.stats = GsStats::default();
+        self.fb_base_bytes = 0;
+        self.fb_width = 320;
+        self.fb_height = 224;
+        self.prim_raw = 0;
+        self.current_rgba = [0xFF, 0xFF, 0xFF, 0x80];
+        self.current_uv = (0.0, 0.0);
+        self.tex0_1 = Tex0State::default();
+        self.alpha_1 = Alpha1State::default();
+        self.xy_offset = (0, 0);
+        self.scissor = (0, 0, 319, 223);
+        self.vertex_len = 0;
+        self.trx_active = false;
+        self.gif_state = GifStreamState::default();
+        self.draw_calls.clear();
+    }
+
+    /// Direct read-only access to the 4 MiB GS VRAM for memory viewers and dumps.
+    #[inline]
+    pub fn vram(&self) -> &[u8] {
+        &self.vram
+    }
+
+    /// Direct mutable access to the 4 MiB GS VRAM for texture/CLUT setup and tooling.
+    #[inline]
+    pub fn vram_mut(&mut self) -> &mut [u8] {
+        &mut self.vram
+    }
+
+    /// Decodes a GS VRAM texture described by `tex0` into linear RGBA8888 (`width * height * 4`).
+    /// Supports `PSMCT32` (`0x00`) and `PSMT8` 8-bit indexed palette (`0x13`) with `PSMCT32` CLUT!
+    pub fn decode_texture_rgba(&self, tex0: &Tex0State) -> Vec<u8> {
+        let w = tex0.width.clamp(1, 256) as usize;
+        let h = tex0.height.clamp(1, 256) as usize;
+        let mut out = vec![0xFFu8; w * h * 4];
+
+        match tex0.psm {
+            0x13 => {
+                // PSMT8: 8-bit palette index -> 256-entry PSMCT32 CLUT at `cbp_bytes`
+                let stride = tex0.tbw_px.max(w as u32) as usize;
+                for y in 0..h {
+                    for x in 0..w {
+                        let idx_off = tex0.tbp0_bytes + y * stride + x;
+                        let pal_idx = self.vram.get(idx_off).copied().unwrap_or(0) as usize;
+                        let clut_off = tex0.cbp_bytes + pal_idx * 4;
+                        let dst = (y * w + x) * 4;
+                        if clut_off + 4 <= self.vram.len() {
+                            out[dst..dst + 4].copy_from_slice(&self.vram[clut_off..clut_off + 4]);
+                        }
+                    }
+                }
+            }
+            _ => {
+                // PSMCT32 linear layout
+                let stride = tex0.tbw_px.max(w as u32) as usize;
+                for y in 0..h {
+                    for x in 0..w {
+                        let src = tex0.tbp0_bytes + (y * stride + x) * 4;
+                        let dst = (y * w + x) * 4;
+                        if src + 4 <= self.vram.len() {
+                            out[dst..dst + 4].copy_from_slice(&self.vram[src..src + 4]);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Draw calls captured during the current frame.
+    #[inline]
+    pub fn captured_draw_calls(&self) -> &[DrawCallRecord] {
+        &self.draw_calls
+    }
+
+    /// Signals a VBlank frame boundary (sets `CSR.VSINT`, increments frame counter).
+    pub fn begin_vblank(&mut self) {
+        self.priv_regs.csr |= 1 << 3; // VSINT
+        self.priv_regs.csr ^= 1 << 13; // FIELD toggle
+        self.stats.frames_presented += 1;
+    }
+
+    /// Clears captured draw calls for a new frame while preserving cumulative stats.
+    pub fn clear_frame_capture(&mut self) {
+        self.draw_calls.clear();
+    }
+
+    /// Reads a 64-bit privileged GS register (`offset` relative to `0x1200_0000`).
+    pub fn read_priv(&self, offset: u32) -> u64 {
+        match offset {
+            0x0000 => self.priv_regs.pmode,
+            0x0020 => self.priv_regs.smode2,
+            0x0070 => self.priv_regs.dispfb1,
+            0x0080 => self.priv_regs.display1,
+            0x0090 => self.priv_regs.dispfb2,
+            0x00A0 => self.priv_regs.display2,
+            0x00B0 => self.priv_regs.extbuf,
+            0x00C0 => self.priv_regs.extdata,
+            0x00D0 => self.priv_regs.extwrite,
+            0x00E0 => self.priv_regs.bgcolor,
+            0x1000 => self.priv_regs.csr,
+            0x1010 => self.priv_regs.imr,
+            0x1040 => self.priv_regs.busdir,
+            0x1080 => self.priv_regs.siglblid,
+            _ => 0,
+        }
+    }
+
+    /// Writes a 64-bit privileged GS register (`offset` relative to `0x1200_0000`).
+    pub fn write_priv(&mut self, offset: u32, value: u64) {
+        match offset {
+            0x0000 => self.priv_regs.pmode = value,
+            0x0020 => self.priv_regs.smode2 = value,
+            0x0070 => {
+                self.priv_regs.dispfb1 = value;
+                let fbp = (value & 0x1FF) as usize;
+                let fbw = ((value >> 9) & 0x3F) as u32;
+                self.fb_base_bytes = (fbp * 2048 * 4).min(GS_VRAM_SIZE.saturating_sub(4));
+                if fbw > 0 {
+                    self.fb_width = (fbw * 64).clamp(64, 1024);
+                }
+            }
+            0x0080 => {
+                self.priv_regs.display1 = value;
+                let dh = (((value >> 44) & 0x7FF) as u32) + 1;
+                if (64..=1080).contains(&dh) {
+                    self.fb_height = dh;
+                }
+            }
+            0x0090 => self.priv_regs.dispfb2 = value,
+            0x00A0 => self.priv_regs.display2 = value,
+            0x00B0 => self.priv_regs.extbuf = value,
+            0x00C0 => self.priv_regs.extdata = value,
+            0x00D0 => self.priv_regs.extwrite = value,
+            0x00E0 => self.priv_regs.bgcolor = value,
+            0x1000 => {
+                // Writing 1 to bits 0..4 clears status interrupt flags; bit 9 resets GS.
+                if (value & (1 << 9)) != 0 {
+                    self.priv_regs.csr = 0;
+                    self.gif_state = GifStreamState::default();
+                    self.vertex_len = 0;
+                } else {
+                    self.priv_regs.csr &= !(value & 0x1F);
+                }
+            }
+            0x1010 => self.priv_regs.imr = value,
+            0x1040 => self.priv_regs.busdir = value,
+            0x1080 => self.priv_regs.siglblid = value,
+            _ => {}
+        }
+    }
+
+    /// Feeds a 128-bit qword into the GIF stream (Path 3 DMA or FIFO).
+    pub fn push_gif_qword(&mut self, qword: u128) {
+        self.stats.qwords_received += 1;
+
+        let Some(tag) = self.gif_state.active_tag else {
+            let tag = GifTag::decode(qword);
+            self.stats.gif_tags_processed += 1;
+            if tag.pre {
+                self.write_internal_reg(reg::PRIM, tag.prim as u64);
+            }
+            if tag.nloop > 0 {
+                self.gif_state = GifStreamState {
+                    active_tag: Some(tag),
+                    loops_remaining: tag.nloop,
+                    reg_index: 0,
+                };
+            }
+            return;
+        };
+
+        match tag.format {
+            GifFormat::Packed => {
+                let desc = tag.reg_at(self.gif_state.reg_index);
+                self.handle_packed_qword(desc, qword);
+                self.gif_state.reg_index += 1;
+                if self.gif_state.reg_index >= tag.nreg {
+                    self.gif_state.reg_index = 0;
+                    self.gif_state.loops_remaining =
+                        self.gif_state.loops_remaining.saturating_sub(1);
+                    if self.gif_state.loops_remaining == 0 {
+                        self.gif_state.active_tag = None;
+                    }
+                }
+            }
+            GifFormat::RegList => {
+                let halves = [qword as u64, (qword >> 64) as u64];
+                for half in halves {
+                    if self.gif_state.loops_remaining == 0 {
+                        break;
+                    }
+                    let desc = tag.reg_at(self.gif_state.reg_index);
+                    self.write_internal_reg(desc, half);
+                    self.gif_state.reg_index += 1;
+                    if self.gif_state.reg_index >= tag.nreg {
+                        self.gif_state.reg_index = 0;
+                        self.gif_state.loops_remaining =
+                            self.gif_state.loops_remaining.saturating_sub(1);
+                    }
+                }
+                if self.gif_state.loops_remaining == 0 {
+                    self.gif_state.active_tag = None;
+                }
+            }
+            GifFormat::Image | GifFormat::Disable => {
+                self.write_hwreg_u64(qword as u64);
+                self.write_hwreg_u64((qword >> 64) as u64);
+                self.gif_state.loops_remaining = self.gif_state.loops_remaining.saturating_sub(1);
+                if self.gif_state.loops_remaining == 0 {
+                    self.gif_state.active_tag = None;
+                }
+            }
+        }
+    }
+
+    fn handle_packed_qword(&mut self, desc: u8, qword: u128) {
+        let lo = qword as u64;
+        let hi = (qword >> 64) as u64;
+        match desc {
+            0x0 => self.write_internal_reg(reg::PRIM, lo & 0x7FF),
+            0x1 => {
+                // Packed RGBAQ: R(0..8), G(32..40), B(64..72), A(96..104)
+                let r = (lo & 0xFF) as u8;
+                let g = ((lo >> 32) & 0xFF) as u8;
+                let b = (hi & 0xFF) as u8;
+                let a = ((hi >> 32) & 0xFF) as u8;
+                self.current_rgba = [r, g, b, a];
+            }
+            0x4 | 0x5 => {
+                // Packed XYZF2 / XYZ2
+                let x = (lo & 0xFFFF) as i32;
+                let y = ((lo >> 32) & 0xFFFF) as i32;
+                let z = ((hi >> 4) & 0xFFFF_FFFF) as u32;
+                let disable_kick = ((hi >> 47) & 1) != 0;
+                self.push_vertex(x, y, z, !disable_kick);
+            }
+            0xE => {
+                // A+D: address in hi[0..8], data in lo
+                let addr = (hi & 0xFF) as u8;
+                self.write_internal_reg(addr, lo);
+            }
+            0xF => {} // NOP
+            _ => self.write_internal_reg(desc, lo),
+        }
+    }
+
+    /// Writes a 64-bit GS internal register directly.
+    pub fn write_internal_reg(&mut self, addr: u8, value: u64) {
+        match addr {
+            reg::PRIM => {
+                self.prim_raw = (value & 0x7FF) as u16;
+                self.vertex_len = 0;
+            }
+            reg::RGBAQ => {
+                self.current_rgba = [
+                    (value & 0xFF) as u8,
+                    ((value >> 8) & 0xFF) as u8,
+                    ((value >> 16) & 0xFF) as u8,
+                    ((value >> 24) & 0xFF) as u8,
+                ];
+            }
+            reg::ST => {
+                let s = f32::from_bits(value as u32);
+                let t = f32::from_bits((value >> 32) as u32);
+                self.current_uv = (s, t);
+            }
+            reg::UV => {
+                let u_px = ((value & 0x3FFF) as f32) / 16.0;
+                let v_px = (((value >> 16) & 0x3FFF) as f32) / 16.0;
+                let tw = self.tex0_1.width.max(1) as f32;
+                let th = self.tex0_1.height.max(1) as f32;
+                self.current_uv = (u_px / tw, v_px / th);
+            }
+            reg::TEX0_1 => {
+                self.tex0_1 = Tex0State::decode(value);
+            }
+            reg::ALPHA_1 => {
+                self.alpha_1 = Alpha1State::decode(value);
+            }
+            reg::XYZ2 | reg::XYZF2 => {
+                let x = (value & 0xFFFF) as i32;
+                let y = ((value >> 16) & 0xFFFF) as i32;
+                let z = (value >> 32) as u32;
+                self.push_vertex(x, y, z, true);
+            }
+            reg::XYZ3 | reg::XYZF3 => {
+                let x = (value & 0xFFFF) as i32;
+                let y = ((value >> 16) & 0xFFFF) as i32;
+                let z = (value >> 32) as u32;
+                self.push_vertex(x, y, z, false);
+            }
+            reg::XYOFFSET_1 => {
+                let ofx = (value & 0xFFFF) as i32;
+                let ofy = ((value >> 32) & 0xFFFF) as i32;
+                self.xy_offset = (ofx, ofy);
+            }
+            reg::SCISSOR_1 => {
+                let x0 = (value & 0x7FF) as i32;
+                let x1 = ((value >> 16) & 0x7FF) as i32;
+                let y0 = ((value >> 32) & 0x7FF) as i32;
+                let y1 = ((value >> 48) & 0x7FF) as i32;
+                self.scissor = (x0, y0, x1, y1);
+            }
+            reg::FRAME_1 => {
+                let fbp = (value & 0x1FF) as usize;
+                let fbw = ((value >> 16) & 0x3F) as u32;
+                self.fb_base_bytes = (fbp * 2048 * 4).min(GS_VRAM_SIZE.saturating_sub(4));
+                if fbw > 0 {
+                    self.fb_width = (fbw * 64).clamp(64, 1024);
+                }
+            }
+            reg::BITBLTBUF => {
+                let dbp = ((value >> 32) & 0x3FFF) as usize;
+                let dbw = ((value >> 48) & 0x3F) as u32;
+                self.dst_base_bytes = (dbp * 64 * 4).min(GS_VRAM_SIZE.saturating_sub(4));
+                if dbw > 0 {
+                    self.dst_stride_px = (dbw * 64).clamp(64, 1024);
+                }
+            }
+            reg::TRXPOS => {
+                self.trx_dst_x = ((value >> 32) & 0x7FF) as u32;
+                self.trx_dst_y = ((value >> 48) & 0x7FF) as u32;
+            }
+            reg::TRXREG => {
+                self.trx_w = (value & 0xFFF) as u32;
+                self.trx_h = ((value >> 32) & 0xFFF) as u32;
+            }
+            reg::TRXDIR => {
+                let xdir = value & 0x3;
+                self.trx_cur_x = 0;
+                self.trx_cur_y = 0;
+                self.trx_active = xdir == 0 && self.trx_w > 0 && self.trx_h > 0;
+            }
+            reg::HWREG => self.write_hwreg_u64(value),
+            reg::FINISH => {
+                self.priv_regs.csr |= 1 << 1; // FINISH event
+            }
+            reg::LABEL => {
+                let id = value as u32;
+                let mask = (value >> 32) as u32;
+                let cur = (self.priv_regs.siglblid >> 32) as u32;
+                let next = (cur & !mask) | (id & mask);
+                self.priv_regs.siglblid =
+                    (self.priv_regs.siglblid & 0xFFFF_FFFF) | ((next as u64) << 32);
+            }
+            _ => {}
+        }
+    }
+
+    fn write_hwreg_u64(&mut self, value: u64) {
+        if !self.trx_active {
+            return;
+        }
+        // PSMCT32: 2 RGBA pixels per 64-bit HWREG write
+        let pixels = [value as u32, (value >> 32) as u32];
+        for px in pixels {
+            if !self.trx_active {
+                break;
+            }
+            let x = self.trx_dst_x + self.trx_cur_x;
+            let y = self.trx_dst_y + self.trx_cur_y;
+            let stride = self.dst_stride_px.max(1);
+            let idx = self.dst_base_bytes + ((y as usize) * (stride as usize) + (x as usize)) * 4;
+            if idx + 4 <= self.vram.len() {
+                self.vram[idx..idx + 4].copy_from_slice(&px.to_le_bytes());
+                self.stats.vram_uploads += 1;
+            }
+            self.trx_cur_x += 1;
+            if self.trx_cur_x >= self.trx_w {
+                self.trx_cur_x = 0;
+                self.trx_cur_y += 1;
+                if self.trx_cur_y >= self.trx_h {
+                    self.trx_active = false;
+                }
+            }
+        }
+    }
+
+    fn push_vertex(&mut self, raw_x_fixed: i32, raw_y_fixed: i32, z: u32, kick: bool) {
+        let v = Vertex {
+            x: (raw_x_fixed - self.xy_offset.0) >> 4,
+            y: (raw_y_fixed - self.xy_offset.1) >> 4,
+            z,
+            rgba: self.current_rgba,
+            u: self.current_uv.0,
+            v: self.current_uv.1,
+        };
+
+        let kind = PrimKind::from_bits(self.prim_raw as u8);
+        let gouraud = ((self.prim_raw >> 3) & 1) != 0;
+
+        match kind {
+            PrimKind::Point => {
+                self.vertex_queue[0] = v;
+                self.vertex_len = 1;
+                if kick {
+                    let pixels = self.raster_point(v);
+                    self.record_draw(
+                        kind,
+                        gouraud,
+                        1,
+                        [v, Vertex::default(), Vertex::default()],
+                        pixels,
+                    );
+                }
+                self.vertex_len = 0;
+            }
+            PrimKind::Line | PrimKind::Sprite => {
+                self.vertex_queue[self.vertex_len.min(1)] = v;
+                self.vertex_len += 1;
+                if self.vertex_len >= 2 {
+                    let v0 = self.vertex_queue[0];
+                    let v1 = self.vertex_queue[1];
+                    if kick {
+                        let pixels = if kind == PrimKind::Sprite {
+                            self.raster_sprite(v0, v1)
+                        } else {
+                            self.raster_line(v0, v1)
+                        };
+                        self.record_draw(kind, gouraud, 2, [v0, v1, Vertex::default()], pixels);
+                    }
+                    self.vertex_len = 0;
+                }
+            }
+            PrimKind::LineStrip => {
+                if self.vertex_len == 0 {
+                    self.vertex_queue[0] = v;
+                    self.vertex_len = 1;
+                } else {
+                    let v0 = self.vertex_queue[0];
+                    if kick {
+                        let pixels = self.raster_line(v0, v);
+                        self.record_draw(kind, gouraud, 2, [v0, v, Vertex::default()], pixels);
+                    }
+                    self.vertex_queue[0] = v;
+                }
+            }
+            PrimKind::Triangle => {
+                self.vertex_queue[self.vertex_len.min(2)] = v;
+                self.vertex_len += 1;
+                if self.vertex_len >= 3 {
+                    let verts = self.vertex_queue;
+                    if kick {
+                        let pixels = self.raster_triangle(verts[0], verts[1], verts[2], gouraud);
+                        self.record_draw(kind, gouraud, 3, verts, pixels);
+                    }
+                    self.vertex_len = 0;
+                }
+            }
+            PrimKind::TriStrip => {
+                if self.vertex_len < 2 {
+                    self.vertex_queue[self.vertex_len] = v;
+                    self.vertex_len += 1;
+                } else {
+                    let v0 = self.vertex_queue[0];
+                    let v1 = self.vertex_queue[1];
+                    if kick {
+                        let pixels = self.raster_triangle(v0, v1, v, gouraud);
+                        self.record_draw(kind, gouraud, 3, [v0, v1, v], pixels);
+                    }
+                    self.vertex_queue[0] = v1;
+                    self.vertex_queue[1] = v;
+                }
+            }
+            PrimKind::TriFan => {
+                if self.vertex_len < 2 {
+                    self.vertex_queue[self.vertex_len] = v;
+                    self.vertex_len += 1;
+                } else {
+                    let v0 = self.vertex_queue[0];
+                    let v1 = self.vertex_queue[1];
+                    if kick {
+                        let pixels = self.raster_triangle(v0, v1, v, gouraud);
+                        self.record_draw(kind, gouraud, 3, [v0, v1, v], pixels);
+                    }
+                    self.vertex_queue[1] = v;
+                }
+            }
+            PrimKind::Reserved => {}
+        }
+    }
+
+    fn record_draw(
+        &mut self,
+        prim: PrimKind,
+        gouraud: bool,
+        vertex_count: u8,
+        vertices: [Vertex; 3],
+        pixels_written: u32,
+    ) {
+        self.stats.draw_calls += 1;
+        self.stats.pixels_rasterized += pixels_written as u64;
+        if self.draw_calls.len() < MAX_CAPTURED_DRAW_CALLS {
+            let textured = ((self.prim_raw >> 4) & 1) != 0;
+            let alpha_blend = ((self.prim_raw >> 6) & 1) != 0;
+            self.draw_calls.push(DrawCallRecord {
+                index: self.stats.draw_calls,
+                prim,
+                gouraud,
+                textured,
+                alpha_blend,
+                tex0: self.tex0_1,
+                vertex_count,
+                vertices,
+                pixels_written,
+            });
+        }
+    }
+
+    #[inline]
+    fn write_pixel_clipped(&mut self, x: i32, y: i32, rgba: [u8; 4]) -> bool {
+        let (sx0, sy0, sx1, sy1) = self.scissor;
+        if x < sx0 || x > sx1 || y < sy0 || y > sy1 {
+            return false;
+        }
+        if x < 0 || y < 0 || x >= self.fb_width as i32 || y >= self.fb_height as i32 {
+            return false;
+        }
+        let offset =
+            self.fb_base_bytes + ((y as usize) * (self.fb_width as usize) + (x as usize)) * 4;
+        if offset + 4 <= self.vram.len() {
+            self.vram[offset..offset + 4].copy_from_slice(&rgba);
+            return true;
+        }
+        false
+    }
+
+    fn raster_point(&mut self, v: Vertex) -> u32 {
+        u32::from(self.write_pixel_clipped(v.x, v.y, v.rgba))
+    }
+
+    /// Fast horizontal span sprite rasterizer (auto-vectorizes to SSE2/AVX2 chunk stores).
+    fn raster_sprite(&mut self, v0: Vertex, v1: Vertex) -> u32 {
+        let x_min = v0.x.min(v1.x).max(self.scissor.0).max(0);
+        let x_max =
+            v0.x.max(v1.x)
+                .min(self.scissor.2 + 1)
+                .min(self.fb_width as i32);
+        let y_min = v0.y.min(v1.y).max(self.scissor.1).max(0);
+        let y_max =
+            v0.y.max(v1.y)
+                .min(self.scissor.3 + 1)
+                .min(self.fb_height as i32);
+
+        if x_min >= x_max || y_min >= y_max {
+            return 0;
+        }
+
+        let color = v1.rgba;
+        let stride = self.fb_width as usize;
+        let span_px = (x_max - x_min) as usize;
+        let mut total = 0u32;
+
+        for y in y_min..y_max {
+            let row_start = self.fb_base_bytes + ((y as usize) * stride + (x_min as usize)) * 4;
+            let row_end = row_start + span_px * 4;
+            if row_end <= self.vram.len() {
+                for px in self.vram[row_start..row_end].as_chunks_mut::<4>().0 {
+                    *px = color;
+                }
+                total += span_px as u32;
+            }
+        }
+        total
+    }
+
+    fn raster_line(&mut self, v0: Vertex, v1: Vertex) -> u32 {
+        let mut x0 = v0.x;
+        let mut y0 = v0.y;
+        let x1 = v1.x;
+        let y1 = v1.y;
+        let dx = (x1 - x0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let dy = -(y1 - y0).abs();
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        let mut count = 0u32;
+
+        loop {
+            if self.write_pixel_clipped(x0, y0, v1.rgba) {
+                count += 1;
+            }
+            if x0 == x1 && y0 == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x0 += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y0 += sy;
+            }
+        }
+        count
+    }
+
+    fn raster_triangle(&mut self, v0: Vertex, v1: Vertex, v2: Vertex, gouraud: bool) -> u32 {
+        let min_x = v0.x.min(v1.x).min(v2.x).max(self.scissor.0).max(0);
+        let max_x =
+            v0.x.max(v1.x)
+                .max(v2.x)
+                .min(self.scissor.2)
+                .min(self.fb_width as i32 - 1);
+        let min_y = v0.y.min(v1.y).min(v2.y).max(self.scissor.1).max(0);
+        let max_y =
+            v0.y.max(v1.y)
+                .max(v2.y)
+                .min(self.scissor.3)
+                .min(self.fb_height as i32 - 1);
+
+        if min_x > max_x || min_y > max_y {
+            return 0;
+        }
+
+        let edge = |ax: i32, ay: i32, bx: i32, by: i32, px: i32, py: i32| -> i64 {
+            (px as i64 - ax as i64) * (by as i64 - ay as i64)
+                - (py as i64 - ay as i64) * (bx as i64 - ax as i64)
+        };
+
+        let area = edge(v0.x, v0.y, v1.x, v1.y, v2.x, v2.y);
+        if area == 0 {
+            return 0;
+        }
+
+        let (v1, v2, area) = if area < 0 {
+            (v2, v1, -area)
+        } else {
+            (v1, v2, area)
+        };
+
+        let stride = self.fb_width as usize;
+        let mut count = 0u32;
+
+        for y in min_y..=max_y {
+            let row_base = self.fb_base_bytes + (y as usize) * stride * 4;
+            for x in min_x..=max_x {
+                let w0 = edge(v1.x, v1.y, v2.x, v2.y, x, y);
+                let w1 = edge(v2.x, v2.y, v0.x, v0.y, x, y);
+                let w2 = edge(v0.x, v0.y, v1.x, v1.y, x, y);
+                if w0 >= 0 && w1 >= 0 && w2 >= 0 {
+                    let color = if gouraud {
+                        let r = ((w0 * v0.rgba[0] as i64
+                            + w1 * v1.rgba[0] as i64
+                            + w2 * v2.rgba[0] as i64)
+                            / area)
+                            .clamp(0, 255) as u8;
+                        let g = ((w0 * v0.rgba[1] as i64
+                            + w1 * v1.rgba[1] as i64
+                            + w2 * v2.rgba[1] as i64)
+                            / area)
+                            .clamp(0, 255) as u8;
+                        let b = ((w0 * v0.rgba[2] as i64
+                            + w1 * v1.rgba[2] as i64
+                            + w2 * v2.rgba[2] as i64)
+                            / area)
+                            .clamp(0, 255) as u8;
+                        [r, g, b, 0xFF]
+                    } else {
+                        [v2.rgba[0], v2.rgba[1], v2.rgba[2], 0xFF]
+                    };
+                    let idx = row_base + (x as usize) * 4;
+                    if idx + 4 <= self.vram.len() {
+                        self.vram[idx..idx + 4].copy_from_slice(&color);
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    /// Copies the active framebuffer into `out_rgba` (`width * height * 4`, opaque alpha).
+    pub fn scanout_rgba(&self, out_rgba: &mut Vec<u8>) {
+        let width = self.fb_width as usize;
+        let height = self.fb_height as usize;
+        let needed = width * height * 4;
+        out_rgba.resize(needed, 0);
+
+        let src_end = (self.fb_base_bytes + needed).min(self.vram.len());
+        let copy_len = src_end.saturating_sub(self.fb_base_bytes);
+        out_rgba[..copy_len].copy_from_slice(&self.vram[self.fb_base_bytes..src_end]);
+        for px in out_rgba[..copy_len].as_chunks_mut::<4>().0 {
+            px[3] = 0xFF;
+        }
+    }
+
+    /// Copies the active framebuffer into `out_bgra` for zero-conversion GPUI `RenderImage`.
+    pub fn scanout_bgra(&self, out_bgra: &mut Vec<u8>) {
+        let width = self.fb_width as usize;
+        let height = self.fb_height as usize;
+        let needed = width * height * 4;
+        out_bgra.resize(needed, 0);
+
+        let src_end = (self.fb_base_bytes + needed).min(self.vram.len());
+        let src = &self.vram[self.fb_base_bytes..src_end];
+        for (dst, px) in out_bgra
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src.as_chunks::<4>().0.iter())
+        {
+            *dst = [px[2], px[1], px[0], 0xFF];
+        }
+    }
+}

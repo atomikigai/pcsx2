@@ -1,0 +1,457 @@
+//! Bare-metal PS2 emulator headless CLI: run, inspect, disassemble, decompile,
+//! hardware probe, and deterministic microbenchmarks.
+
+#![forbid(unsafe_code)]
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use ps2_core::Ps2Machine;
+use ps2_gs::{VulkanGsRenderer, probe_vulkan};
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+use ps2_jit::NativeJit;
+use ps2_jit::{BlockCache, HostCpuCaps, transform_vertices_fast, transform_vertices_scalar};
+use ps2_re::{AnalysisReport, decode_insn};
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum BenchMode {
+    All,
+    Interp,
+    Ir,
+    Native,
+}
+
+#[derive(Parser)]
+#[command(
+    name = "ps2-cli",
+    about = "Bare-metal PlayStation 2 emulator, reverse-engineering suite & benchmark CLI"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Inspect an ELF or PS2 BIOS ROM (sections, symbols, functions, XREFs, ROMDIR).
+    Inspect {
+        /// Path to an ELF32 or PS2 BIOS image. Omit to inspect the built-in bare-metal demo ELF.
+        file: Option<PathBuf>,
+    },
+    /// Disassemble MIPS R5900 instructions from an ELF or the built-in demo.
+    Disasm {
+        /// Optional ELF file path (defaults to built-in demo ELF).
+        file: Option<PathBuf>,
+        /// Function name or hex address (e.g. `render_frame` or `0x00100080`).
+        #[arg(long)]
+        func: Option<String>,
+        /// Maximum instructions to print when no function filter is given.
+        #[arg(long, default_value_t = 48)]
+        limit: usize,
+    },
+    /// Decompile a PS2 function into C-like pseudocode with hardware MMIO & syscall lifting.
+    Decompile {
+        /// Optional ELF file path (defaults to built-in demo ELF).
+        file: Option<PathBuf>,
+        /// Function name or hex address (defaults to all discovered functions).
+        #[arg(long)]
+        func: Option<String>,
+    },
+    /// Execute a PS2 ELF (or built-in demo) headless for N frames and optionally dump a PPM image.
+    Run {
+        /// Optional ELF file path (defaults to built-in demo ELF).
+        file: Option<PathBuf>,
+        /// Number of NTSC frames to execute.
+        #[arg(long, default_value_t = 5)]
+        frames: u32,
+        /// Optional output PPM framebuffer path.
+        #[arg(long)]
+        dump_ppm: Option<PathBuf>,
+    },
+    /// Benchmark EE interpreter, Micro-IR JIT, Native x86_64 Dynarec, and Vulkan GS.
+    Bench {
+        /// Number of frames / workload scale to benchmark.
+        #[arg(long, default_value_t = 60)]
+        frames: u32,
+        /// Execution engine to benchmark (all, interp, ir, native).
+        #[arg(long, value_enum, default_value_t = BenchMode::All)]
+        engine: BenchMode,
+        /// Number of ALU/MMI/fastmem kernel iterations for CPU throughput comparison.
+        #[arg(long, default_value_t = 40_000)]
+        iters: u32,
+    },
+    /// Probe host CPU SIMD extensions and native Vulkan (`ash`) devices.
+    HardwareInfo,
+}
+
+fn load_machine_and_report(file: Option<&PathBuf>) -> Result<(Ps2Machine, AnalysisReport), String> {
+    let mut machine = Ps2Machine::new();
+    match file {
+        None => {
+            machine
+                .load_builtin_demo()
+                .map_err(|e| format!("failed to load built-in demo: {e}"))?;
+            let elf = machine.loaded_elf.clone().expect("demo ELF loaded");
+            let report = AnalysisReport::analyze_elf(&elf, &machine.mem);
+            Ok((machine, report))
+        }
+        Some(path) => {
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+            if bytes.starts_with(&[0x7F, b'E', b'L', b'F']) {
+                machine
+                    .load_elf_bytes(&bytes)
+                    .map_err(|e| format!("ELF parse error: {e}"))?;
+                let elf = machine.loaded_elf.clone().expect("ELF loaded");
+                let report = AnalysisReport::analyze_elf(&elf, &machine.mem);
+                Ok((machine, report))
+            } else if bytes.len() > 17 * 2048
+                && (bytes[16 * 2048 + 1..16 * 2048 + 6] == *b"CD001"
+                    || (bytes.len() > 17 * 2352
+                        && bytes[16 * 2352 + 25..16 * 2352 + 30] == *b"CD001"))
+            {
+                machine
+                    .load_iso_bytes(&bytes)
+                    .map_err(|e| format!("ISO9660 parse error: {e}"))?;
+                let elf = machine.loaded_elf.clone().expect("ISO BOOT2 ELF loaded");
+                let report = AnalysisReport::analyze_elf(&elf, &machine.mem);
+                Ok((machine, report))
+            } else {
+                machine
+                    .load_bios_bytes(&bytes)
+                    .map_err(|e| format!("BIOS parse error: {e}"))?;
+                let bios = machine.loaded_bios.clone().expect("BIOS loaded");
+                let report = AnalysisReport::analyze_bios(&bios, &machine.mem);
+                Ok((machine, report))
+            }
+        }
+    }
+}
+
+fn write_ppm(path: &PathBuf, width: u32, height: u32, rgba: &[u8]) -> std::io::Result<()> {
+    let mut out = Vec::with_capacity(32 + (width as usize) * (height as usize) * 3);
+    let header = format!("P6\n{width} {height}\n255\n");
+    out.extend_from_slice(header.as_bytes());
+    for px in rgba.as_chunks::<4>().0 {
+        out.push(px[0]);
+        out.push(px[1]);
+        out.push(px[2]);
+    }
+    std::fs::write(path, out)
+}
+
+fn run_cli(cli: Cli) -> Result<(), String> {
+    match cli.cmd {
+        Command::Inspect { file } => {
+            let (machine, report) = load_machine_and_report(file.as_ref())?;
+            if let Some(bios) = &report.bios_info {
+                println!(
+                    "PS2 BIOS ROM · ROMVER: {} · Region: {} · Date: {} · {} modules",
+                    bios.version_str,
+                    bios.region,
+                    bios.build_date,
+                    bios.modules.len()
+                );
+                for m in bios.modules.iter().take(32) {
+                    println!(
+                        "  {:<12} offset=0x{:06X}  size={:>7} B",
+                        m.name, m.offset, m.size
+                    );
+                }
+            } else if let Some(elf) = &machine.loaded_elf {
+                println!(
+                    "PS2 ELF32 · entry=0x{:08X} · segments={} · sections={} · symbols={} · functions={}",
+                    elf.entry_point,
+                    elf.segments.len(),
+                    elf.sections.len(),
+                    elf.symbols.len(),
+                    report.functions.len()
+                );
+                for f in &report.functions {
+                    println!(
+                        "  {:08X}..{:08X}  {:<20} blocks={} insns={} calls={} callers={} syscalls={}",
+                        f.start_addr,
+                        f.end_addr,
+                        f.name,
+                        f.blocks.len(),
+                        f.insn_count(),
+                        f.calls_out.len(),
+                        f.callers.len(),
+                        f.syscalls.len()
+                    );
+                }
+            }
+        }
+        Command::Disasm { file, func, limit } => {
+            let (machine, report) = load_machine_and_report(file.as_ref())?;
+            if let Some(query) = func {
+                let target_fn = report
+                    .functions
+                    .iter()
+                    .find(|f| {
+                        f.name == query
+                            || format!("0x{:08X}", f.start_addr).eq_ignore_ascii_case(&query)
+                    })
+                    .ok_or_else(|| format!("function `{query}` not found"))?;
+                println!(
+                    "; {} @ 0x{:08X}..0x{:08X}",
+                    target_fn.name, target_fn.start_addr, target_fn.end_addr
+                );
+                for b in &target_fn.blocks {
+                    println!("loc_{:08X}:", b.start_addr);
+                    for insn in &b.insns {
+                        println!("  {}", insn.format_line());
+                    }
+                }
+            } else {
+                let mut pc = machine.ee.pc;
+                for _ in 0..limit {
+                    let insn = decode_insn(pc, machine.mem.fetch_u32(pc));
+                    println!("{}", insn.format_line());
+                    pc = pc.wrapping_add(4);
+                }
+            }
+        }
+        Command::Decompile { file, func } => {
+            let (_machine, report) = load_machine_and_report(file.as_ref())?;
+            if let Some(query) = func {
+                let code = report
+                    .decompile_by_query(&query)
+                    .ok_or_else(|| format!("function `{query}` not found"))?;
+                println!("{code}");
+            } else {
+                for idx in 0..report.functions.len() {
+                    if let Some(code) = report.decompile_index(idx) {
+                        println!("{code}");
+                    }
+                }
+            }
+        }
+        Command::Run {
+            file,
+            frames,
+            dump_ppm,
+        } => {
+            let (mut machine, _) = load_machine_and_report(file.as_ref())?;
+            let t0 = Instant::now();
+            for _ in 0..frames {
+                machine.run_frame();
+            }
+            let elapsed = t0.elapsed();
+            let fps = (frames as f64) / elapsed.as_secs_f64().max(1e-9);
+            println!(
+                "Executed {frames} frames in {:.2} ms ({fps:.1} FPS) · insns={} · syscalls={} · dma={} ({} qw) · gs_draws={} · pixels={}",
+                elapsed.as_secs_f64() * 1000.0,
+                machine.ee.insns_executed,
+                machine.syscall_log().len(),
+                machine.dmac.total_transfers,
+                machine.dmac.total_qwords,
+                machine.gs.stats.draw_calls,
+                machine.gs.stats.pixels_rasterized
+            );
+            if let Some(ppm_path) = dump_ppm {
+                let mut rgba = Vec::new();
+                machine.gs.scanout_rgba(&mut rgba);
+                write_ppm(&ppm_path, machine.gs.fb_width, machine.gs.fb_height, &rgba)
+                    .map_err(|e| format!("failed to write PPM {}: {e}", ppm_path.display()))?;
+                println!(
+                    "Saved {}x{} framebuffer to {}",
+                    machine.gs.fb_width,
+                    machine.gs.fb_height,
+                    ppm_path.display()
+                );
+            }
+        }
+        Command::Bench {
+            frames,
+            engine,
+            iters,
+        } => {
+            // Prepare a compute-heavy R5900 + MMI + fastmem straight-line kernel (60 insns/block)
+            // so `cortana perf compare` measures genuine Interpreter vs Native x86_64 Dynarec throughput.
+            let load_compute_kernel = |m: &mut Ps2Machine| {
+                m.reset();
+                let mut prog: Vec<u32> = Vec::with_capacity(64);
+                prog.push(0x3C08_0020); // lui $t0, 0x0020 (fastmem scratch base)
+                prog.push(0x2409_0007); // addiu $t1, $zero, 7
+                prog.push(0x240A_0013); // addiu $t2, $zero, 19
+                for _ in 0..12 {
+                    prog.push(0x012A_4821); // addu $t1, $t1, $t2
+                    prog.push(0xAD09_0000); // sw   $t1, 0($t0)  (fastmem store)
+                    prog.push(0x8D0B_0000); // lw   $t3, 0($t0)  (fastmem load)
+                    prog.push((0x1C << 26) | (9 << 21) | (11 << 16) | (10 << 11) | 0x08); // paddw $t2, $t1, $t3
+                }
+                prog.push(0x0804_0000); // j 0x0010_0000
+                prog.push(0x0000_0000); // nop
+                for (i, &w) in prog.iter().enumerate() {
+                    let off = 0x0010_0000 + i * 4;
+                    m.mem.ram_mut()[off..off + 4].copy_from_slice(&w.to_le_bytes());
+                }
+                m.ee.reset_for_elf(0x0010_0000);
+                prog.len() as u64
+            };
+
+            let blocks_per_run = iters.max(1);
+
+            if matches!(engine, BenchMode::All | BenchMode::Interp) {
+                let mut m = Ps2Machine::new();
+                let block_len = load_compute_kernel(&mut m);
+                let target_insns = (blocks_per_run as u64) * block_len;
+                let t0 = Instant::now();
+                while m.ee.insns_executed < target_insns {
+                    m.step();
+                }
+                let dt = t0.elapsed().as_secs_f64().max(1e-9);
+                println!(
+                    "Interpreter (ALU+MMI+RAM) : {:.2} ms · {:.2} MIPS ({} insns)",
+                    dt * 1000.0,
+                    (m.ee.insns_executed as f64) / dt / 1e6,
+                    m.ee.insns_executed
+                );
+            }
+
+            if matches!(engine, BenchMode::All | BenchMode::Ir) {
+                let mut m = Ps2Machine::new();
+                load_compute_kernel(&mut m);
+                let mut cache = BlockCache::new();
+                let t0 = Instant::now();
+                for _ in 0..blocks_per_run {
+                    cache.execute_block(&mut m);
+                }
+                let dt = t0.elapsed().as_secs_f64().max(1e-9);
+                println!(
+                    "Micro-IR BlockJIT         : {:.2} ms · {:.2} MIPS (blocks={}, hits={}, fused={})",
+                    dt * 1000.0,
+                    (cache.stats.guest_insns_executed as f64) / dt / 1e6,
+                    cache.stats.blocks_compiled,
+                    cache.stats.cache_hits,
+                    cache.stats.total_fused_consts
+                );
+            }
+
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+            if matches!(engine, BenchMode::All | BenchMode::Native) {
+                let mut m = Ps2Machine::new();
+                let block_len = load_compute_kernel(&mut m);
+                let target_insns =
+                    ((blocks_per_run as u64) * block_len).min(u32::MAX as u64) as u32;
+                let mut jit = NativeJit::new(4 * 1024 * 1024)?;
+                let t0 = Instant::now();
+                jit.execute_budget(&mut m, target_insns);
+                let dt = t0.elapsed().as_secs_f64().max(1e-9);
+                println!(
+                    "Native Tier-2 x86_64 JIT  : {:.2} ms · {:.2} MIPS (blocks={}, code={} B, chains={}, rcache_hits={})",
+                    dt * 1000.0,
+                    (jit.stats.guest_insns_executed as f64) / dt / 1e6,
+                    jit.stats.blocks_compiled,
+                    jit.stats.code_bytes_emitted,
+                    jit.stats.self_chained_loops,
+                    jit.stats.reg_cache_hits
+                );
+            }
+
+            if matches!(engine, BenchMode::All) {
+                let mut demo = Ps2Machine::new();
+                demo.load_builtin_demo()
+                    .map_err(|e| format!("demo load error: {e}"))?;
+                let t_gs = Instant::now();
+                for _ in 0..frames {
+                    demo.run_frame();
+                }
+                let dt_gs = t_gs.elapsed().as_secs_f64().max(1e-9);
+                println!(
+                    "Full Pipeline SW GS ({frames}f) : {:.2} ms · {:.1} FPS · {} px rasterized",
+                    dt_gs * 1000.0,
+                    (frames as f64) / dt_gs,
+                    demo.gs.stats.pixels_rasterized
+                );
+
+                if let Ok(mut vk) = VulkanGsRenderer::new(demo.gs.fb_width, demo.gs.fb_height) {
+                    let draws = demo.gs.captured_draw_calls().to_vec();
+                    let t_vk = Instant::now();
+                    for _ in 0..frames {
+                        vk.render_draw_calls(&draws, None)?;
+                    }
+                    let dt_vk = t_vk.elapsed().as_secs_f64().max(1e-9);
+                    println!(
+                        "Vulkan GPU Graphics ({frames}f): {:.2} ms · {:.1} FPS · tris={} · last={} us ({})",
+                        dt_vk * 1000.0,
+                        (frames as f64) / dt_vk,
+                        vk.stats.gpu_triangles_drawn,
+                        vk.stats.last_submit_us,
+                        vk.stats.device_name
+                    );
+                }
+
+                // VU1 4x4 Matrix x 1M Vertices: Scalar vs AVX2+FMA SIMD
+                let mat = [
+                    [1.2, 0.1, -0.2, 0.0],
+                    [-0.1, 1.3, 0.2, 0.0],
+                    [0.2, -0.1, 0.9, 0.0],
+                    [160.0, 112.0, 0.5, 1.0],
+                ];
+                let n_verts = 500_000usize;
+                let in_v = vec![[12.5f32, -8.25, 4.0, 1.0]; n_verts];
+                let mut out_v = vec![[0.0f32; 4]; n_verts];
+                let t_sc = Instant::now();
+                transform_vertices_scalar(&mat, &in_v, &mut out_v);
+                let dt_sc = t_sc.elapsed().as_secs_f64().max(1e-9);
+                let t_avx = Instant::now();
+                let backend = transform_vertices_fast(&mat, &in_v, &mut out_v);
+                let dt_avx = t_avx.elapsed().as_secs_f64().max(1e-9);
+                println!(
+                    "VU1 4x4 Transform (500k v): Scalar {:.2} ms ({:.1} Mv/s) vs {backend} {:.2} ms ({:.1} Mv/s, {:.2}x)",
+                    dt_sc * 1000.0,
+                    (n_verts as f64) / dt_sc / 1e6,
+                    dt_avx * 1000.0,
+                    (n_verts as f64) / dt_avx / 1e6,
+                    dt_sc / dt_avx
+                );
+            }
+        }
+        Command::HardwareInfo => {
+            let cpu = HostCpuCaps::detect();
+            println!(
+                "CPU: {} · {} cores · SIMD: {} · recommended code cache: {} MiB",
+                cpu.arch,
+                cpu.logical_cores,
+                cpu.simd_profile(),
+                cpu.recommended_code_cache_mib
+            );
+            let vk = probe_vulkan();
+            println!(
+                "Vulkan (ash): available={} · loader={}",
+                vk.available,
+                vk.loader_version.as_deref().unwrap_or("none")
+            );
+            if let Some(err) = &vk.error {
+                println!("  note: {err}");
+            }
+            for dev in &vk.devices {
+                println!(
+                    "  - {} [{}] · API {} · VRAM {} MiB · gfx_q={} compute_q={}",
+                    dev.name,
+                    dev.kind.label(),
+                    dev.api_version,
+                    dev.vram_mib,
+                    dev.graphics_queues,
+                    dev.compute_queues
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run_cli(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}

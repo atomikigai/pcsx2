@@ -1,0 +1,517 @@
+//! EE DMAC (Direct Memory Access Controller) with real GIF Path 3 Normal & Chain
+//! transfers plus Scratchpad DMA and live RE transfer telemetry.
+
+#![forbid(unsafe_code)]
+
+use ps2_gs::GsState;
+
+use crate::memory::{MemoryMap, resolve_ee_addr};
+use crate::sif::SifBridge;
+use crate::vif::VifUnit;
+use crate::vu::VuUnit;
+
+/// Maximum DMA transfer events retained for live RE inspection.
+const MAX_DMA_LOG: usize = 128;
+
+/// Named EE DMAC channel IDs (mapped at `0x1000_8000..0x1000_D400`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DmaChannelId {
+    Vif0 = 0,
+    Vif1 = 1,
+    Gif = 2,
+    FromIpu = 3,
+    ToIpu = 4,
+    Sif0 = 5,
+    Sif1 = 6,
+    Sif2 = 7,
+    FromSpr = 8,
+    ToSpr = 9,
+}
+
+impl DmaChannelId {
+    pub const fn from_io_offset(offset: usize) -> Option<Self> {
+        match offset & 0xFC00 {
+            0x8000 => Some(Self::Vif0),
+            0x9000 => Some(Self::Vif1),
+            0xA000 => Some(Self::Gif),
+            0xB000 => Some(Self::FromIpu),
+            0xB400 => Some(Self::ToIpu),
+            0xC000 => Some(Self::Sif0),
+            0xC400 => Some(Self::Sif1),
+            0xC800 => Some(Self::Sif2),
+            0xD000 => Some(Self::FromSpr),
+            0xD400 => Some(Self::ToSpr),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Vif0 => "VIF0",
+            Self::Vif1 => "VIF1",
+            Self::Gif => "GIF",
+            Self::FromIpu => "fromIPU",
+            Self::ToIpu => "toIPU",
+            Self::Sif0 => "SIF0",
+            Self::Sif1 => "SIF1",
+            Self::Sif2 => "SIF2",
+            Self::FromSpr => "fromSPR",
+            Self::ToSpr => "toSPR",
+        }
+    }
+}
+
+/// Registers for a single DMAC channel.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DmaChannel {
+    pub chcr: u32,
+    pub madr: u32,
+    pub qwc: u32,
+    pub tadr: u32,
+    pub asr0: u32,
+    pub asr1: u32,
+    pub sadr: u32,
+}
+
+/// Recorded DMA transfer event for reverse engineering and performance analysis.
+#[derive(Debug, Clone, Copy)]
+pub struct DmaTransferEvent {
+    pub channel: DmaChannelId,
+    pub mode: u8,
+    pub start_addr: u32,
+    pub qwords_transferred: u32,
+}
+
+/// EE DMAC state (10 channels + global control registers).
+#[derive(Debug, Clone)]
+pub struct Dmac {
+    pub channels: [DmaChannel; 10],
+    pub d_ctrl: u32,
+    pub d_stat: u32,
+    pub d_pcr: u32,
+    pub d_sqwc: u32,
+    pub d_rbsr: u32,
+    pub d_rbor: u32,
+    pub d_stadr: u32,
+    pub total_transfers: u64,
+    pub total_qwords: u64,
+    log: Vec<DmaTransferEvent>,
+}
+
+impl Default for Dmac {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Dmac {
+    pub fn new() -> Self {
+        Self {
+            channels: [DmaChannel::default(); 10],
+            d_ctrl: 1, // DMAE enabled by default for bare ELF execution
+            d_stat: 0,
+            d_pcr: 0,
+            d_sqwc: 0,
+            d_rbsr: 0,
+            d_rbor: 0,
+            d_stadr: 0,
+            total_transfers: 0,
+            total_qwords: 0,
+            log: Vec::with_capacity(MAX_DMA_LOG),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    pub fn recent_transfers(&self) -> &[DmaTransferEvent] {
+        &self.log
+    }
+
+    pub fn read32(&self, offset: usize) -> u32 {
+        if let Some(ch_id) = DmaChannelId::from_io_offset(offset) {
+            let ch = &self.channels[ch_id as usize];
+            return match offset & 0xFF {
+                0x00 => ch.chcr,
+                0x10 => ch.madr,
+                0x20 => ch.qwc,
+                0x30 => ch.tadr,
+                0x40 => ch.asr0,
+                0x50 => ch.asr1,
+                0x80 => ch.sadr,
+                _ => 0,
+            };
+        }
+        match offset {
+            0xE000 => self.d_ctrl,
+            0xE010 => self.d_stat,
+            0xE020 => self.d_pcr,
+            0xE030 => self.d_sqwc,
+            0xE040 => self.d_rbsr,
+            0xE050 => self.d_rbor,
+            0xE060 => self.d_stadr,
+            _ => 0,
+        }
+    }
+
+    /// Writes a 32-bit DMAC register, immediately executing a channel transfer if `CHCR.STR` is set.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write32(
+        &mut self,
+        offset: usize,
+        val: u32,
+        mem: &mut MemoryMap,
+        gs: &mut GsState,
+        sif: &mut SifBridge,
+        vif0: &mut VifUnit,
+        vif1: &mut VifUnit,
+        vu0: &mut VuUnit,
+        vu1: &mut VuUnit,
+    ) {
+        if let Some(ch_id) = DmaChannelId::from_io_offset(offset) {
+            let idx = ch_id as usize;
+            match offset & 0xFF {
+                0x00 => {
+                    self.channels[idx].chcr = val;
+                    if (val & (1 << 8)) != 0 {
+                        self.execute_channel(ch_id, mem, gs, sif, vif0, vif1, vu0, vu1);
+                    }
+                }
+                0x10 => self.channels[idx].madr = val & 0x7FFF_FFF0,
+                0x20 => self.channels[idx].qwc = val & 0xFFFF,
+                0x30 => self.channels[idx].tadr = val & 0x7FFF_FFF0,
+                0x40 => self.channels[idx].asr0 = val & 0x7FFF_FFF0,
+                0x50 => self.channels[idx].asr1 = val & 0x7FFF_FFF0,
+                0x80 => self.channels[idx].sadr = val & 0x3FF0,
+                _ => {}
+            }
+            return;
+        }
+        match offset {
+            0xE000 => self.d_ctrl = val,
+            0xE010 => {
+                // Lower 16 bits: write-1-to-clear CIS; upper 16 bits: write-1-to-toggle CIM.
+                let cis_clear = val & 0xFFFF;
+                let cim_toggle = val & 0xFFFF_0000;
+                self.d_stat = (self.d_stat & !cis_clear) ^ cim_toggle;
+            }
+            0xE020 => self.d_pcr = val,
+            0xE030 => self.d_sqwc = val,
+            0xE040 => self.d_rbsr = val,
+            0xE050 => self.d_rbor = val,
+            0xE060 => self.d_stadr = val,
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_channel(
+        &mut self,
+        ch_id: DmaChannelId,
+        mem: &mut MemoryMap,
+        gs: &mut GsState,
+        sif: &mut SifBridge,
+        vif0: &mut VifUnit,
+        vif1: &mut VifUnit,
+        vu0: &mut VuUnit,
+        vu1: &mut VuUnit,
+    ) {
+        let idx = ch_id as usize;
+        let chcr = self.channels[idx].chcr;
+        let mode = ((chcr >> 2) & 0x3) as u8;
+        let start_addr = if mode == 1 {
+            self.channels[idx].tadr
+        } else {
+            self.channels[idx].madr
+        };
+
+        let transferred = match ch_id {
+            DmaChannelId::Vif0 => self.run_vif_dma(DmaChannelId::Vif0, mode, mem, vif0, vu0, None),
+            DmaChannelId::Vif1 => {
+                self.run_vif_dma(DmaChannelId::Vif1, mode, mem, vif1, vu1, Some(gs))
+            }
+            DmaChannelId::Gif => self.run_gif_dma(mode, mem, gs),
+            DmaChannelId::Sif0 => self.run_sif0_dma(mem, sif),
+            DmaChannelId::Sif1 => self.run_sif1_dma(mem, sif),
+            DmaChannelId::ToSpr => self.run_spr_dma(true, mem),
+            DmaChannelId::FromSpr => self.run_spr_dma(false, mem),
+            _ => {
+                let qwc = self.channels[idx].qwc;
+                self.channels[idx].qwc = 0;
+                qwc
+            }
+        };
+
+        // Mark channel complete: clear STR (bit 8), raise channel interrupt status bit.
+        self.channels[idx].chcr &= !(1 << 8);
+        self.d_stat |= 1 << idx;
+
+        self.total_transfers += 1;
+        self.total_qwords += transferred as u64;
+        if self.log.len() >= MAX_DMA_LOG {
+            self.log.remove(0);
+        }
+        self.log.push(DmaTransferEvent {
+            channel: ch_id,
+            mode,
+            start_addr,
+            qwords_transferred: transferred,
+        });
+    }
+
+    fn dma_addr_to_vaddr(addr: u32) -> u32 {
+        // Bit 31 selects Scratchpad (0x7000_0000 + offset)
+        if (addr & 0x8000_0000) != 0 {
+            0x7000_0000 | (addr & 0x3FF0)
+        } else {
+            addr & 0x01FF_FFF0
+        }
+    }
+
+    fn run_gif_dma(&mut self, mode: u8, mem: &MemoryMap, gs: &mut GsState) -> u32 {
+        let ch = &mut self.channels[DmaChannelId::Gif as usize];
+        let mut total_qwc = 0u32;
+
+        if mode == 0 {
+            // Normal mode: linear burst of `QWC` 128-bit qwords from `MADR`.
+            let mut addr = Self::dma_addr_to_vaddr(ch.madr);
+            let count = ch.qwc;
+            for _ in 0..count {
+                let qw = mem.read_u128_raw(resolve_ee_addr(addr));
+                gs.push_gif_qword(qw);
+                addr = addr.wrapping_add(16);
+                total_qwc += 1;
+            }
+            ch.madr = ch.madr.wrapping_add(count * 16);
+            ch.qwc = 0;
+            return total_qwc;
+        }
+
+        // Chain mode (`MOD == 1`): follow 128-bit DMAtags with a safety step budget.
+        let mut steps = 0u32;
+        let tte = ((ch.chcr >> 6) & 1) != 0;
+        let mut asp = ((ch.chcr >> 4) & 3) as u8;
+
+        while steps < 4096 {
+            steps += 1;
+            let tag_vaddr = Self::dma_addr_to_vaddr(ch.tadr);
+            let tag_qw = mem.read_u128_raw(resolve_ee_addr(tag_vaddr));
+            let tag_lo = tag_qw as u64;
+            let qwc = (tag_lo & 0xFFFF) as u32;
+            let id = ((tag_lo >> 28) & 0x7) as u8;
+            let irq = ((tag_lo >> 31) & 1) != 0;
+            let next_addr = ((tag_lo >> 32) & 0x7FFF_FFF0) as u32;
+
+            // Update upper 16 bits of CHCR with tag bits 16..32
+            ch.chcr = (ch.chcr & 0xFFFF) | (((tag_lo >> 16) as u32) << 16);
+
+            let (data_src, next_tadr, end_chain) = match id {
+                0 => (next_addr, ch.tadr.wrapping_add(16), true), // REFE
+                1 => (
+                    ch.tadr.wrapping_add(16),
+                    ch.tadr.wrapping_add(16 + qwc * 16),
+                    false,
+                ), // CNT
+                2 => (ch.tadr.wrapping_add(16), next_addr, false), // NEXT
+                3 | 4 => (next_addr, ch.tadr.wrapping_add(16), false), // REF / REFS
+                5 => {
+                    // CALL
+                    let ret = ch.tadr.wrapping_add(16 + qwc * 16);
+                    if asp == 0 {
+                        ch.asr0 = ret;
+                        asp = 1;
+                    } else if asp == 1 {
+                        ch.asr1 = ret;
+                        asp = 2;
+                    }
+                    (ch.tadr.wrapping_add(16), next_addr, false)
+                }
+                6 => {
+                    // RET
+                    let (ret_addr, done) = match asp {
+                        2 => {
+                            asp = 1;
+                            (ch.asr1, false)
+                        }
+                        1 => {
+                            asp = 0;
+                            (ch.asr0, false)
+                        }
+                        _ => (ch.tadr.wrapping_add(16 + qwc * 16), true),
+                    };
+                    (ch.tadr.wrapping_add(16), ret_addr, done)
+                }
+                _ => (
+                    ch.tadr.wrapping_add(16),
+                    ch.tadr.wrapping_add(16 + qwc * 16),
+                    true,
+                ), // END (7)
+            };
+
+            // If TTE is set, transfer upper 64 bits of the tag (rare for GIF, common for VIF).
+            if tte && matches!(id, 1 | 2 | 5 | 6 | 7) {
+                let _ = tag_qw >> 64;
+            }
+
+            let mut src = Self::dma_addr_to_vaddr(data_src);
+            for _ in 0..qwc {
+                let qw = mem.read_u128_raw(resolve_ee_addr(src));
+                gs.push_gif_qword(qw);
+                src = src.wrapping_add(16);
+                total_qwc += 1;
+            }
+
+            ch.madr = data_src.wrapping_add(qwc * 16);
+            ch.tadr = next_tadr;
+            ch.qwc = 0;
+
+            let tie = ((ch.chcr >> 7) & 1) != 0;
+            if end_chain || (tie && irq) {
+                break;
+            }
+        }
+        ch.chcr = (ch.chcr & !(3 << 4)) | ((asp as u32) << 4);
+        total_qwc
+    }
+
+    fn run_spr_dma(&mut self, to_spr: bool, mem: &mut MemoryMap) -> u32 {
+        let ch_id = if to_spr {
+            DmaChannelId::ToSpr
+        } else {
+            DmaChannelId::FromSpr
+        };
+        let ch = &mut self.channels[ch_id as usize];
+        let count = ch.qwc;
+        let mut madr = ch.madr & 0x01FF_FFF0;
+        let mut sadr = ch.sadr & 0x3FF0;
+
+        for _ in 0..count {
+            if to_spr {
+                let qw = mem.read_u128_raw(resolve_ee_addr(madr));
+                mem.write_u128_raw(resolve_ee_addr(0x7000_0000 | sadr), qw);
+            } else {
+                let qw = mem.read_u128_raw(resolve_ee_addr(0x7000_0000 | sadr));
+                mem.write_u128_raw(resolve_ee_addr(madr), qw);
+            }
+            madr = (madr + 16) & 0x01FF_FFF0;
+            sadr = (sadr + 16) & 0x3FF0;
+        }
+        ch.madr = madr;
+        ch.sadr = sadr;
+        ch.qwc = 0;
+        count
+    }
+
+    /// EE DMAC ch0/ch1 (`VIF0`/`VIF1`): streams Normal or Chain DMA qwords into VIF0/VIF1.
+    fn run_vif_dma(
+        &mut self,
+        ch_id: DmaChannelId,
+        mode: u8,
+        mem: &MemoryMap,
+        vif: &mut VifUnit,
+        vu: &mut VuUnit,
+        mut gs: Option<&mut GsState>,
+    ) -> u32 {
+        let ch = &mut self.channels[ch_id as usize];
+        let mut total_qwc = 0u32;
+
+        if mode == 0 {
+            let mut addr = Self::dma_addr_to_vaddr(ch.madr);
+            let count = ch.qwc;
+            for _ in 0..count {
+                let qw = mem.read_u128_raw(resolve_ee_addr(addr));
+                vif.push_qword(qw, vu, gs.as_deref_mut());
+                addr = addr.wrapping_add(16);
+                total_qwc += 1;
+            }
+            ch.madr = ch.madr.wrapping_add(count * 16);
+            ch.qwc = 0;
+            return total_qwc;
+        }
+
+        // Chain mode (`MOD == 1`) with optional TTE (upper 64 bits of DMAtag carry 2 VIFcodes!)
+        let tte = ((ch.chcr >> 6) & 1) != 0;
+        let mut steps = 0u32;
+        while steps < 4096 {
+            steps += 1;
+            let tag_qw = mem.read_u128_raw(resolve_ee_addr(Self::dma_addr_to_vaddr(ch.tadr)));
+            let tag_lo = tag_qw as u64;
+            let qwc = (tag_lo & 0xFFFF) as u32;
+            let id = ((tag_lo >> 28) & 0x7) as u8;
+            let next_addr = ((tag_lo >> 32) & 0x7FFF_FFF0) as u32;
+
+            let (data_src, next_tadr, end_chain) = match id {
+                0 => (next_addr, ch.tadr.wrapping_add(16), true),
+                1 => (
+                    ch.tadr.wrapping_add(16),
+                    ch.tadr.wrapping_add(16 + qwc * 16),
+                    false,
+                ),
+                2 => (ch.tadr.wrapping_add(16), next_addr, false),
+                3 | 4 => (next_addr, ch.tadr.wrapping_add(16), false),
+                _ => (
+                    ch.tadr.wrapping_add(16),
+                    ch.tadr.wrapping_add(16 + qwc * 16),
+                    true,
+                ),
+            };
+
+            if tte && matches!(id, 1 | 2 | 5 | 6 | 7) {
+                let hi = (tag_qw >> 64) as u64;
+                vif.push_word(hi as u32, vu, gs.as_deref_mut());
+                vif.push_word((hi >> 32) as u32, vu, gs.as_deref_mut());
+            }
+
+            let mut src = Self::dma_addr_to_vaddr(data_src);
+            for _ in 0..qwc {
+                let qw = mem.read_u128_raw(resolve_ee_addr(src));
+                vif.push_qword(qw, vu, gs.as_deref_mut());
+                src = src.wrapping_add(16);
+                total_qwc += 1;
+            }
+            ch.madr = data_src.wrapping_add(qwc * 16);
+            ch.tadr = next_tadr;
+            ch.qwc = 0;
+            if end_chain {
+                break;
+            }
+        }
+        total_qwc
+    }
+
+    /// EE DMAC ch5 (`SIF0`): pulls 128-bit qwords from IOP→EE SIF0 FIFO into EE RAM.
+    fn run_sif0_dma(&mut self, mem: &mut MemoryMap, sif: &mut SifBridge) -> u32 {
+        let ch = &mut self.channels[DmaChannelId::Sif0 as usize];
+        let count = ch.qwc;
+        let mut addr = Self::dma_addr_to_vaddr(ch.madr);
+        let mut transferred = 0u32;
+
+        for _ in 0..count {
+            let Some(qw) = sif.pop_sif0_qword() else {
+                break;
+            };
+            mem.write_u128_raw(resolve_ee_addr(addr), qw);
+            addr = addr.wrapping_add(16);
+            transferred += 1;
+        }
+        ch.madr = ch.madr.wrapping_add(transferred * 16);
+        ch.qwc = ch.qwc.saturating_sub(transferred);
+        transferred
+    }
+
+    /// EE DMAC ch6 (`SIF1`): pushes 128-bit qwords from EE RAM into EE→IOP SIF1 FIFO.
+    fn run_sif1_dma(&mut self, mem: &MemoryMap, sif: &mut SifBridge) -> u32 {
+        let ch = &mut self.channels[DmaChannelId::Sif1 as usize];
+        let count = ch.qwc;
+        let mut addr = Self::dma_addr_to_vaddr(ch.madr);
+        for _ in 0..count {
+            let qw = mem.read_u128_raw(resolve_ee_addr(addr));
+            sif.push_sif1_qword(qw);
+            addr = addr.wrapping_add(16);
+        }
+        ch.madr = ch.madr.wrapping_add(count * 16);
+        ch.qwc = 0;
+        count
+    }
+}
