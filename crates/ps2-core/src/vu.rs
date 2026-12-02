@@ -803,10 +803,10 @@ impl VuUnit {
                 self.set_vi(it & 15, v[lane].to_bits() as u16);
             }
             0x05 => {
-                // ISW is, imm11(it)
-                let addr = self.vi[it & 15].wrapping_add(imm11 as u16);
+                // ISW it, imm11(is): store low 16 bits of vi[it] into (vi[is] + imm11)
+                let addr = self.vi[is & 15].wrapping_add(imm11 as u16);
                 let mut cur = self.read_data_vec4(addr);
-                let val = f32::from_bits(self.vi[is & 15] as u32);
+                let val = f32::from_bits(self.vi[it & 15] as u32);
                 apply_mask(&mut cur, [val; 4], dest);
                 self.write_data_vec4(addr, cur);
             }
@@ -1021,10 +1021,10 @@ impl VuUnit {
                                 self.set_vi(it & 15, v[lane].to_bits() as u16);
                             }
                             0x3F => {
-                                // ISWR is, (it)
-                                let addr = self.vi[it & 15];
+                                // ISWR it, (is): store low 16 bits of vi[it] into (vi[is])
+                                let addr = self.vi[is & 15];
                                 let mut cur = self.read_data_vec4(addr);
-                                let val = f32::from_bits(self.vi[is & 15] as u32);
+                                let val = f32::from_bits(self.vi[it & 15] as u32);
                                 apply_mask(&mut cur, [val; 4], dest);
                                 self.write_data_vec4(addr, cur);
                             }

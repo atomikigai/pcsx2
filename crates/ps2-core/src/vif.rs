@@ -278,7 +278,7 @@ impl VifUnit {
                 self.base
             };
         }
-        vu.run_microprogram(entry_pc, gs, 4096);
+        vu.run_microprogram(entry_pc, gs, 65_536);
     }
 
     fn decode_vifcode(&mut self, word: u32, vu: &mut VuUnit, gs: Option<&mut GsState>) {

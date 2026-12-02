@@ -98,6 +98,7 @@ pub struct Dmac {
     pub total_qwords: u64,
     pub ram_code_dirty: bool,
     sif0_end: bool,
+    to_ipu_end: bool,
     log: Vec<DmaTransferEvent>,
 }
 
@@ -122,6 +123,7 @@ impl Dmac {
             total_qwords: 0,
             ram_code_dirty: false,
             sif0_end: false,
+            to_ipu_end: false,
             log: Vec::with_capacity(MAX_DMA_LOG),
         }
     }
@@ -256,6 +258,16 @@ impl Dmac {
             self.pump_sif0_dma(mem, sif);
             return;
         }
+        if ch_id == DmaChannelId::ToIpu {
+            // Hardware-paced 8-qword (128-byte) IPU input FIFO streaming: stays armed until QWC/chain finishes.
+            self.to_ipu_end = false;
+            self.pump_to_ipu_dma(mem, ipu);
+            return;
+        }
+        if ch_id == DmaChannelId::FromIpu {
+            self.pump_from_ipu_dma(mem, ipu);
+            return;
+        }
 
         let transferred = match ch_id {
             DmaChannelId::Vif0 => self.run_vif_dma(DmaChannelId::Vif0, mode, mem, vif0, vu0, None),
@@ -263,12 +275,10 @@ impl Dmac {
                 self.run_vif_dma(DmaChannelId::Vif1, mode, mem, vif1, vu1, Some(gs))
             }
             DmaChannelId::Gif => self.run_gif_dma(mode, mem, gs),
-            DmaChannelId::ToIpu => self.run_to_ipu_dma(mode, mem, ipu),
-            DmaChannelId::FromIpu => self.run_from_ipu_dma(mem, ipu),
             DmaChannelId::Sif0 => self.run_sif0_dma(mem, sif),
             DmaChannelId::Sif1 => self.run_sif1_dma(mode, mem, sif),
-            DmaChannelId::ToSpr => self.run_spr_dma(true, mem),
-            DmaChannelId::FromSpr => self.run_spr_dma(false, mem),
+            DmaChannelId::ToSpr => self.run_spr_dma(true, mode, mem),
+            DmaChannelId::FromSpr => self.run_spr_dma(false, mode, mem),
             _ => {
                 let qwc = self.channels[idx].qwc;
                 self.channels[idx].qwc = 0;
@@ -408,32 +418,153 @@ impl Dmac {
         total_qwc
     }
 
-    fn run_spr_dma(&mut self, to_spr: bool, mem: &mut MemoryMap) -> u32 {
+    /// EE DMAC ch8 (`fromSPR`) and ch9 (`toSPR`): Normal (`mode 0`), Chain (`mode 1`),
+    /// and Interleave (`mode 2` via `D_SQWC`).
+    fn run_spr_dma(&mut self, to_spr: bool, mode: u8, mem: &mut MemoryMap) -> u32 {
         let ch_id = if to_spr {
             DmaChannelId::ToSpr
         } else {
             DmaChannelId::FromSpr
         };
+        let d_sqwc = self.d_sqwc;
         let ch = &mut self.channels[ch_id as usize];
-        let count = ch.qwc;
-        let mut madr = ch.madr & 0x01FF_FFF0;
         let mut sadr = ch.sadr & 0x3FF0;
+        let mut total_qwc = 0u32;
 
-        for _ in 0..count {
-            if to_spr {
-                let qw = mem.read_u128_raw(resolve_ee_addr(madr));
-                mem.write_u128_raw(resolve_ee_addr(0x7000_0000 | sadr), qw);
-            } else {
-                let qw = mem.read_u128_raw(resolve_ee_addr(0x7000_0000 | sadr));
-                mem.write_u128_raw(resolve_ee_addr(madr), qw);
+        let copy_block = |madr: &mut u32, sadr: &mut u32, qwc: u32, mem: &mut MemoryMap| {
+            for _ in 0..qwc {
+                if to_spr {
+                    let qw = mem.read_u128_raw(resolve_ee_addr(*madr));
+                    mem.write_u128_raw(resolve_ee_addr(0x7000_0000 | *sadr), qw);
+                } else {
+                    let qw = mem.read_u128_raw(resolve_ee_addr(0x7000_0000 | *sadr));
+                    mem.write_u128_raw(resolve_ee_addr(*madr), qw);
+                }
+                *madr = (*madr + 16) & 0x01FF_FFF0;
+                *sadr = (*sadr + 16) & 0x3FF0;
             }
-            madr = (madr + 16) & 0x01FF_FFF0;
-            sadr = (sadr + 16) & 0x3FF0;
+        };
+
+        if mode == 0 {
+            let mut madr = ch.madr & 0x01FF_FFF0;
+            let count = ch.qwc;
+            copy_block(&mut madr, &mut sadr, count, mem);
+            ch.madr = madr;
+            ch.sadr = sadr;
+            ch.qwc = 0;
+            return count;
         }
-        ch.madr = madr;
+
+        if mode == 2 {
+            // Interleave mode: transfer `tqwc` contiguous qwords, then skip `sqwc` qwords in Main RAM.
+            let sqwc = d_sqwc & 0xFF;
+            let tqwc = (d_sqwc >> 16) & 0xFF;
+            let mut madr = ch.madr & 0x01FF_FFF0;
+            let mut rem = ch.qwc;
+            if tqwc == 0 {
+                copy_block(&mut madr, &mut sadr, rem, mem);
+                total_qwc = rem;
+            } else {
+                while rem > 0 {
+                    let chunk = rem.min(tqwc);
+                    copy_block(&mut madr, &mut sadr, chunk, mem);
+                    total_qwc += chunk;
+                    rem -= chunk;
+                    if rem > 0 {
+                        madr = (madr + sqwc * 16) & 0x01FF_FFF0;
+                    }
+                }
+            }
+            ch.madr = madr;
+            ch.sadr = sadr;
+            ch.qwc = 0;
+            return total_qwc;
+        }
+
+        // Chain mode (`mode == 1`): Source Chain for `toSPR`, Dest Chain for `fromSPR`.
+        let tie = (ch.chcr & (1 << 7)) != 0;
+        let mut asp = ((ch.chcr >> 4) & 3) as u8;
+
+        for _ in 0..4096 {
+            if to_spr {
+                let tag_vaddr = Self::dma_addr_to_vaddr(ch.tadr);
+                let tag = mem.read_u128_raw(resolve_ee_addr(tag_vaddr));
+                let tag_lo = tag as u64;
+                let qwc = (tag_lo & 0xFFFF) as u32;
+                let id = ((tag_lo >> 28) & 0x7) as u8;
+                let irq = ((tag_lo >> 31) & 1) != 0;
+                let tag_addr = ((tag_lo >> 32) as u32) & 0x01FF_FFF0;
+                ch.chcr = (ch.chcr & 0x0000_FFFF) | ((tag_lo as u32) & 0xFFFF_0000);
+
+                let (mut src, next_tadr, stop) = match id {
+                    0 => (tag_addr, tag_vaddr.wrapping_add(16), true), // REFE
+                    1 => {
+                        let s = tag_vaddr.wrapping_add(16);
+                        (s, s.wrapping_add(qwc * 16), false) // CNT
+                    }
+                    2 => (tag_vaddr.wrapping_add(16), tag_addr, false), // NEXT
+                    3 | 4 => (tag_addr, tag_vaddr.wrapping_add(16), false), // REF / REFS
+                    5 => {
+                        let s = tag_vaddr.wrapping_add(16);
+                        let ret_addr = s.wrapping_add(qwc * 16);
+                        if asp == 0 {
+                            ch.asr0 = ret_addr;
+                            asp = 1;
+                        } else if asp == 1 {
+                            ch.asr1 = ret_addr;
+                            asp = 2;
+                        }
+                        (s, tag_addr, false) // CALL
+                    }
+                    6 => {
+                        let s = tag_vaddr.wrapping_add(16);
+                        if asp == 2 {
+                            asp = 1;
+                            (s, ch.asr1, false)
+                        } else if asp == 1 {
+                            asp = 0;
+                            (s, ch.asr0, false)
+                        } else {
+                            (s, s.wrapping_add(qwc * 16), true)
+                        }
+                    }
+                    _ => {
+                        let s = tag_vaddr.wrapping_add(16);
+                        (s, s.wrapping_add(qwc * 16), true) // END
+                    }
+                };
+
+                copy_block(&mut src, &mut sadr, qwc, mem);
+                total_qwc += qwc;
+                ch.madr = src;
+                ch.tadr = next_tadr;
+                ch.qwc = 0;
+                ch.chcr = (ch.chcr & !(3 << 4)) | ((asp as u32) << 4);
+                if stop || (tie && irq) {
+                    break;
+                }
+            } else {
+                // `fromSPR` Dest Chain: DMAtag sits in Scratchpad at `sadr`.
+                let tag = mem.read_u128_raw(resolve_ee_addr(0x7000_0000 | sadr));
+                sadr = (sadr + 16) & 0x3FF0;
+                let tag_lo = tag as u64;
+                let qwc = (tag_lo & 0xFFFF) as u32;
+                let id = ((tag_lo >> 28) & 0x7) as u8;
+                let irq = ((tag_lo >> 31) & 1) != 0;
+                let mut dst = ((tag_lo >> 32) as u32) & 0x01FF_FFF0;
+                ch.chcr = (ch.chcr & 0x0000_FFFF) | ((tag_lo as u32) & 0xFFFF_0000);
+
+                copy_block(&mut dst, &mut sadr, qwc, mem);
+                total_qwc += qwc;
+                ch.madr = dst;
+                ch.qwc = 0;
+                if id == 7 || (tie && irq) {
+                    break;
+                }
+            }
+        }
         ch.sadr = sadr;
-        ch.qwc = 0;
-        count
+        total_qwc
     }
 
     /// EE DMAC ch0/ch1 (`VIF0`/`VIF1`): streams Normal or Chain DMA qwords into VIF0/VIF1.
@@ -547,83 +678,161 @@ impl Dmac {
         total_qwc
     }
 
-    /// EE DMAC ch4 (`toIPU`): feeds 128-bit MPEG-2 bitstream qwords into `IpuState::in_bytes`.
-    fn run_to_ipu_dma(&mut self, mode: u8, mem: &MemoryMap, mut ipu: Option<&mut IpuState>) -> u32 {
-        let ch = &mut self.channels[DmaChannelId::ToIpu as usize];
-        let mut total_qwc = 0u32;
-        if mode == 0 {
-            let count = ch.qwc;
-            let mut addr = Self::dma_addr_to_vaddr(ch.madr);
-            for _ in 0..count {
-                let qw = mem.read_u128_raw(resolve_ee_addr(addr));
-                if let Some(ref mut ipu_dev) = ipu {
-                    ipu_dev.push_in_qword(qw);
-                }
-                addr = addr.wrapping_add(16);
-                total_qwc += 1;
-            }
-            ch.madr = ch.madr.wrapping_add(count * 16);
-            ch.qwc = 0;
-            return total_qwc;
+    fn finish_streaming_channel(
+        &mut self,
+        ch_id: DmaChannelId,
+        mode: u8,
+        start_addr: u32,
+        transferred: u32,
+    ) {
+        let idx = ch_id as usize;
+        self.channels[idx].chcr &= !(1 << 8);
+        self.d_stat |= 1 << idx;
+        self.total_transfers += 1;
+        if self.log.len() >= MAX_DMA_LOG {
+            self.log.remove(0);
         }
-        // Chain mode
-        let mut steps = 0u32;
-        while steps < 1024 {
-            steps += 1;
-            let tag_qw = mem.read_u128_raw(resolve_ee_addr(Self::dma_addr_to_vaddr(ch.tadr)));
+        self.log.push(DmaTransferEvent {
+            channel: ch_id,
+            mode,
+            start_addr,
+            qwords_transferred: transferred,
+        });
+    }
+
+    /// Pulls a single 128-bit qword from an armed `toIPU` DMA channel into `ipu.in_bytes`.
+    /// Returns `true` if a qword was delivered, or `false` if `toIPU` is inactive/empty.
+    pub fn pull_one_to_ipu_qword(&mut self, mem: &MemoryMap, ipu_dev: &mut IpuState) -> bool {
+        let idx = DmaChannelId::ToIpu as usize;
+        let chcr = self.channels[idx].chcr;
+        if (chcr & (1 << 8)) == 0 {
+            return false;
+        }
+        let mode = ((chcr >> 2) & 0x3) as u8;
+        let start_addr = if mode == 1 {
+            self.channels[idx].tadr
+        } else {
+            self.channels[idx].madr
+        };
+        if mode == 0 {
+            if self.channels[idx].qwc == 0 {
+                self.finish_streaming_channel(DmaChannelId::ToIpu, mode, start_addr, 0);
+                return false;
+            }
+            let addr = Self::dma_addr_to_vaddr(self.channels[idx].madr);
+            let qw = mem.read_u128_raw(resolve_ee_addr(addr));
+            self.channels[idx].madr = self.channels[idx].madr.wrapping_add(16);
+            self.channels[idx].qwc -= 1;
+            self.total_qwords += 1;
+            ipu_dev.push_in_qword(qw);
+            if self.channels[idx].qwc == 0 {
+                self.finish_streaming_channel(DmaChannelId::ToIpu, mode, start_addr, 1);
+            }
+            return true;
+        }
+        // Chain mode: resolve next tag if current QWC is 0
+        let mut tag_steps = 0u32;
+        while self.channels[idx].qwc == 0 && tag_steps < 128 {
+            tag_steps += 1;
+            if self.to_ipu_end {
+                self.to_ipu_end = false;
+                self.finish_streaming_channel(DmaChannelId::ToIpu, mode, start_addr, 0);
+                return false;
+            }
+            let tadr = self.channels[idx].tadr;
+            let tag_qw = mem.read_u128_raw(resolve_ee_addr(Self::dma_addr_to_vaddr(tadr)));
             let tag_lo = tag_qw as u64;
             let qwc = (tag_lo & 0xFFFF) as u32;
             let id = ((tag_lo >> 28) & 0x7) as u8;
             let irq = ((tag_lo >> 31) & 1) != 0;
             let next_addr = ((tag_lo >> 32) & 0xFFFF_FFF0) as u32;
             let (data_src, next_tadr, end_chain) = match id {
-                0 => (next_addr, ch.tadr.wrapping_add(16), true),
+                0 => (next_addr, tadr.wrapping_add(16), true),
                 1 => (
-                    ch.tadr.wrapping_add(16),
-                    ch.tadr.wrapping_add(16 + qwc * 16),
+                    tadr.wrapping_add(16),
+                    tadr.wrapping_add(16 + qwc * 16),
                     false,
                 ),
-                2 => (ch.tadr.wrapping_add(16), next_addr, false),
-                3 | 4 => (next_addr, ch.tadr.wrapping_add(16), false),
+                2 => (tadr.wrapping_add(16), next_addr, false),
+                3 | 4 => (next_addr, tadr.wrapping_add(16), false),
                 _ => (
-                    ch.tadr.wrapping_add(16),
-                    ch.tadr.wrapping_add(16 + qwc * 16),
+                    tadr.wrapping_add(16),
+                    tadr.wrapping_add(16 + qwc * 16),
                     true,
                 ),
             };
-            let mut src = Self::dma_addr_to_vaddr(data_src);
-            for _ in 0..qwc {
-                let qw = mem.read_u128_raw(resolve_ee_addr(src));
-                if let Some(ref mut ipu_dev) = ipu {
-                    ipu_dev.push_in_qword(qw);
-                }
-                src = src.wrapping_add(16);
-                total_qwc += 1;
+            self.channels[idx].madr = data_src;
+            self.channels[idx].qwc = qwc;
+            self.channels[idx].tadr = next_tadr;
+            let tie = ((chcr >> 7) & 1) != 0;
+            self.to_ipu_end = end_chain || (tie && irq);
+            if qwc == 0 && self.to_ipu_end {
+                self.to_ipu_end = false;
+                self.finish_streaming_channel(DmaChannelId::ToIpu, mode, start_addr, 0);
+                return false;
             }
-            ch.madr = data_src.wrapping_add(qwc * 16);
-            ch.tadr = next_tadr;
-            ch.qwc = 0;
-            let tie = ((ch.chcr >> 7) & 1) != 0;
-            if end_chain || (tie && irq) {
+        }
+        if self.channels[idx].qwc == 0 {
+            return false;
+        }
+        let addr = Self::dma_addr_to_vaddr(self.channels[idx].madr);
+        let qw = mem.read_u128_raw(resolve_ee_addr(addr));
+        self.channels[idx].madr = self.channels[idx].madr.wrapping_add(16);
+        self.channels[idx].qwc -= 1;
+        self.total_qwords += 1;
+        ipu_dev.push_in_qword(qw);
+        if self.channels[idx].qwc == 0 && self.to_ipu_end {
+            self.to_ipu_end = false;
+            self.finish_streaming_channel(DmaChannelId::ToIpu, mode, start_addr, 1);
+        }
+        true
+    }
+
+    /// EE DMAC ch4 (`toIPU`): feeds up to 8 qwords (128 bytes) into `IpuState::in_bytes`,
+    /// resumes any stalled IPU command, and keeps `CHCR.STR = 1` + exact `MADR`/`QWC` when full.
+    pub fn pump_to_ipu_dma(&mut self, mem: &MemoryMap, ipu: Option<&mut IpuState>) {
+        let Some(ipu_dev) = ipu else {
+            return;
+        };
+        if ipu_dev.is_busy() {
+            ipu_dev.try_resume_pending(&mut |dev| self.pull_one_to_ipu_qword(mem, dev));
+        }
+        let mut guard = 0u32;
+        while ipu_dev.has_in_fifo_space() && guard < 16 {
+            guard += 1;
+            if !self.pull_one_to_ipu_qword(mem, ipu_dev) {
                 break;
             }
         }
-        total_qwc
     }
 
     /// EE DMAC ch3 (`fromIPU`): drains decoded 128-bit qwords from `IpuState::out_qwords` into EE RAM.
-    fn run_from_ipu_dma(&mut self, mem: &mut MemoryMap, mut ipu: Option<&mut IpuState>) -> u32 {
-        let ch = &mut self.channels[DmaChannelId::FromIpu as usize];
-        let count = ch.qwc;
-        let mut addr = Self::dma_addr_to_vaddr(ch.madr);
-        for _ in 0..count {
-            let qw = ipu.as_mut().map_or(0, |d| d.pop_out_qword());
-            mem.write_u128_raw(resolve_ee_addr(addr), qw);
-            addr = addr.wrapping_add(16);
+    pub fn pump_from_ipu_dma(&mut self, mem: &mut MemoryMap, ipu: Option<&mut IpuState>) {
+        let idx = DmaChannelId::FromIpu as usize;
+        let chcr = self.channels[idx].chcr;
+        if (chcr & (1 << 8)) == 0 {
+            return;
         }
-        ch.madr = ch.madr.wrapping_add(count * 16);
-        ch.qwc = 0;
-        count
+        let Some(ipu_dev) = ipu else {
+            return;
+        };
+        let mode = ((chcr >> 2) & 0x3) as u8;
+        let start_addr = self.channels[idx].madr;
+        let mut transferred = 0u32;
+        while self.channels[idx].qwc > 0 {
+            let Some(qw) = ipu_dev.out_qwords.pop_front() else {
+                break;
+            };
+            let addr = Self::dma_addr_to_vaddr(self.channels[idx].madr);
+            mem.write_u128_raw(resolve_ee_addr(addr), qw);
+            self.channels[idx].madr = self.channels[idx].madr.wrapping_add(16);
+            self.channels[idx].qwc -= 1;
+            self.total_qwords += 1;
+            transferred += 1;
+        }
+        if self.channels[idx].qwc == 0 {
+            self.finish_streaming_channel(DmaChannelId::FromIpu, mode, start_addr, transferred);
+        }
     }
 
     /// EE DMAC ch5 (`SIF0`): pulls 128-bit qwords from IOP→EE SIF0 FIFO into EE RAM (Normal mode).

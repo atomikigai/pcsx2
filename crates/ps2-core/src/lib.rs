@@ -15,6 +15,7 @@ pub mod elf;
 pub mod error;
 pub mod hw;
 pub mod iop;
+pub mod ipu;
 pub mod kernel;
 pub mod machine;
 pub mod memory;

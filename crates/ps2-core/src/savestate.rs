@@ -321,15 +321,29 @@ pub fn encode_machine(machine: &Ps2Machine) -> Vec<u8> {
         w.bool(t.is_32bit);
         w.u32(t.sub_cycles);
     }
+    w.u32(machine.iop.dpcr);
+    w.u32(machine.iop.dicr);
+    w.u32(machine.iop.dpcr2);
+    w.u32(machine.iop.dicr2);
+    w.u32(machine.iop.dmacen);
     for ch in [
         &machine.iop.dma_cdvd,
+        &machine.iop.dma_spu0,
+        &machine.iop.dma_spu1,
         &machine.iop.dma_sif0,
         &machine.iop.dma_sif1,
+        &machine.iop.dma_sio2_in,
+        &machine.iop.dma_sio2_out,
     ] {
         w.u32(ch.madr);
         w.u32(ch.bcr);
         w.u32(ch.chcr);
+        w.u32(ch.tadr);
     }
+    w.u32(machine.iop.sif1_rem_words);
+    w.bool(machine.iop.sif1_end);
+    w.u32(machine.iop.spu_dma_irq_delay[0]);
+    w.u32(machine.iop.spu_dma_irq_delay[1]);
     w.bool(machine.iop.enabled);
     w.bool(machine.iop.halted);
     w.u64(machine.iop.insns_executed);
@@ -453,6 +467,7 @@ pub fn encode_machine(machine: &Ps2Machine) -> Vec<u8> {
         w.i16(core.master_vol_l);
         w.i16(core.master_vol_r);
         w.u16(core.attr);
+        w.u16(core.adma_ctrl);
         w.u32(core.transfer_addr);
         for v in &core.voices {
             w.i16(v.vol_l);
@@ -474,7 +489,11 @@ pub fn encode_machine(machine: &Ps2Machine) -> Vec<u8> {
     w.u8(machine.sio2.pad0.lx);
     w.u8(machine.sio2.pad0.ly);
     w.bool(machine.sio2.pad0.analog_mode);
+    w.bool(machine.sio2.pad0.pressure_mode);
     w.bool(machine.sio2.pad0.config_mode);
+    for &b in &machine.sio2.pad0.vibration_map {
+        w.u8(b);
+    }
     w.u8(machine.sio2.pad0.small_motor);
     w.u8(machine.sio2.pad0.large_motor);
     w.u64(machine.sio2.pad0.poll_count);
@@ -623,15 +642,29 @@ pub fn decode_machine(machine: &mut Ps2Machine, bytes: &[u8]) -> CoreResult<()> 
         t.is_32bit = r.bool()?;
         t.sub_cycles = r.u32()?;
     }
+    machine.iop.dpcr = r.u32()?;
+    machine.iop.dicr = r.u32()?;
+    machine.iop.dpcr2 = r.u32()?;
+    machine.iop.dicr2 = r.u32()?;
+    machine.iop.dmacen = r.u32()?;
     for ch in [
         &mut machine.iop.dma_cdvd,
+        &mut machine.iop.dma_spu0,
+        &mut machine.iop.dma_spu1,
         &mut machine.iop.dma_sif0,
         &mut machine.iop.dma_sif1,
+        &mut machine.iop.dma_sio2_in,
+        &mut machine.iop.dma_sio2_out,
     ] {
         ch.madr = r.u32()?;
         ch.bcr = r.u32()?;
         ch.chcr = r.u32()?;
+        ch.tadr = r.u32()?;
     }
+    machine.iop.sif1_rem_words = r.u32()?;
+    machine.iop.sif1_end = r.bool()?;
+    machine.iop.spu_dma_irq_delay[0] = r.u32()?;
+    machine.iop.spu_dma_irq_delay[1] = r.u32()?;
     machine.iop.enabled = r.bool()?;
     machine.iop.halted = r.bool()?;
     machine.iop.insns_executed = r.u64()?;
@@ -750,6 +783,7 @@ pub fn decode_machine(machine: &mut Ps2Machine, bytes: &[u8]) -> CoreResult<()> 
         core.master_vol_l = r.i16()?;
         core.master_vol_r = r.i16()?;
         core.attr = r.u16()?;
+        core.adma_ctrl = r.u16()?;
         core.transfer_addr = r.u32()?;
         for v in &mut core.voices {
             v.vol_l = r.i16()?;
@@ -771,7 +805,11 @@ pub fn decode_machine(machine: &mut Ps2Machine, bytes: &[u8]) -> CoreResult<()> 
     machine.sio2.pad0.lx = r.u8()?;
     machine.sio2.pad0.ly = r.u8()?;
     machine.sio2.pad0.analog_mode = r.bool()?;
+    machine.sio2.pad0.pressure_mode = r.bool()?;
     machine.sio2.pad0.config_mode = r.bool()?;
+    for b in &mut machine.sio2.pad0.vibration_map {
+        *b = r.u8()?;
+    }
     machine.sio2.pad0.small_motor = r.u8()?;
     machine.sio2.pad0.large_motor = r.u8()?;
     machine.sio2.pad0.poll_count = r.u64()?;

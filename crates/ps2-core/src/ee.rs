@@ -1807,8 +1807,20 @@ impl EeCpu {
                         vu0,
                         vu1,
                     );
+                    if !hw.ipu.out_qwords.is_empty() {
+                        dmac.pump_from_ipu_dma(mem, Some(&mut hw.ipu));
+                    }
+                } else if resolved.offset == 0x2000 {
+                    hw.ipu
+                        .exec_cmd_with_refill(val, &mut |dev| dmac.pull_one_to_ipu_qword(mem, dev));
+                    dmac.pump_to_ipu_dma(mem, Some(&mut hw.ipu));
+                    dmac.pump_from_ipu_dma(mem, Some(&mut hw.ipu));
                 } else {
                     hw.write32(resolved.offset, val);
+                    if (0x2000..=0x203F).contains(&resolved.offset) {
+                        dmac.pump_to_ipu_dma(mem, Some(&mut hw.ipu));
+                        dmac.pump_from_ipu_dma(mem, Some(&mut hw.ipu));
+                    }
                 }
             }
             MemRegion::GsPriv => gs.write_priv(resolved.offset as u32, val as u64),
@@ -1846,7 +1858,7 @@ impl EeCpu {
         addr: u32,
         val: u128,
         mem: &mut MemoryMap,
-        _dmac: &mut Dmac,
+        dmac: &mut Dmac,
         hw: &mut EeHw,
         gs: &mut GsState,
         vif0: &mut VifUnit,
@@ -1870,6 +1882,13 @@ impl EeCpu {
             }
             if (0x7010..0x7020).contains(&resolved.offset) {
                 hw.ipu.push_in_qword(val);
+                if hw.ipu.is_busy() {
+                    hw.ipu
+                        .try_resume_pending(&mut |dev| dmac.pull_one_to_ipu_qword(mem, dev));
+                }
+                if !hw.ipu.out_qwords.is_empty() {
+                    dmac.pump_from_ipu_dma(mem, Some(&mut hw.ipu));
+                }
                 return;
             }
         }

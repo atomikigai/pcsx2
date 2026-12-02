@@ -184,6 +184,7 @@ impl IopNativeJit {
         if native_insns > 0 {
             machine.iop.insns_executed += native_insns;
             machine.iop.tick_timers(native_insns as u32);
+            machine.spu2.step_cycles(native_insns as u32);
         }
 
         if entry.uses_native_next_pc {

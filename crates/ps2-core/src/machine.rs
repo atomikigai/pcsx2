@@ -18,7 +18,9 @@ use crate::error::CoreResult;
 use crate::hw::{EeHw, Intc};
 use crate::iop::{IopCpu, iop_irq};
 use crate::memory::MemoryMap;
-use crate::scheduler::{CYCLES_PER_FRAME_NTSC, CYCLES_PER_HBLANK, EventKind, Scheduler};
+use crate::scheduler::{
+    CYCLES_PER_FRAME_NTSC, CYCLES_PER_HBLANK, CYCLES_VBLANK_DURATION, EventKind, Scheduler,
+};
 use crate::sio2::Sio2;
 use crate::spu2::Spu2;
 use crate::vif::VifUnit;
@@ -540,6 +542,8 @@ impl Ps2Machine {
                     self.gs.begin_vblank();
                     self.hw.intc.raise(Intc::IRQ_VBLANK_START);
                     self.iop.raise_irq(iop_irq::VBLANK_START);
+                    self.scheduler
+                        .schedule(CYCLES_VBLANK_DURATION, EventKind::VBlankEnd);
                     self.scheduler
                         .schedule(CYCLES_PER_FRAME_NTSC, EventKind::VBlankStart);
                 }

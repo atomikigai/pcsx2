@@ -11,6 +11,9 @@ pub const CYCLES_PER_FRAME_NTSC: u64 = EE_CLOCK_HZ / 60;
 /// Approximate HBlank period in EE cycles (~262.5 scanlines per NTSC field).
 pub const CYCLES_PER_HBLANK: u64 = CYCLES_PER_FRAME_NTSC / 262;
 
+/// VBlank active duration in EE cycles (~22 scanlines per field, ~1.4 ms).
+pub const CYCLES_VBLANK_DURATION: u64 = CYCLES_PER_HBLANK * 22;
+
 /// Maximum simultaneous pending hardware events in the inline queue.
 const MAX_EVENTS: usize = 32;
 

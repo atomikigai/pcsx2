@@ -56,7 +56,9 @@ impl IopTimer {
 
     /// Writes `MODE` and resets `COUNT` to 0 (hardware behavior on PS1/PS2 IOP timers).
     pub fn write_mode(&mut self, val: u32) {
-        self.mode = (val & 0x07FF) | (1 << 10); // Bit 10 = IRQ not yet triggered (active-low)
+        // Preserve writable control bits 0..9 AND T4/T5 prescaler bits 13..14 (`0x63FF`),
+        // and arm IRQ enable (bit 10 = 1).
+        self.mode = (val & 0x63FF) | (1 << 10);
         self.count = 0;
         self.sub_cycles = 0;
     }
@@ -87,6 +89,8 @@ impl IopTimer {
 
         let prev = self.count;
         let next_u64 = (prev as u64) + (ticks as u64);
+        let repeat = (self.mode & (1 << 6)) != 0;
+        let can_irq = (self.mode & (1 << 10)) != 0 || repeat;
         let mut irq = false;
 
         // Compare match against TARGET
@@ -95,9 +99,11 @@ impl IopTimer {
             && next_u64 >= (self.target as u64)
         {
             self.mode |= 1 << 11; // Reached target
-            if (self.mode & (1 << 4)) != 0 {
+            if (self.mode & (1 << 4)) != 0 && can_irq {
                 // Bit 4: IRQ on target
-                self.mode &= !(1 << 10);
+                if !repeat {
+                    self.mode &= !(1 << 10);
+                }
                 irq = true;
             }
             if (self.mode & (1 << 3)) != 0 {
@@ -118,9 +124,11 @@ impl IopTimer {
         };
         if next_u64 >= limit {
             self.mode |= 1 << 12; // Overflow
-            if (self.mode & (1 << 5)) != 0 {
+            if (self.mode & (1 << 5)) != 0 && can_irq {
                 // Bit 5: IRQ on overflow
-                self.mode &= !(1 << 10);
+                if !repeat {
+                    self.mode &= !(1 << 10);
+                }
                 irq = true;
             }
             self.count = (next_u64 & (limit - 1)) as u32;
@@ -176,7 +184,7 @@ pub struct IopCpu {
     pub dma_sio2_out: IopDmaChannel,
     pub(crate) sif1_rem_words: u32,
     pub(crate) sif1_end: bool,
-    spu_dma_irq_delay: [u32; 2],
+    pub(crate) spu_dma_irq_delay: [u32; 2],
 
     pub enabled: bool,
     pub halted: bool,
@@ -716,6 +724,7 @@ impl IopCpu {
         self.pc = next_pc;
         self.delay_slot_target = new_delay;
         self.tick_timers(1);
+        spu2.step_cycles(1);
     }
 
     fn read_timer_reg(&mut self, paddr: u32) -> Option<u32> {
@@ -1178,9 +1187,16 @@ impl IopCpu {
             ch.madr = addr;
         }
         self.dma_transfers += 1;
-        // Schedule DMA4/DMA7 completion IRQ after realistic SPU2 transfer latency so ADMA
-        // callbacks cannot starve the IOP inside DMACMAN's IRQ dispatch loop.
-        let delay = words.saturating_mul(4).clamp(1024, 16_384);
+        // Schedule DMA4/DMA7 completion IRQ at realistic hardware timing:
+        // - Auto-DMA (ADMA): consumes stereo 16-bit PCM (4 bytes = 1 word) at 48 kHz
+        //   (36.864 MHz / 48 kHz = 768 IOP cycles per word, >= 98,304 cycles per 512B half-buffer),
+        //   preventing high-priority audio streaming threads (e.g. CRI ADX) from starving the IOP.
+        // - Plain Sound RAM DMA: ~24 IOP cycles per word.
+        let delay = if spu2.is_adma_enabled(core_idx) {
+            words.saturating_mul(768).clamp(98_304, 1_572_864)
+        } else {
+            words.saturating_mul(24).clamp(1024, 32_768)
+        };
         self.spu_dma_irq_delay[core_idx] = delay;
     }
 

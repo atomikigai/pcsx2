@@ -144,8 +144,41 @@ impl Spu2Voice {
         self.active = false;
     }
 
+    /// Advances voice playback phase by `sample_count` 48 kHz ticks without full PCM mixing.
+    /// Keeps `cur_addr` (`NAX`), `loop_addr` (`LSAX`), and `endx` hardware-accurate at negligible CPU cost.
+    fn advance_samples(&mut self, ram: &[u8], sample_count: u32, endx_hit: &mut bool) {
+        if !self.active || self.pitch == 0 {
+            return;
+        }
+        let step = (self.pitch as u32).min(0x3FFF);
+        self.phase = self.phase.wrapping_add(step.saturating_mul(sample_count));
+        while (self.phase >> 12) >= 28 {
+            self.phase -= 28 << 12;
+            let flags = ram[((self.cur_addr as usize) + 1) & (SPU2_RAM_SIZE - 1)];
+            self.block_flags = flags;
+            if (flags & 0x04) != 0 {
+                self.loop_addr = self.cur_addr;
+            }
+            if (flags & 0x01) != 0 {
+                *endx_hit = true;
+                self.cur_addr = self.loop_addr & ((SPU2_RAM_SIZE as u32) - 16);
+                if (flags & 0x02) == 0 {
+                    self.active = false;
+                    break;
+                }
+            } else {
+                self.cur_addr = (self.cur_addr + 16) & ((SPU2_RAM_SIZE as u32) - 16);
+            }
+        }
+    }
+
     /// Generates one stereo sample pair `(left, right)` and advances ADPCM playback phase.
-    fn next_sample(&mut self, ram: &[u8], blocks_decoded: &mut u64) -> (i32, i32) {
+    fn next_sample(
+        &mut self,
+        ram: &[u8],
+        blocks_decoded: &mut u64,
+        endx_hit: &mut bool,
+    ) -> (i32, i32) {
         if !self.active {
             return (0, 0);
         }
@@ -154,16 +187,21 @@ impl Spu2Voice {
         let left = (sample * (self.vol_l as i32)) >> 14;
         let right = (sample * (self.vol_r as i32)) >> 14;
 
-        let step = (self.pitch as u32).clamp(1, 0x4000);
+        let step = (self.pitch as u32).min(0x3FFF);
+        if step == 0 {
+            return (left, right);
+        }
         self.phase = self.phase.wrapping_add(step);
         while (self.phase >> 12) >= 28 {
             self.phase -= 28 << 12;
             if (self.block_flags & 0x01) != 0 {
+                *endx_hit = true;
                 // LOOP_END flag
                 if (self.block_flags & 0x02) != 0 {
                     // LOOP_REPEAT: jump to loop_addr
                     self.cur_addr = self.loop_addr & ((SPU2_RAM_SIZE as u32) - 16);
                 } else {
+                    self.cur_addr = self.loop_addr & ((SPU2_RAM_SIZE as u32) - 16);
                     self.active = false;
                     break;
                 }
@@ -192,6 +230,8 @@ impl Spu2Voice {
 pub struct Spu2Core {
     pub voices: [Spu2Voice; VOICES_PER_CORE],
     pub attr: u16,
+    pub adma_ctrl: u16,
+    pub endx: u32,
     pub transfer_addr: u32,
     pub master_vol_l: i16,
     pub master_vol_r: i16,
@@ -202,6 +242,8 @@ impl Default for Spu2Core {
         Self {
             voices: std::array::from_fn(|_| Spu2Voice::default()),
             attr: 0,
+            adma_ctrl: 0,
+            endx: 0,
             transfer_addr: 0,
             master_vol_l: 0x3FFF,
             master_vol_r: 0x3FFF,
@@ -214,6 +256,7 @@ pub struct Spu2 {
     pub cores: [Spu2Core; 2],
     ram: Box<[u8]>,
     mix_buf: Vec<(i16, i16)>,
+    pub sample_cycle_accum: u32,
     pub samples_generated: u64,
     pub adpcm_blocks_decoded: u64,
     pub last_peak_level: u16,
@@ -231,6 +274,7 @@ impl Spu2 {
             cores: [Spu2Core::default(), Spu2Core::default()],
             ram: vec![0u8; SPU2_RAM_SIZE].into_boxed_slice(),
             mix_buf: Vec::with_capacity(1024),
+            sample_cycle_accum: 0,
             samples_generated: 0,
             adpcm_blocks_decoded: 0,
             last_peak_level: 0,
@@ -241,9 +285,34 @@ impl Spu2 {
         self.cores = [Spu2Core::default(), Spu2Core::default()];
         self.ram.fill(0);
         self.mix_buf.clear();
+        self.sample_cycle_accum = 0;
         self.samples_generated = 0;
         self.adpcm_blocks_decoded = 0;
         self.last_peak_level = 0;
+    }
+
+    /// Advances SPU2 voice playback state at exact 48 kHz (768 IOP cycles per sample).
+    #[inline]
+    pub fn step_cycles(&mut self, iop_cycles: u32) {
+        const IOP_CYCLES_PER_SAMPLE: u32 = 768;
+        self.sample_cycle_accum = self.sample_cycle_accum.saturating_add(iop_cycles);
+        if self.sample_cycle_accum < IOP_CYCLES_PER_SAMPLE {
+            return;
+        }
+        let samples = self.sample_cycle_accum / IOP_CYCLES_PER_SAMPLE;
+        self.sample_cycle_accum %= IOP_CYCLES_PER_SAMPLE;
+        for core in &mut self.cores {
+            for (v_idx, voice) in core.voices.iter_mut().enumerate() {
+                if voice.active {
+                    let mut endx_hit = false;
+                    voice.advance_samples(&self.ram, samples, &mut endx_hit);
+                    if endx_hit {
+                        core.endx |= 1u32 << v_idx;
+                    }
+                }
+            }
+        }
+        self.samples_generated = self.samples_generated.wrapping_add(samples as u64);
     }
 
     #[inline]
@@ -282,6 +351,12 @@ impl Spu2 {
             .count()
     }
 
+    #[inline]
+    pub fn is_adma_enabled(&self, core_idx: usize) -> bool {
+        let bit = 1u16 << (core_idx & 1);
+        (self.cores[core_idx & 1].adma_ctrl & bit) != 0
+    }
+
     /// Reads a 16-bit SPU2 MMIO register (`offset` relative to IOP `0x1F90_0000`).
     pub fn read16(&self, offset: u32) -> u16 {
         let core_idx = if offset >= 0x400 { 1 } else { 0 };
@@ -299,10 +374,29 @@ impl Spu2 {
                 _ => 0,
             };
         }
+        if (0x1C0..0x2E0).contains(&rel) {
+            let v = ((rel - 0x1C0) / 12) as usize;
+            let field = (rel - 0x1C0) % 12;
+            if v < VOICES_PER_CORE {
+                let voice = &core.voices[v];
+                return match field {
+                    0 => ((voice.start_addr >> 17) & 0xF) as u16,
+                    2 => ((voice.start_addr >> 1) & 0xFFFF) as u16,
+                    4 => ((voice.loop_addr >> 17) & 0xF) as u16,
+                    6 => ((voice.loop_addr >> 1) & 0xFFFF) as u16,
+                    8 => ((voice.cur_addr >> 17) & 0xF) as u16,
+                    10 => ((voice.cur_addr >> 1) & 0xFFFF) as u16,
+                    _ => 0,
+                };
+            }
+        }
         match rel {
             0x19A => core.attr,
             0x1A8 => ((core.transfer_addr >> 17) & 0xFFFF) as u16,
             0x1AA => ((core.transfer_addr >> 1) & 0xFFFF) as u16,
+            0x1B0 => core.adma_ctrl,
+            0x340 => (core.endx & 0xFFFF) as u16,
+            0x342 => ((core.endx >> 16) & 0xFF) as u16,
             0x344 => (core.attr & 0x3F) | 0x0080, // STATX: DMA ready (DREQ bit 7)
             _ => 0,
         }
@@ -359,18 +453,21 @@ impl Spu2 {
             // KON0 (voices 0..16) / KON1 (voices 16..24)
             0x1A0 => {
                 for bit in 0..16 {
-                    if (val & (1 << bit)) != 0 && self.cores[core_idx].voices[bit].key_on(&self.ram)
-                    {
-                        self.adpcm_blocks_decoded += 1;
+                    if (val & (1 << bit)) != 0 {
+                        self.cores[core_idx].endx &= !(1u32 << bit);
+                        if self.cores[core_idx].voices[bit].key_on(&self.ram) {
+                            self.adpcm_blocks_decoded += 1;
+                        }
                     }
                 }
             }
             0x1A2 => {
                 for bit in 0..8 {
-                    if (val & (1 << bit)) != 0
-                        && self.cores[core_idx].voices[16 + bit].key_on(&self.ram)
-                    {
-                        self.adpcm_blocks_decoded += 1;
+                    if (val & (1 << bit)) != 0 {
+                        self.cores[core_idx].endx &= !(1u32 << (16 + bit));
+                        if self.cores[core_idx].voices[16 + bit].key_on(&self.ram) {
+                            self.adpcm_blocks_decoded += 1;
+                        }
                     }
                 }
             }
@@ -405,6 +502,10 @@ impl Spu2 {
                 self.cores[core_idx].transfer_addr =
                     (self.cores[core_idx].transfer_addr + 2) & ((SPU2_RAM_SIZE as u32) - 1);
             }
+            // Auto-DMA status / control (`ADMAS`: bit 0 = Core 0, bit 1 = Core 1)
+            0x1B0 => {
+                self.cores[core_idx].adma_ctrl = val;
+            }
             _ => {}
         }
     }
@@ -421,8 +522,13 @@ impl Spu2 {
             for core in &mut self.cores {
                 let mut core_l = 0i32;
                 let mut core_r = 0i32;
-                for voice in &mut core.voices {
-                    let (vl, vr) = voice.next_sample(&self.ram, &mut self.adpcm_blocks_decoded);
+                for (v_idx, voice) in core.voices.iter_mut().enumerate() {
+                    let mut endx_hit = false;
+                    let (vl, vr) =
+                        voice.next_sample(&self.ram, &mut self.adpcm_blocks_decoded, &mut endx_hit);
+                    if endx_hit {
+                        core.endx |= 1u32 << v_idx;
+                    }
                     core_l += vl;
                     core_r += vr;
                 }

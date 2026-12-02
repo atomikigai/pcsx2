@@ -115,6 +115,15 @@ enum Command {
         /// Optional EE cycle at which to press DualShock 2 Cross (✕) for 50M cycles (for automated menu testing).
         #[arg(long)]
         press_cross_at: Option<u64>,
+        /// Optional timed DualShock 2 button sequence (`CYCLE:BTN,...` where BTN is cross/circle/start/up/down/left/right).
+        #[arg(long)]
+        press_seq: Option<String>,
+        /// Optional path to load a PS2S state snapshot before running the probe.
+        #[arg(long)]
+        load_state: Option<PathBuf>,
+        /// Optional path to save a PS2S state snapshot after the probe finishes.
+        #[arg(long)]
+        save_state: Option<PathBuf>,
     },
 }
 
@@ -523,6 +532,9 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             iso,
             fast_boot,
             press_cross_at,
+            press_seq,
+            load_state,
+            save_state,
         } => {
             let (mut machine, report) = load_machine_and_report(file.as_ref())?;
             if let Some(iso_path) = &iso {
@@ -538,8 +550,63 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                         .map(|c| c.boot2_path.as_str())
                         .unwrap_or("<none>")
                 );
-                if fast_boot && let Some(target) = machine.enable_fast_boot() {
+                if fast_boot
+                    && load_state.is_none()
+                    && let Some(target) = machine.enable_fast_boot()
+                {
                     println!("BIOS EELOAD FastBoot enabled -> {target}");
+                }
+            }
+            if let Some(state_path) = &load_state {
+                let bytes = std::fs::read(state_path)
+                    .map_err(|e| format!("failed to read state {}: {e}", state_path.display()))?;
+                machine
+                    .load_state_bytes(&bytes)
+                    .map_err(|e| format!("failed to decode PS2S state: {e}"))?;
+                println!(
+                    "Loaded PS2S state ({:.1} KiB) from {}",
+                    bytes.len() as f64 / 1024.0,
+                    state_path.display()
+                );
+            }
+            let mut seq_events: Vec<(u64, u64, u16)> = Vec::new();
+            if let Some(at) = press_cross_at {
+                seq_events.push((at, 40_000_000, ps2_core::sio2::button::CROSS));
+            }
+            if let Some(spec) = &press_seq {
+                for item in spec.split(',').filter(|s| !s.trim().is_empty()) {
+                    let parts: Vec<&str> = item.split(':').collect();
+                    if parts.len() < 2 || parts.len() > 3 {
+                        return Err(format!(
+                            "invalid --press-seq item '{item}', expected CYCLE:BTN[:HOLD_CYCLES]"
+                        ));
+                    }
+                    let cyc: u64 = parts[0]
+                        .trim()
+                        .parse()
+                        .map_err(|e| format!("invalid cycle '{}': {e}", parts[0]))?;
+                    let hold: u64 = if parts.len() == 3 {
+                        parts[2]
+                            .trim()
+                            .parse()
+                            .map_err(|e| format!("invalid hold cycles '{}': {e}", parts[2]))?
+                    } else {
+                        40_000_000
+                    };
+                    let mask = match parts[1].trim().to_ascii_lowercase().as_str() {
+                        "cross" | "x" => ps2_core::sio2::button::CROSS,
+                        "circle" | "o" => ps2_core::sio2::button::CIRCLE,
+                        "square" => ps2_core::sio2::button::SQUARE,
+                        "triangle" => ps2_core::sio2::button::TRIANGLE,
+                        "start" => ps2_core::sio2::button::START,
+                        "select" => ps2_core::sio2::button::SELECT,
+                        "up" => ps2_core::sio2::button::UP,
+                        "down" => ps2_core::sio2::button::DOWN,
+                        "left" => ps2_core::sio2::button::LEFT,
+                        "right" => ps2_core::sio2::button::RIGHT,
+                        other => return Err(format!("unknown button '{other}' in --press-seq")),
+                    };
+                    seq_events.push((cyc, hold, mask));
                 }
             }
             let t0 = Instant::now();
@@ -552,12 +619,19 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 let mut ran = 0u64;
                 let mut cleared_last = false;
                 while ran < cycles && !machine.ee.halted {
-                    if let Some(at) = press_cross_at {
-                        let held = ran >= at && ran < at + 50_000_000;
-                        machine
-                            .sio2
-                            .pad0
-                            .set_button(ps2_core::sio2::button::CROSS, held);
+                    if !seq_events.is_empty() {
+                        let mut active_mask = 0u16;
+                        for &(at, hold, mask) in &seq_events {
+                            if ran >= at && ran < at.saturating_add(hold) {
+                                active_mask |= mask;
+                            }
+                        }
+                        for &(_, _, mask) in &seq_events {
+                            machine
+                                .sio2
+                                .pad0
+                                .set_button(mask, (active_mask & mask) != 0);
+                        }
                     }
                     if !cleared_last && cycles > 5_000_000 && ran >= cycles - 5_000_000 {
                         machine.gs.clear_frame_capture();
@@ -732,6 +806,21 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 machine.cdvd.last_n_cmds,
                 machine.cdvd.last_s_cmds,
             );
+            println!(
+                "IPU: cmds={} in_bytes={} out_qwords={} bit_pos={} pending={:?} cmd_res=0x{:08X} peek=0x{:08X} ctrl=0x{:08X} bp=0x{:08X} d4_chcr=0x{:08X} d4_madr=0x{:08X} d4_qwc={}",
+                machine.hw.ipu.cmds_exec,
+                machine.hw.ipu.in_bytes.len(),
+                machine.hw.ipu.out_qwords.len(),
+                machine.hw.ipu.bit_pos,
+                machine.hw.ipu.pending_cmd.map(|c| format!("0x{c:08X}")),
+                machine.hw.ipu.cmd_result,
+                machine.hw.ipu.peek_bits32(),
+                machine.hw.ipu.read_ctrl(),
+                machine.hw.ipu.read_bp(),
+                machine.dmac.channels[4].chcr,
+                machine.dmac.channels[4].madr,
+                machine.dmac.channels[4].qwc,
+            );
             println!("Recent DMA:");
             for ev in machine.dmac.recent_transfers().iter().rev().take(12) {
                 println!(
@@ -740,6 +829,16 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     ev.mode,
                     ev.start_addr,
                     ev.qwords_transferred
+                );
+            }
+            if let Some(state_path) = &save_state {
+                let bytes = machine
+                    .save_state_file(state_path)
+                    .map_err(|e| format!("failed to save state {}: {e}", state_path.display()))?;
+                println!(
+                    "Saved PS2S state ({:.1} KiB) to {}",
+                    (bytes as f64) / 1024.0,
+                    state_path.display()
                 );
             }
             if let Some(ppm_path) = dump_ppm {
