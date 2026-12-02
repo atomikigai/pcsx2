@@ -16,7 +16,10 @@ use std::time::{Duration, Instant};
 use gpui_kit::RenderImage;
 use image::{Frame, RgbaImage};
 use ps2_core::{CdvdDiscType, Ps2Machine, Spu2Diagnostics, VideoStandard, ee::cop0};
-use ps2_gs::{DeinterlaceMode, DrawCallRecord, VulkanBackendInfo, VulkanGsRenderer, probe_vulkan};
+use ps2_gs::{
+    DeinterlaceMode, DrawCallRecord, UpscaleConfig, VulkanBackendInfo, VulkanGsRenderer,
+    probe_vulkan,
+};
 use ps2_jit::BlockCache;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 use ps2_jit::NativeJit;
@@ -113,6 +116,8 @@ pub enum EmuCommand {
     LoadFile(PathBuf),
     SetEngine(EngineMode),
     ToggleVulkan,
+    CycleResolutionScale,
+    ToggleFsr,
     ToggleAudio,
     SetDeinterlace(DeinterlaceMode),
     SetButton { mask: u16, pressed: bool },
@@ -236,6 +241,7 @@ pub struct PublishedState {
     pub engine_mode: EngineMode,
     pub use_vulkan_submit: bool,
     pub vulkan_available: bool,
+    pub upscale_cfg: UpscaleConfig,
     pub audio_muted: bool,
     pub audio_backend: &'static str,
     pub quick_save_present: bool,
@@ -326,6 +332,7 @@ struct EmuWorker {
     running: bool,
     engine_mode: EngineMode,
     use_vulkan_submit: bool,
+    upscale_cfg: UpscaleConfig,
     status_note: String,
     report: Arc<AnalysisReport>,
     report_gen: u64,
@@ -465,6 +472,7 @@ impl EmuWorker {
             running: true,
             engine_mode: initial_engine,
             use_vulkan_submit,
+            upscale_cfg: UpscaleConfig::default(),
             status_note,
             report,
             report_gen: 1,
@@ -775,6 +783,59 @@ impl EmuWorker {
                     self.use_vulkan_submit = !self.use_vulkan_submit;
                 }
             }
+            EmuCommand::CycleResolutionScale => {
+                // Cycle: 1x Native -> 2x -> 3x -> 1080p (2x internal -> 1920x1080) -> 1x
+                let next = match (
+                    self.upscale_cfg.internal_scale,
+                    self.upscale_cfg.output_resolution,
+                ) {
+                    (1, None) => UpscaleConfig {
+                        internal_scale: 2,
+                        output_resolution: None,
+                        ..self.upscale_cfg
+                    },
+                    (2, None) => UpscaleConfig {
+                        internal_scale: 3,
+                        output_resolution: None,
+                        ..self.upscale_cfg
+                    },
+                    (3, None) => UpscaleConfig {
+                        internal_scale: 2,
+                        output_resolution: Some((1920, 1080)),
+                        ..self.upscale_cfg
+                    },
+                    _ => UpscaleConfig {
+                        internal_scale: 1,
+                        output_resolution: None,
+                        ..self.upscale_cfg
+                    },
+                };
+                self.upscale_cfg = next;
+                if let Some(vk) = &mut self.vulkan_renderer {
+                    vk.set_upscale_config(next);
+                }
+                self.status_note = if let Some((ow, oh)) = next.output_resolution {
+                    format!("Resolution: {ow}x{oh} ({}x internal)", next.internal_scale)
+                } else {
+                    format!("Internal Resolution Scale: {}x", next.internal_scale)
+                };
+                self.refresh_framebuffer_image();
+            }
+            EmuCommand::ToggleFsr => {
+                self.upscale_cfg.fsr_enabled = !self.upscale_cfg.fsr_enabled;
+                if let Some(vk) = &mut self.vulkan_renderer {
+                    vk.set_upscale_config(self.upscale_cfg);
+                }
+                self.status_note = if self.upscale_cfg.fsr_enabled {
+                    format!(
+                        "AMD FSR 1.0 (EASU + RCAS) ON · sharpness {:.0}%",
+                        self.upscale_cfg.fsr_sharpness * 100.0
+                    )
+                } else {
+                    "AMD FSR 1.0 OFF".to_string()
+                };
+                self.refresh_framebuffer_image();
+            }
             EmuCommand::ToggleAudio => {
                 self.audio_out.muted = !self.audio_out.muted;
             }
@@ -915,28 +976,39 @@ impl EmuWorker {
     }
 
     fn refresh_framebuffer_image(&mut self) {
-        let w = self.machine.gs.fb_width.max(1);
-        let h = self.machine.gs.fb_height.max(1);
-        let expected_len = (w as usize) * (h as usize) * 4;
-        let mut bgra_buf = Vec::with_capacity(expected_len);
+        let mut out_w = self.machine.gs.fb_width.max(1);
+        let mut out_h = self.machine.gs.fb_height.max(1);
+        let mut bgra_buf = Vec::new();
 
         let prefer_sw_blit = self.machine.gs.presentable_fb_blits() > 0
             && self.machine.gs.presentable_draw_calls().len() <= 2;
         let used_gpu_raster = self.use_vulkan_submit
             && !prefer_sw_blit
             && self.vulkan_renderer.as_mut().is_some_and(|vk| {
-                !self.machine.gs.presentable_draw_calls().is_empty()
-                    && vk
-                        .render_scene(&self.machine.gs, Some(&mut bgra_buf))
-                        .is_ok()
-                    && bgra_buf.len() == expected_len
+                if self.machine.gs.presentable_draw_calls().is_empty() {
+                    return false;
+                }
+                if vk.render_scene(&self.machine.gs, Some(&mut bgra_buf)).is_ok() {
+                    out_w = vk.output_width();
+                    out_h = vk.output_height();
+                    bgra_buf.len() == (out_w as usize) * (out_h as usize) * 4
+                } else {
+                    false
+                }
             });
 
-        if !used_gpu_raster {
+        if used_gpu_raster {
+            if let Some(vk) = &mut self.vulkan_renderer {
+                vk.sync_resident_hashes(&mut self.machine.gs);
+            }
+            self.machine.gs.mark_frame_presented();
+        } else {
+            out_w = self.machine.gs.fb_width.max(1);
+            out_h = self.machine.gs.fb_height.max(1);
             self.machine.gs.scanout_bgra(&mut bgra_buf);
         }
 
-        if let Some(img_buf) = RgbaImage::from_raw(w, h, bgra_buf) {
+        if let Some(img_buf) = RgbaImage::from_raw(out_w, out_h, bgra_buf) {
             let render_img = Arc::new(RenderImage::new(SmallVec::from_buf([Frame::new(img_buf)])));
             self.frame_image = Some(render_img);
         }
@@ -1147,6 +1219,7 @@ impl EmuWorker {
             engine_mode: self.engine_mode,
             use_vulkan_submit: self.use_vulkan_submit,
             vulkan_available: self.vulkan_renderer.is_some(),
+            upscale_cfg: self.upscale_cfg,
             audio_muted: self.audio_out.muted,
             audio_backend: self.audio_out.backend_name,
             quick_save_present: self.quick_save_slot.is_some(),

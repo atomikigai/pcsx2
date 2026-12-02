@@ -133,6 +133,21 @@ enum Command {
         /// Dump a compact breakdown of captured GS Sprite/post-process draw calls on the final frame.
         #[arg(long, default_value_t = false)]
         inspect_draws: bool,
+        /// Internal GS 3D resolution scale multiplier (`1..=4`, default `1`).
+        #[arg(long, default_value_t = 1)]
+        scale: u32,
+        /// Optional explicit Vulkan output resolution `WxH` (e.g. `1920x1080` or `1440x1080`).
+        #[arg(long)]
+        output_res: Option<String>,
+        /// Enable AMD FidelityFX Super Resolution 1.0 (EASU + RCAS) in Vulkan output.
+        #[arg(long, default_value_t = false)]
+        fsr: bool,
+        /// AMD FSR 1.0 RCAS sharpening strength (`0.0..=1.0`, default `0.8`).
+        #[arg(long, default_value_t = 0.8)]
+        fsr_sharpness: f32,
+        /// Run N live steady-state frames submitting every completed frame to Vulkan and report FPS/latency.
+        #[arg(long, default_value_t = 0)]
+        bench_frames: u32,
     },
     /// Deterministic fast (~2-5 s) regression gate: 480i diff==0, NTSC/PAL pacing, SPU2 audio, emu_ms < budget, DMA-BUF probe.
     RegressionCheck {
@@ -559,6 +574,11 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             save_state,
             profile,
             inspect_draws,
+            scale,
+            output_res,
+            fsr,
+            fsr_sharpness,
+            bench_frames,
         } => {
             let (mut machine, report) = load_machine_and_report(file.as_ref())?;
             if let Some(iso_path) = &iso {
@@ -962,6 +982,269 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                         dc.alpha_1.fix,
                     );
                 }
+                let mut big_tris: Vec<(f32, &&ps2_gs::DrawCallRecord)> = prim_dcs
+                    .iter()
+                    .filter(|dc| dc.vertex_count == 3)
+                    .map(|dc| {
+                        let [a, b, c] = dc.vertices;
+                        let area = ((b.fx - a.fx) * (c.fy - a.fy)
+                            - (c.fx - a.fx) * (b.fy - a.fy))
+                            .abs()
+                            * 0.5;
+                        (area, dc)
+                    })
+                    .collect();
+                big_tris.sort_by(|a, b| b.0.total_cmp(&a.0));
+                println!("TOP 15 LARGEST TRIANGLES on primary fb=0x{primary_fb:06X}:");
+                for (area, dc) in big_tris.iter().take(15) {
+                    let [a, b, c] = dc.vertices;
+                    let sx = a.fx.max(b.fx).max(c.fx) - a.fx.min(b.fx).min(c.fx);
+                    let sy = a.fy.max(b.fy).max(c.fy) - a.fy.min(b.fy).min(c.fy);
+                    println!(
+                        "  #{:<8} area={area:9.0} span=({sx:.0},{sy:.0}) tbp=0x{:06X} psm=0x{:02X} zte={} ztst={} abe={} a=({},{},{},{}) v0=({:.1},{:.1},{}) v1=({:.1},{:.1},{}) v2=({:.1},{:.1},{}) uv=[({:.2},{:.2}),({:.2},{:.2}),({:.2},{:.2})]",
+                        dc.index,
+                        dc.tex0.tbp0_bytes,
+                        dc.tex0.psm,
+                        u8::from(dc.test_1.zte),
+                        dc.test_1.ztst,
+                        u8::from(dc.alpha_blend),
+                        dc.alpha_1.a,
+                        dc.alpha_1.b,
+                        dc.alpha_1.c,
+                        dc.alpha_1.d,
+                        a.fx, a.fy, a.z,
+                        b.fx, b.fy, b.z,
+                        c.fx, c.fy, c.z,
+                        a.u, a.v, b.u, b.v, c.u, c.v,
+                    );
+                }
+                let pt_in_tri = |px: f32, py: f32, v: [ps2_gs::Vertex; 3]| -> bool {
+                    let s1 = (v[1].fx - v[0].fx) * (py - v[0].fy)
+                        - (v[1].fy - v[0].fy) * (px - v[0].fx);
+                    let s2 = (v[2].fx - v[1].fx) * (py - v[1].fy)
+                        - (v[2].fy - v[1].fy) * (px - v[1].fx);
+                    let s3 = (v[0].fx - v[2].fx) * (py - v[2].fy)
+                        - (v[0].fy - v[2].fy) * (px - v[2].fx);
+                    (s1 >= 0.0 && s2 >= 0.0 && s3 >= 0.0)
+                        || (s1 <= 0.0 && s2 <= 0.0 && s3 <= 0.0)
+                };
+                for &(label, px, py) in &[
+                    ("SKY_CORNER(30,30)", 30.0f32, 30.0f32),
+                    ("CAR_REFL(256,420)", 256.0f32, 420.0f32),
+                ] {
+                    println!("DRAWS COVERING {label}:");
+                    for dc in &prim_dcs {
+                        let hit = if dc.vertex_count == 3 {
+                            pt_in_tri(px, py, dc.vertices)
+                        } else if dc.prim == ps2_gs::PrimKind::Sprite {
+                            let x0 = dc.vertices[0].fx.min(dc.vertices[1].fx);
+                            let x1 = dc.vertices[0].fx.max(dc.vertices[1].fx);
+                            let y0 = dc.vertices[0].fy.min(dc.vertices[1].fy);
+                            let y1 = dc.vertices[0].fy.max(dc.vertices[1].fy);
+                            px >= x0 && px <= x1 && py >= y0 && py <= y1
+                        } else {
+                            false
+                        };
+                        if hit {
+                            let [a, b, c] = dc.vertices;
+                            println!(
+                                "  #{:<8} {:?} tex={} abe={} fbmsk=0x{:08X} z=({},{},{}) zte={} ztst={} zmsk={} tbp=0x{:06X} psm=0x{:02X} {}x{} a=({},{},{},{},fix={}) rgba={:?} v0=({:.1},{:.1}) v1=({:.1},{:.1}) v2=({:.1},{:.1})",
+                                dc.index,
+                                dc.prim,
+                                u8::from(dc.textured),
+                                u8::from(dc.alpha_blend),
+                                dc.fb_mask,
+                                a.z, b.z, c.z,
+                                u8::from(dc.test_1.zte),
+                                dc.test_1.ztst,
+                                u8::from(dc.zbuf_1.zmsk),
+                                dc.tex0.tbp0_bytes,
+                                dc.tex0.psm,
+                                dc.tex0.width,
+                                dc.tex0.height,
+                                dc.alpha_1.a,
+                                dc.alpha_1.b,
+                                dc.alpha_1.c,
+                                dc.alpha_1.d,
+                                dc.alpha_1.fix,
+                                a.rgba,
+                                a.fx, a.fy, b.fx, b.fy, c.fx, c.fy,
+                            );
+                        }
+                    }
+                }
+                // Scan VU1 code_mem for CLIP / FC* / FM* / FS* / ACC patterns!
+                let cm = machine.vu1.code_mem();
+                let mut clip_pcs = Vec::new();
+                let mut f_ops = Vec::new();
+                for pc in 0..(cm.len() / 8) {
+                    let lo = u32::from_le_bytes(cm[pc * 8..pc * 8 + 4].try_into().unwrap());
+                    let up = u32::from_le_bytes(cm[pc * 8 + 4..pc * 8 + 8].try_into().unwrap());
+                    if lo == 0 && up == 0 {
+                        continue;
+                    }
+                    let op6 = up & 0x3F;
+                    let sub = (((up >> 6) & 0x1F) << 2) | (op6 & 3);
+                    let is_clip = op6 >= 0x3C && sub == 0x1F;
+                    let is_acc = op6 >= 0x3C && matches!(sub, 0x00..=0x0F | 0x18..=0x1C | 0x1E | 0x20..=0x2E);
+                    let top = (lo >> 25) & 0x7F;
+                    let i_bit = (up & (1 << 31)) != 0;
+                    if is_clip {
+                        clip_pcs.push(pc);
+                    }
+                    if !i_bit && matches!(top, 0x10..=0x1C) {
+                        f_ops.push((pc, top, lo & 0x00FF_FFFF, is_clip, is_acc));
+                    }
+                }
+                println!("VU1 CLIP PCs ({}): {:03X?}", clip_pcs.len(), &clip_pcs[..clip_pcs.len().min(30)]);
+                // Inspect draws covering the BMW M3 GTR spoiler (250, 410) & rear window (210, 380) & sky corner (15, 15) & minimap smudge (90, 360)
+                let fb0 = machine.gs.disp_base_bytes.unwrap_or(machine.gs.fb_base_bytes);
+                for &(qx, qy, label) in &[
+                    (250.0f32, 410.0f32, "spoiler"),
+                    (210.0f32, 380.0f32, "rear_win"),
+                    (15.0f32, 15.0f32, "sky_tl"),
+                    (90.0f32, 360.0f32, "minimap_tr"),
+                ] {
+                    println!("Draws covering {label} ({qx},{qy}) on fb=0x{fb0:06X}:");
+                    for dc in dcs.iter().filter(|d| d.fb_base_bytes == fb0) {
+                        let [a, b, c] = dc.vertices;
+                        let hit = if dc.prim == ps2_gs::PrimKind::Sprite {
+                            qx >= a.fx.min(b.fx) && qx <= a.fx.max(b.fx)
+                                && qy >= a.fy.min(b.fy) && qy <= a.fy.max(b.fy)
+                        } else if dc.vertex_count == 3 {
+                            let min_x = a.fx.min(b.fx).min(c.fx);
+                            let max_x = a.fx.max(b.fx).max(c.fx);
+                            let min_y = a.fy.min(b.fy).min(c.fy);
+                            let max_y = a.fy.max(b.fy).max(c.fy);
+                            if qx >= min_x && qx <= max_x && qy >= min_y && qy <= max_y {
+                                let e0 = (b.fx - a.fx) * (qy - a.fy) - (b.fy - a.fy) * (qx - a.fx);
+                                let e1 = (c.fx - b.fx) * (qy - b.fy) - (c.fy - b.fy) * (qx - b.fx);
+                                let e2 = (a.fx - c.fx) * (qy - c.fy) - (a.fy - c.fy) * (qx - c.fx);
+                                (e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0)
+                                    || (e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0)
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if hit {
+                            println!(
+                                "  #{:<8} {:?} tex={} tbp=0x{:06X} psm=0x{:02X} tbw={} {}x{} tfx={} tcc={} abe={} alpha=({},{},{},{},fix={}) zte={} ztst={} snap={} v0=({:.0},{:.0},z={}) rgba={:?}",
+                                dc.index, dc.prim, u8::from(dc.textured), dc.tex0.tbp0_bytes, dc.tex0.psm,
+                                dc.tex0.tbw_px, dc.tex0.width, dc.tex0.height, dc.tex0.tfx, u8::from(dc.tex0.tcc),
+                                u8::from(dc.alpha_blend), dc.alpha_1.a, dc.alpha_1.b, dc.alpha_1.c, dc.alpha_1.d, dc.alpha_1.fix,
+                                u8::from(dc.test_1.zte), dc.test_1.ztst, dc.tex_snap_id, a.fx, a.fy, a.z, a.rgba,
+                            );
+                        }
+                    }
+                }
+                // Dump decoded 0x300000 (car reflection map) to /tmp/rtt_300000.ppm
+                {
+                    let tex300 = ps2_gs::Tex0State {
+                        tbp0_bytes: 0x300000,
+                        tbw_px: 256,
+                        psm: 0x02,
+                        width: 256,
+                        height: 256,
+                        tcc: true,
+                        tfx: 0,
+                        cbp_bytes: 0,
+                        cpsm: 0,
+                        csm: false,
+                        csa: 0,
+                        cld: 0,
+                    };
+                    let mut rgba = Vec::new();
+                    machine.gs.decode_texture_rgba_into_with_clut(&tex300, None, &mut rgba);
+                    let mut rgb = Vec::with_capacity(256 * 256 * 3);
+                    for px in rgba.chunks_exact(4) {
+                        rgb.extend_from_slice(&px[..3]);
+                    }
+                    let hdr = "P6\n256 256\n255\n";
+                    let mut out = Vec::with_capacity(hdr.len() + rgb.len());
+                    out.extend_from_slice(hdr.as_bytes());
+                    out.extend_from_slice(&rgb);
+                    let _ = std::fs::write(
+                        "/home/jostick/.gemini/antigravity-cli/brain/37293d5e-eaaf-4261-8fcd-23cb0fb8e608/scratch/rtt_300000.ppm",
+                        out,
+                    );
+                }
+                // Inspect textures sampled by 0x300000 and first 5 draws of 0x374000/376000/378000
+                {
+                    let mut t300 = std::collections::BTreeMap::<(usize, u8, u32, u32, u32), usize>::new();
+                    for dc in dcs.iter().filter(|d| d.fb_base_bytes == 0x300000) {
+                        *t300.entry((dc.tex0.tbp0_bytes, dc.tex0.psm, dc.tex0.width, dc.tex0.height, dc.tex0.tbw_px)).or_default() += 1;
+                    }
+                    println!("RTT 0x300000 sampled textures: {t300:?}");
+                    for &face in &[0x374000usize, 0x376000, 0x378000] {
+                        let list: Vec<_> = dcs.iter().filter(|d| d.fb_base_bytes == face).collect();
+                        let mut fbmsks = std::collections::BTreeSet::new();
+                        let mut alphas = std::collections::BTreeSet::new();
+                        let mut tbps = std::collections::BTreeMap::<(usize, u8, u8), usize>::new();
+                        for dc in &list {
+                            fbmsks.insert(dc.fb_mask);
+                            alphas.insert((dc.alpha_blend, dc.alpha_1.a, dc.alpha_1.b, dc.alpha_1.c, dc.alpha_1.d, dc.alpha_1.fix));
+                            *tbps.entry((dc.tex0.tbp0_bytes, dc.tex0.psm, dc.tex0.cpsm)).or_default() += 1;
+                        }
+                        println!("Face 0x{face:06X} ({}): fbmsks={fbmsks:X?} alphas={alphas:?} tbps={tbps:?}", list.len());
+                    }
+                }
+                // Summarize EVERY post-process pass (grouped by fb, tbp, psm, alpha, rgba)
+                println!("Post-process pass summary (fb0=0x{fb0:06X}):");
+                let mut prev_key: Option<(usize, usize, u8, bool, u8, u8, u8, u8, u8, [u8; 4], u32)> = None;
+                let mut run_cnt = 0usize;
+                let mut run_first = 0u64;
+                for dc in dcs.iter() {
+                    let is_pp = matches!(dc.fb_base_bytes, 0x372000 | 0x332000 | 0x342000)
+                        || (dc.fb_base_bytes == fb0 && dc.prim == ps2_gs::PrimKind::Sprite && dc.index > 141499700);
+                    if !is_pp {
+                        continue;
+                    }
+                    let k = (
+                        dc.fb_base_bytes,
+                        if dc.textured { dc.tex0.tbp0_bytes } else { usize::MAX },
+                        if dc.textured { dc.tex0.psm } else { 0xFF },
+                        dc.alpha_blend,
+                        dc.alpha_1.a, dc.alpha_1.b, dc.alpha_1.c, dc.alpha_1.d, dc.alpha_1.fix,
+                        dc.vertices[1].rgba,
+                        dc.fb_mask,
+                    );
+                    if prev_key == Some(k) {
+                        run_cnt += 1;
+                    } else {
+                        if let Some(pk) = prev_key {
+                            println!(
+                                "  #{:<9} x{:<4} fb=0x{:06X} tbp={:8} psm=0x{:02X} abe={} a=({},{},{},{},fix={:<3}) rgba={:?} fbmsk=0x{:08X}",
+                                run_first, run_cnt, pk.0,
+                                if pk.1 == usize::MAX { "NONE".to_string() } else { format!("0x{:06X}", pk.1) },
+                                pk.2, u8::from(pk.3), pk.4, pk.5, pk.6, pk.7, pk.8, pk.9, pk.10,
+                            );
+                        }
+                        prev_key = Some(k);
+                        run_cnt = 1;
+                        run_first = dc.index;
+                    }
+                }
+                if let Some(pk) = prev_key {
+                    println!(
+                        "  #{:<9} x{:<4} fb=0x{:06X} tbp={:8} psm=0x{:02X} abe={} a=({},{},{},{},fix={:<3}) rgba={:?} fbmsk=0x{:08X}",
+                        run_first, run_cnt, pk.0,
+                        if pk.1 == usize::MAX { "NONE".to_string() } else { format!("0x{:06X}", pk.1) },
+                        pk.2, u8::from(pk.3), pk.4, pk.5, pk.6, pk.7, pk.8, pk.9, pk.10,
+                    );
+                }
+                println!("VU1 FC/FS/FM ops ({}):", f_ops.len());
+                for &(pc, top, imm, same_clip, same_acc) in f_ops.iter().take(40) {
+                    let name = match top {
+                        0x10 => "FCEQ", 0x11 => "FCSET", 0x12 => "FCAND", 0x13 => "FCOR",
+                        0x14 => "FSEQ", 0x15 => "FSSET", 0x16 => "FSAND", 0x17 => "FSOR",
+                        0x18 => "FMEQ", 0x1A => "FMAND", 0x1B => "FMOR", 0x1C => "FCGET",
+                        _ => "F?",
+                    };
+                    let near_clip: Vec<usize> = clip_pcs.iter().copied().filter(|&c| c <= pc && pc - c <= 6).collect();
+                    println!("  pc=0x{pc:03X} {name:5} imm=0x{imm:06X} same_clip={same_clip} same_acc={same_acc} prev_clip={near_clip:03X?}");
+                }
             }
             println!(
                 "Elapsed: {elapsed_ms:.2} ms · EE PC=0x{:08X} · EE insns={} · IOP PC=0x{:08X} · IOP insns={}",
@@ -1170,12 +1453,149 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     ppm_path.display()
                 );
             }
+            let parsed_output_res = if let Some(spec) = &output_res {
+                let parts: Vec<&str> = spec.split(['x', 'X']).collect();
+                if parts.len() != 2 {
+                    return Err(format!("invalid --output-res '{spec}', expected WxH (e.g. 1920x1080)"));
+                }
+                let ow: u32 = parts[0]
+                    .trim()
+                    .parse()
+                    .map_err(|e| format!("invalid output width '{}': {e}", parts[0]))?;
+                let oh: u32 = parts[1]
+                    .trim()
+                    .parse()
+                    .map_err(|e| format!("invalid output height '{}': {e}", parts[1]))?;
+                Some((ow, oh))
+            } else {
+                None
+            };
+            let upscale_cfg = ps2_gs::UpscaleConfig {
+                internal_scale: scale.clamp(1, 4),
+                output_resolution: parsed_output_res,
+                fsr_enabled: fsr,
+                fsr_sharpness: fsr_sharpness.clamp(0.0, 1.0),
+            };
+
+            if bench_frames > 0 {
+                let mut vk =
+                    VulkanGsRenderer::new(machine.gs.fb_width.max(1), machine.gs.fb_height.max(1))?;
+                vk.set_upscale_config(upscale_cfg);
+                machine.gs.skip_main_fb_sw_raster = true;
+                #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+                let mut bench_jit = {
+                    if let Ok(vu1_jit) = ps2_jit::Vu1NativeJit::new(4 * 1024 * 1024) {
+                        machine.vu1.set_jit_executor(Some(Box::new(vu1_jit)));
+                    }
+                    ps2_jit::NativeJit::new(32 * 1024 * 1024)?
+                };
+                let mut cpu_ms_samples = Vec::with_capacity(bench_frames as usize);
+                let mut gpu_ms_samples = Vec::with_capacity(bench_frames as usize);
+                let mut tot_ms_samples = Vec::with_capacity(bench_frames as usize);
+                let mut total_tris = 0u64;
+                let frame_cyc_budget = machine.video_standard().frame_cycles() + 300_000;
+                // Warmup 4 frames so JIT caches & Vulkan textures reach true steady state
+                for _ in 0..4 {
+                    let f0 = machine.gs.stats.frames_presented;
+                    let mut ran = 0u64;
+                    while ran < frame_cyc_budget
+                        && !machine.ee.halted
+                        && machine.gs.stats.frames_presented == f0
+                    {
+                        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+                        let c = bench_jit.execute_budget(&mut machine, 4096);
+                        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+                        let c = machine.step_slice(200_000) as u64;
+                        ran = ran.saturating_add(u64::from(c.max(1)));
+                    }
+                    let _ = vk.render_scene(&machine.gs, None)?;
+                    vk.sync_resident_hashes(&mut machine.gs);
+                    machine.gs.mark_frame_presented();
+                }
+                let bench_start = Instant::now();
+                let mut last_vk_rgba = Vec::new();
+                let mut prep_ms_samples = Vec::with_capacity(bench_frames as usize);
+                let mut hw_gpu_ms_samples = Vec::with_capacity(bench_frames as usize);
+                for fi in 0..bench_frames {
+                    let t_f = Instant::now();
+                    let f0 = machine.gs.stats.frames_presented;
+                    let mut ran = 0u64;
+                    while ran < frame_cyc_budget
+                        && !machine.ee.halted
+                        && machine.gs.stats.frames_presented == f0
+                    {
+                        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+                        let c = bench_jit.execute_budget(&mut machine, 4096);
+                        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+                        let c = machine.step_slice(200_000) as u64;
+                        ran = ran.saturating_add(u64::from(c.max(1)));
+                    }
+                    let cpu_ms = t_f.elapsed().as_secs_f64() * 1000.0;
+                    let t_g = Instant::now();
+                    let want_rb = dump_vulkan_ppm.is_some() && fi + 1 == bench_frames;
+                    let tris = if want_rb {
+                        vk.render_scene(&machine.gs, Some(&mut last_vk_rgba))?
+                    } else {
+                        vk.render_scene(&machine.gs, None)?
+                    };
+                    vk.sync_resident_hashes(&mut machine.gs);
+                    machine.gs.mark_frame_presented();
+                    let gpu_ms = t_g.elapsed().as_secs_f64() * 1000.0;
+                    let tot_ms = t_f.elapsed().as_secs_f64() * 1000.0;
+                    total_tris += tris as u64;
+                    cpu_ms_samples.push(cpu_ms);
+                    gpu_ms_samples.push(gpu_ms);
+                    prep_ms_samples.push((vk.stats.last_prep_us as f64) / 1000.0);
+                    hw_gpu_ms_samples.push((vk.stats.last_gpu_us as f64) / 1000.0);
+                    tot_ms_samples.push(tot_ms);
+                }
+                let wall_s = bench_start.elapsed().as_secs_f64().max(1e-6);
+                let fps = (bench_frames as f64) / wall_s;
+                let avg = |v: &[f64]| v.iter().sum::<f64>() / (v.len().max(1) as f64);
+                let mut sorted_tot = tot_ms_samples.clone();
+                sorted_tot.sort_by(|a, b| a.total_cmp(b));
+                let p50 = sorted_tot[sorted_tot.len() / 2];
+                let p95 = sorted_tot[((sorted_tot.len() * 95) / 100).min(sorted_tot.len() - 1)];
+                println!(
+                    "=== Steady-State Benchmark ({bench_frames} frames · {} · {}x{} -> {}x{} scale={}x fsr={}) ===",
+                    vk.stats.device_name,
+                    vk.stats.width,
+                    vk.stats.height,
+                    vk.output_width(),
+                    vk.output_height(),
+                    vk.stats.internal_scale,
+                    vk.stats.fsr_enabled,
+                );
+                println!(
+                    "FPS: {fps:.2} · avg: cpu={:.2} ms + vk_prep={:.2} ms + hw_gpu={:.2} ms (gpu_tot={:.2} ms) = tot={:.2} ms · p50={p50:.2} ms · p95={p95:.2} ms · avg_tris={} · tex_uploads={}",
+                    avg(&cpu_ms_samples),
+                    avg(&prep_ms_samples),
+                    avg(&hw_gpu_ms_samples),
+                    avg(&gpu_ms_samples),
+                    avg(&tot_ms_samples),
+                    total_tris / (bench_frames as u64).max(1),
+                    vk.stats.texture_uploads,
+                );
+                if let Some(vk_ppm_path) = &dump_vulkan_ppm {
+                    write_ppm(vk_ppm_path, vk.output_width(), vk.output_height(), &last_vk_rgba)
+                        .map_err(|e| format!("failed to write Vulkan PPM {}: {e}", vk_ppm_path.display()))?;
+                    println!(
+                        "Saved {}x{} Vulkan GPU framebuffer to {}",
+                        vk.output_width(),
+                        vk.output_height(),
+                        vk_ppm_path.display()
+                    );
+                }
+                return Ok(());
+            }
+
             if let Some(vk_ppm_path) = dump_vulkan_ppm {
                 let mut vk =
                     VulkanGsRenderer::new(machine.gs.fb_width.max(1), machine.gs.fb_height.max(1))?;
+                vk.set_upscale_config(upscale_cfg);
                 let mut vk_rgba = Vec::new();
                 let tris = vk.render_scene(&machine.gs, Some(&mut vk_rgba))?;
-                write_ppm(&vk_ppm_path, vk.stats.width, vk.stats.height, &vk_rgba).map_err(
+                write_ppm(&vk_ppm_path, vk.output_width(), vk.output_height(), &vk_rgba).map_err(
                     |e| format!("failed to write Vulkan PPM {}: {e}", vk_ppm_path.display()),
                 )?;
                 let mut fb_counts = std::collections::BTreeMap::<usize, usize>::new();
@@ -1200,9 +1620,13 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     }
                 }
                 println!(
-                    "Saved {}x{} Vulkan GPU framebuffer to {} ({tris} tris · presentable={} · fb_blits={} · unique_tex={} · cached_tex={} · uploads={} · submit={} us · fb_targets={:X?} · prims={:?} · fbmsk_skip={})",
+                    "Saved {}x{} (internal {}x{}, scale={}x, fsr={}) Vulkan GPU framebuffer to {} ({tris} tris · presentable={} · fb_blits={} · unique_tex={} · cached_tex={} · uploads={} · submit={} us · fb_targets={:X?} · prims={:?} · fbmsk_skip={})",
+                    vk.output_width(),
+                    vk.output_height(),
                     vk.stats.width,
                     vk.stats.height,
+                    vk.stats.internal_scale,
+                    vk.stats.fsr_enabled,
                     vk_ppm_path.display(),
                     pres.len(),
                     machine.gs.presentable_fb_blits(),

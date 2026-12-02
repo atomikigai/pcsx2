@@ -21,6 +21,6 @@ pub use vulkan::{VulkanBackendInfo, VulkanDeviceKind, VulkanDeviceSummary, probe
 #[cfg(unix)]
 pub use vulkan_renderer::DmabufExport;
 pub use vulkan_renderer::{
-    ColorTargetFormat, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, VulkanGsRenderer,
+    ColorTargetFormat, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, UpscaleConfig, VulkanGsRenderer,
     VulkanRendererStats,
 };

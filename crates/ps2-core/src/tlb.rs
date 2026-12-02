@@ -153,6 +153,8 @@ impl Tlb {
 
     fn recompute_identity_main_ram(&mut self) {
         const RAM_END: u32 = 32 * 1024 * 1024;
+        const SPR_BASE: u32 = 0x7000_0000;
+        const SPR_END: u32 = 0x7000_4000;
         for e in &self.entries {
             if !e.valid_slot {
                 continue;
@@ -160,7 +162,21 @@ impl Tlb {
             let ps = e.page_size_bytes();
             let span = ps.saturating_mul(2);
             let vpn_base = e.entry_hi & !span.saturating_sub(1);
-            if vpn_base >= RAM_END {
+            let vpn_end = vpn_base.saturating_add(span);
+            // Check KUSEG Main RAM (0x00..0x02), Uncached RAM mirrors (0x20..0x22, 0x30..0x32),
+            // and Scratchpad (0x7000_0000..0x7000_4000).
+            let overlaps_ram_or_mirror = vpn_base < RAM_END
+                || (vpn_base < 0x2000_0000 + RAM_END && vpn_end > 0x2000_0000)
+                || (vpn_base < 0x3000_0000 + RAM_END && vpn_end > 0x3000_0000);
+            let overlaps_spr = vpn_base < SPR_END && vpn_end > SPR_BASE;
+            if !overlaps_ram_or_mirror && !overlaps_spr {
+                continue;
+            }
+            if overlaps_spr {
+                if !e.scratchpad() || vpn_base != SPR_BASE || ps != 0x4000 {
+                    self.identity_main_ram = false;
+                    return;
+                }
                 continue;
             }
             if e.scratchpad() {
@@ -172,12 +188,16 @@ impl Tlb {
                 (vpn_base, e.entry_lo0),
                 (vpn_base.wrapping_add(ps), e.entry_lo1),
             ] {
-                if va < RAM_END {
+                let in_ram = va < RAM_END
+                    || (0x2000_0000..0x2000_0000 + RAM_END).contains(&va)
+                    || (0x3000_0000..0x3000_0000 + RAM_END).contains(&va);
+                if in_ram {
                     let v = (lo & 2) != 0;
                     let d = (lo & 4) != 0;
                     let pfn = ((lo >> 6) & 0x000F_FFFF) << 12;
                     let pa = pfn & !off_mask;
-                    if !v || !d || pa != va {
+                    let expected_pa = va & (RAM_END - 1);
+                    if !v || !d || pa != expected_pa {
                         self.identity_main_ram = false;
                         return;
                     }

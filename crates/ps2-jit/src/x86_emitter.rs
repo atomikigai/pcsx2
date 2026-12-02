@@ -55,6 +55,7 @@ pub struct PatchRel32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Jcc {
+    B = 0x82,  // unsigned <
     Ae = 0x83, // unsigned >=
     E = 0x84,  // ==
     Ne = 0x85, // !=
@@ -1086,5 +1087,47 @@ impl X86Emitter {
         self.emit(0x0F);
         self.emit(0x57);
         self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `jmp r64` (indirect jump into compiled block body for inline L1 dispatch chaining)
+    pub fn jmp_r64(&mut self, target: Reg64) {
+        self.rex(false, 0, 0, target.hi());
+        self.emit(0xFF);
+        self.modrm(3, 4, target.lo());
+    }
+
+    /// `or dst32, imm32`
+    pub fn or_ri32(&mut self, dst: Reg64, imm: u32) {
+        self.rex(false, 0, 0, dst.hi());
+        self.emit(0x81);
+        self.modrm(3, 1, dst.lo());
+        self.emit_u32(imm);
+    }
+
+    /// `mov byte ptr [base + disp32], src8`
+    pub fn store8(&mut self, base: Reg64, disp: i32, src: Reg64) {
+        // Force REX when src is RSP/RBP/RSI/RDI (4..7) or extended (8..15) so low byte is encoded!
+        if src.lo() >= 4 || src.hi() != 0 || base.hi() != 0 {
+            self.emit(0x40 | (src.hi() << 2) | base.hi());
+        }
+        self.emit(0x88);
+        self.emit_mem_disp32(src.lo(), base, disp);
+    }
+
+    /// `cmpltps xmm_dst, xmm_src` (4×FP32 `<` compare producing all-1s/0s lane masks)
+    pub fn cmpltps_rr(&mut self, dst: u8, src: u8) {
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F);
+        self.emit(0xC2);
+        self.modrm(3, dst & 7, src & 7);
+        self.emit(0x01); // LT
+    }
+
+    /// `movmskps dst32, xmm_src` (extracts 4 sign bits of XMM lanes into bits 0..3 of `dst32`)
+    pub fn movmskps_r32_xmm(&mut self, dst: Reg64, src: u8) {
+        self.rex(false, dst.hi(), 0, (src >> 3) & 1);
+        self.emit(0x0F);
+        self.emit(0x50);
+        self.modrm(3, dst.lo(), src & 7);
     }
 }

@@ -312,6 +312,124 @@ impl Psmct32Row {
         let col = self.col_row[x & 7] as usize;
         (((block << 6) + col) << 2) & (GS_VRAM_SIZE - 4)
     }
+
+    #[inline(always)]
+    pub const fn block_base(&self, x: usize) -> usize {
+        let block = self.bp_plus_page_y + ((x >> 6) << 5) + self.blk_row[(x >> 3) & 7] as usize;
+        (block << 8) & (GS_VRAM_SIZE - 256)
+    }
+
+    #[inline(always)]
+    pub const fn col_row(&self) -> &'static [u8; 8] {
+        self.col_row
+    }
+}
+
+/// Precomputed Y-invariant row state for zero-multiply inner-loop `PSMT8` VRAM addressing.
+#[derive(Debug, Clone, Copy)]
+pub struct Psmt8Row {
+    bp_plus_page_y: usize,
+    blk_row: &'static [u8; 8],
+    col_row: &'static [u8; 16],
+}
+
+impl Psmt8Row {
+    #[inline(always)]
+    pub const fn new(bp_blocks: usize, bw_pages: usize, y: usize) -> Self {
+        let half_bw = (bw_pages + 1) >> 1;
+        let page_stride = if half_bw == 0 { 1 } else { half_bw };
+        Self {
+            bp_plus_page_y: bp_blocks + (((y >> 6) * page_stride) << 5),
+            blk_row: &BLOCK_TABLE_32[(y >> 4) & 3],
+            col_row: &COLUMN_TABLE_8[y & 15],
+        }
+    }
+
+    #[inline(always)]
+    pub const fn offset(&self, x: usize) -> usize {
+        let block = self.bp_plus_page_y + ((x >> 7) << 5) + self.blk_row[(x >> 4) & 7] as usize;
+        ((block << 8) + self.col_row[x & 15] as usize) & (GS_VRAM_SIZE - 1)
+    }
+
+    #[inline(always)]
+    pub const fn block_base(&self, x: usize) -> usize {
+        let block = self.bp_plus_page_y + ((x >> 7) << 5) + self.blk_row[(x >> 4) & 7] as usize;
+        (block << 8) & (GS_VRAM_SIZE - 256)
+    }
+
+    #[inline(always)]
+    pub const fn col_row(&self) -> &'static [u8; 16] {
+        self.col_row
+    }
+}
+
+/// Precomputed Y-invariant row state for zero-multiply inner-loop `PSMT4` VRAM addressing.
+#[derive(Debug, Clone, Copy)]
+pub struct Psmt4Row {
+    bp_plus_page_y: usize,
+    blk_row: &'static [u8; 4],
+    col_row: &'static [u16; 32],
+}
+
+impl Psmt4Row {
+    #[inline(always)]
+    pub const fn new(bp_blocks: usize, bw_pages: usize, y: usize) -> Self {
+        let half_bw = (bw_pages + 1) >> 1;
+        let page_stride = if half_bw == 0 { 1 } else { half_bw };
+        Self {
+            bp_plus_page_y: bp_blocks + (((y >> 7) * page_stride) << 5),
+            blk_row: &BLOCK_TABLE_16[(y >> 4) & 7],
+            col_row: &COLUMN_TABLE_4[y & 15],
+        }
+    }
+
+    #[inline(always)]
+    pub const fn offset(&self, x: usize) -> (usize, bool) {
+        let block = self.bp_plus_page_y + ((x >> 7) << 5) + self.blk_row[(x >> 5) & 3] as usize;
+        let nib = self.col_row[x & 31] as usize;
+        (((block << 8) + (nib >> 1)) & (GS_VRAM_SIZE - 1), (nib & 1) != 0)
+    }
+
+    #[inline(always)]
+    pub const fn block_base(&self, x: usize) -> usize {
+        let block = self.bp_plus_page_y + ((x >> 7) << 5) + self.blk_row[(x >> 5) & 3] as usize;
+        (block << 8) & (GS_VRAM_SIZE - 256)
+    }
+
+    #[inline(always)]
+    pub const fn col_row(&self) -> &'static [u16; 32] {
+        self.col_row
+    }
+}
+
+/// Precomputed Y-invariant row state for `PSMCT16` / `PSMCT16S` VRAM addressing.
+#[derive(Debug, Clone, Copy)]
+pub struct Psmct16Row {
+    bp_plus_page_y: usize,
+    blk_row: &'static [u8; 4],
+    col_row: &'static [u8; 16],
+}
+
+impl Psmct16Row {
+    #[inline(always)]
+    pub const fn new(bp_blocks: usize, bw_pages: usize, y: usize, is_16s: bool) -> Self {
+        let bw = if bw_pages == 0 { 1 } else { bw_pages };
+        Self {
+            bp_plus_page_y: bp_blocks + (((y >> 6) * bw) << 5),
+            blk_row: if is_16s {
+                &BLOCK_TABLE_16S[(y >> 3) & 7]
+            } else {
+                &BLOCK_TABLE_16[(y >> 3) & 7]
+            },
+            col_row: &COLUMN_TABLE_16[y & 7],
+        }
+    }
+
+    #[inline(always)]
+    pub const fn offset(&self, x: usize) -> usize {
+        let block = self.bp_plus_page_y + ((x >> 6) << 5) + self.blk_row[(x >> 4) & 3] as usize;
+        (((block << 7) + self.col_row[x & 15] as usize) << 1) & (GS_VRAM_SIZE - 2)
+    }
 }
 
 /// Exact Sony GS VRAM byte offset for `PSMCT16` (`bp_blocks` in 256 B blocks, `bw_pages` in 64-pixel units).

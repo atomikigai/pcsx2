@@ -478,6 +478,41 @@ impl Ps2Studio {
                             })),
                     )
                     .child(
+                        Button::new("btn-res-scale")
+                            .small()
+                            .ghost()
+                            .label(match (
+                                self.state.upscale_cfg.internal_scale,
+                                self.state.upscale_cfg.output_resolution,
+                            ) {
+                                (_, Some((_, 1080))) => "1080p",
+                                (2, None) => "2x IR",
+                                (3, None) => "3x IR",
+                                (4, None) => "4x IR",
+                                _ => "1x IR",
+                            })
+                            .tooltip("Cycle internal resolution scaling (1x / 2x / 3x / 1080p)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.emu.send(EmuCommand::CycleResolutionScale);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("btn-fsr")
+                            .small()
+                            .ghost()
+                            .label(if self.state.upscale_cfg.fsr_enabled {
+                                "FSR: ON"
+                            } else {
+                                "FSR: Off"
+                            })
+                            .tooltip("Toggle AMD FidelityFX Super Resolution 1.0 (EASU + RCAS)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.emu.send(EmuCommand::ToggleFsr);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
                         Button::new("btn-audio")
                             .small()
                             .ghost()

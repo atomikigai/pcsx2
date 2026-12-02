@@ -25,13 +25,18 @@ static VK_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 const VERT_SPV: &[u8] = include_bytes!("../shaders/gs_prim.vert.spv");
 const FRAG_SPV: &[u8] = include_bytes!("../shaders/gs_prim.frag.spv");
-const MAX_GPU_VERTICES: usize = 262_144;
-/// Maximum simultaneous GPU texture slots (slot 0 = default/manual; slots 1..128 = LRU VRAM cache).
-const MAX_TEX_SLOTS: usize = 512;
+const FSR_QUAD_VERT_SPV: &[u8] = include_bytes!("../shaders/fsr_quad.vert.spv");
+const FSR_EASU_FRAG_SPV: &[u8] = include_bytes!("../shaders/fsr_easu.frag.spv");
+const FSR_RCAS_FRAG_SPV: &[u8] = include_bytes!("../shaders/fsr_rcas.frag.spv");
+const MAX_GPU_VERTICES: usize = 524_288;
+/// Maximum simultaneous GPU texture slots (slot 0 = default/manual; slots 1..1024 = LRU VRAM cache).
+const MAX_TEX_SLOTS: usize = 1024;
+/// Maximum simultaneous native GPU offscreen render targets (reflections, bloom, motion blur).
+const MAX_RTT_SLOTS: usize = 16;
 /// 8 hardware sampler combinations: `(NEAREST|LINEAR) × (CLAMP_U|REPEAT_U) × (CLAMP_V|REPEAT_V)`.
 const SAMPLER_VARIANTS: usize = 8;
-/// 36 hardware pipelines: `(DepthRW|DepthRO|NoDepth) × 12 PS2 GS blend/mask modes`.
-const BLEND_VARIANTS: usize = 12;
+/// 66 hardware pipelines: `(DepthRW|DepthRO|NoDepth) × 22 PS2 GS blend/mask modes`.
+const BLEND_VARIANTS: usize = 22;
 const PIPELINE_VARIANTS: usize = 3 * BLEND_VARIANTS;
 /// Persistently mapped texture upload staging ring buffer (8 MiB = 2× 1024×1024 or 32× 256×256 per submit).
 const TEX_STAGING_BYTES: usize = 8 * 1024 * 1024;
@@ -53,6 +58,50 @@ struct TexSlot {
     last_used_frame: u64,
     gpu: Option<TexSlotImage>,
     desc_sets: [vk::DescriptorSet; SAMPLER_VARIANTS],
+}
+
+struct GpuRttImage {
+    width: u32,
+    height: u32,
+    image: vk::Image,
+    mem: vk::DeviceMemory,
+    view: vk::ImageView,
+    depth_image: vk::Image,
+    depth_mem: vk::DeviceMemory,
+    depth_view: vk::ImageView,
+    framebuffer: vk::Framebuffer,
+    alloc_bytes: u64,
+    initialized: bool,
+    last_layout: vk::ImageLayout,
+}
+
+struct GpuRttSlot {
+    fb_base_bytes: Option<usize>,
+    fb_psm: u8,
+    last_used_frame: u64,
+    gpu: Option<GpuRttImage>,
+    desc_sets: [vk::DescriptorSet; SAMPLER_VARIANTS],
+}
+
+struct FeedbackImage {
+    image: vk::Image,
+    mem: vk::DeviceMemory,
+    view: vk::ImageView,
+    alloc_bytes: u64,
+    desc_sets: [vk::DescriptorSet; SAMPLER_VARIANTS],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TexBinding {
+    Cache(usize),
+    Rtt(usize),
+    Feedback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenderTarget {
+    MainFb,
+    Rtt(usize),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -105,14 +154,54 @@ pub struct DmabufExport {
     pub drm_fourcc: u32,
 }
 
-/// Interleaved GPU vertex (`40 bytes`) consumed by `gs_prim.vert.spv`.
+/// Interleaved GPU vertex (`48 bytes`) consumed by `gs_prim.vert.spv`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct GpuVertex {
     pos_ndc: [f32; 3],
     color: [f32; 4],
-    uv: [f32; 2],
+    stq: [f32; 3],
+    fog: f32,
     tex_enable: f32,
+}
+
+/// Configuration for internal 3D resolution scaling and AMD FSR 1.0 (EASU + RCAS).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UpscaleConfig {
+    /// Internal GS 3D rasterization scale multiplier (`1..=4`, default `1`).
+    pub internal_scale: u32,
+    /// Optional explicit output resolution `(width, height)` (e.g. `Some((1920, 1080))`).
+    /// When `None`, output matches the internal scaled resolution (`gs_w * scale × gs_h * scale`).
+    pub output_resolution: Option<(u32, u32)>,
+    /// Enable AMD FidelityFX Super Resolution 1.0 (EASU edge-adaptive upscaling + RCAS sharpening).
+    pub fsr_enabled: bool,
+    /// FSR RCAS sharpening strength (`0.0..=1.0`, default `0.8`).
+    pub fsr_sharpness: f32,
+}
+
+impl Default for UpscaleConfig {
+    fn default() -> Self {
+        Self {
+            internal_scale: 1,
+            output_resolution: None,
+            fsr_enabled: false,
+            fsr_sharpness: 0.8,
+        }
+    }
+}
+
+struct FsrPassTarget {
+    width: u32,
+    height: u32,
+    easu_image: vk::Image,
+    easu_mem: vk::DeviceMemory,
+    easu_view: vk::ImageView,
+    easu_fb: vk::Framebuffer,
+    out_image: vk::Image,
+    out_mem: vk::DeviceMemory,
+    out_view: vk::ImageView,
+    out_fb: vk::Framebuffer,
+    alloc_bytes: u64,
 }
 
 /// Runtime metrics from the native Vulkan (`ash`) Hardware GS renderer.
@@ -121,6 +210,10 @@ pub struct VulkanRendererStats {
     pub device_name: String,
     pub width: u32,
     pub height: u32,
+    pub output_width: u32,
+    pub output_height: u32,
+    pub internal_scale: u32,
+    pub fsr_enabled: bool,
     pub native_bgra: bool,
     pub dmabuf_capable: bool,
     pub frames_submitted: u64,
@@ -130,6 +223,8 @@ pub struct VulkanRendererStats {
     pub cached_textures: u32,
     pub frame_unique_textures: u32,
     pub last_submit_us: u64,
+    pub last_prep_us: u64,
+    pub last_gpu_us: u64,
     pub vram_bytes_allocated: u64,
 }
 
@@ -158,8 +253,10 @@ pub struct VulkanGsRenderer {
     depth_mem: vk::DeviceMemory,
     depth_view: vk::ImageView,
 
-    // Multi-texture LRU GPU cache (up to 128 exact-size VkImages up to 1024×1024)
+    // Multi-texture LRU GPU cache (up to 512 exact-size VkImages up to 1024×1024)
     tex_slots: Vec<TexSlot>,
+    rtt_slots: Vec<GpuRttSlot>,
+    feedback: FeedbackImage,
     tex_hash_map: HashMap<u64, usize>,
     tex_samplers: [vk::Sampler; SAMPLER_VARIANTS],
     tex_staging_buf: vk::Buffer,
@@ -167,18 +264,34 @@ pub struct VulkanGsRenderer {
     tex_staging_mapped: *mut u8,
     tex_decode_scratch: Vec<u8>,
     frame_tex_map: HashMap<FrameTexKey, usize>,
-    call_slot_scratch: Vec<usize>,
-    filtered_calls_scratch: Vec<DrawCallRecord>,
+    call_slot_scratch: Vec<TexBinding>,
+    draw_targets_scratch: Vec<RenderTarget>,
+    filtered_indices_scratch: Vec<u32>,
+    vbuf_local_scratch: Vec<GpuVertex>,
     pending_uploads_scratch: Vec<PendingTexUpload>,
+    last_synced_uploads: u64,
     frame_counter: u64,
 
     // Descriptors & Graphics Pipelines
     desc_set_layout: vk::DescriptorSetLayout,
     desc_pool: vk::DescriptorPool,
     render_pass: vk::RenderPass,
+    render_pass_load: vk::RenderPass,
     framebuffer: vk::Framebuffer,
     pipeline_layout: vk::PipelineLayout,
     pipelines: [vk::Pipeline; PIPELINE_VARIANTS],
+
+    // Internal resolution scaling + AMD FSR 1.0 (EASU + RCAS)
+    upscale: UpscaleConfig,
+    gs_width: u32,
+    gs_height: u32,
+    fsr_render_pass: vk::RenderPass,
+    fsr_pipeline_layout: vk::PipelineLayout,
+    fsr_easu_pipeline: vk::Pipeline,
+    fsr_rcas_pipeline: vk::Pipeline,
+    fsr_src_ds: vk::DescriptorSet,
+    fsr_easu_ds: vk::DescriptorSet,
+    fsr_targets: Option<FsrPassTarget>,
 
     // Persistently mapped Vertex & Readback/Staging buffers
     vbuf: vk::Buffer,
@@ -257,13 +370,18 @@ impl VulkanGsRenderer {
             enabled_exts.push(ash::ext::external_memory_dma_buf::NAME.as_ptr());
         }
 
+        let phys_features = unsafe { instance.get_physical_device_features(phys) };
+        let aniso_supported = phys_features.sampler_anisotropy != 0;
+        let enabled_features = vk::PhysicalDeviceFeatures::default()
+            .sampler_anisotropy(aniso_supported);
         let priorities = [1.0f32];
         let queue_info = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family_index)
             .queue_priorities(&priorities)];
         let dev_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_info)
-            .enabled_extension_names(&enabled_exts);
+            .enabled_extension_names(&enabled_exts)
+            .enabled_features(&enabled_features);
         let device = unsafe { instance.create_device(phys, &dev_info, None) }.map_err(|e| {
             unsafe { instance.destroy_instance(None) };
             format!("vkCreateDevice: {e}")
@@ -287,6 +405,7 @@ impl VulkanGsRenderer {
             height,
             vk_color_fmt,
             vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::SAMPLED
                 | vk::ImageUsageFlags::TRANSFER_DST
                 | vk::ImageUsageFlags::TRANSFER_SRC,
             dmabuf_capable,
@@ -332,7 +451,9 @@ impl VulkanGsRenderer {
                 .min_filter(filter)
                 .address_mode_u(mode_u)
                 .address_mode_v(mode_v)
-                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
+                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .anisotropy_enable(aniso_supported && (idx & 1) != 0)
+                .max_anisotropy(if aniso_supported && (idx & 1) != 0 { 8.0 } else { 1.0 });
             *slot = unsafe { device.create_sampler(&s_info, None) }
                 .map_err(|e| format!("vkCreateSampler({idx}): {e}"))?;
         }
@@ -345,11 +466,18 @@ impl VulkanGsRenderer {
                 false,
             )?;
 
-        let bindings = [vk::DescriptorSetLayoutBinding::default()
-            .binding(0)
-            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+        let bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        ];
         let desc_set_layout = unsafe {
             device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
@@ -357,11 +485,17 @@ impl VulkanGsRenderer {
             )
         }
         .map_err(|e| format!("vkCreateDescriptorSetLayout: {e}"))?;
-        let total_desc_sets = (MAX_TEX_SLOTS * SAMPLER_VARIANTS) as u32;
-        let pool_sizes = [vk::DescriptorPoolSize {
-            ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: total_desc_sets,
-        }];
+        let total_desc_sets = ((MAX_TEX_SLOTS + MAX_RTT_SLOTS + 1) * SAMPLER_VARIANTS + 2) as u32;
+        let pool_sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLED_IMAGE,
+                descriptor_count: total_desc_sets,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLER,
+                descriptor_count: total_desc_sets,
+            },
+        ];
         let desc_pool = unsafe {
             device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
@@ -394,8 +528,48 @@ impl VulkanGsRenderer {
                 desc_sets,
             });
         }
+        let mut rtt_slots = Vec::with_capacity(MAX_RTT_SLOTS);
+        for rtt_idx in 0..MAX_RTT_SLOTS {
+            let base = (MAX_TEX_SLOTS + rtt_idx) * SAMPLER_VARIANTS;
+            let mut desc_sets = [vk::DescriptorSet::null(); SAMPLER_VARIANTS];
+            desc_sets.copy_from_slice(&all_desc_sets[base..base + SAMPLER_VARIANTS]);
+            rtt_slots.push(GpuRttSlot {
+                fb_base_bytes: None,
+                fb_psm: 0,
+                last_used_frame: 0,
+                gpu: None,
+                desc_sets,
+            });
+        }
+        let fb_desc_base = (MAX_TEX_SLOTS + MAX_RTT_SLOTS) * SAMPLER_VARIANTS;
+        let mut feedback_desc_sets = [vk::DescriptorSet::null(); SAMPLER_VARIANTS];
+        feedback_desc_sets
+            .copy_from_slice(&all_desc_sets[fb_desc_base..fb_desc_base + SAMPLER_VARIANTS]);
+        let (fb_copy_img, fb_copy_mem, fb_copy_bytes) = create_device_image(
+            &device,
+            &mem_props,
+            width,
+            height,
+            vk_color_fmt,
+            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
+            false,
+        )?;
+        let fb_copy_view =
+            create_image_view(&device, fb_copy_img, vk_color_fmt, vk::ImageAspectFlags::COLOR)?;
+        bind_image_to_desc_sets(&device, fb_copy_view, &tex_samplers, &feedback_desc_sets);
+        let feedback = FeedbackImage {
+            image: fb_copy_img,
+            mem: fb_copy_mem,
+            view: fb_copy_view,
+            alloc_bytes: fb_copy_bytes,
+            desc_sets: feedback_desc_sets,
+        };
+        let fsr_ds_base = fb_desc_base + SAMPLER_VARIANTS;
+        let fsr_src_ds = all_desc_sets[fsr_ds_base];
+        let fsr_easu_ds = all_desc_sets[fsr_ds_base + 1];
+        bind_single_desc_set(&device, image_view, tex_samplers[1], fsr_src_ds);
 
-        // 3. RenderPass + Framebuffer
+        // 3. RenderPasses (CLEAR for initial pass, LOAD for resumed/persistent passes) + Framebuffer
         let attachments = [
             vk::AttachmentDescription::default()
                 .format(vk_color_fmt)
@@ -405,15 +579,35 @@ impl VulkanGsRenderer {
                 .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
                 .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
                 .initial_layout(vk::ImageLayout::UNDEFINED)
-                .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
+                .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
             vk::AttachmentDescription::default()
                 .format(vk::Format::D32_SFLOAT)
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .store_op(vk::AttachmentStoreOp::STORE)
                 .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
                 .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
                 .initial_layout(vk::ImageLayout::UNDEFINED)
+                .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+        ];
+        let load_attachments = [
+            vk::AttachmentDescription::default()
+                .format(vk_color_fmt)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+            vk::AttachmentDescription::default()
+                .format(vk::Format::D32_SFLOAT)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
                 .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
         ];
         let color_ref = [vk::AttachmentReference::default()
@@ -429,10 +623,25 @@ impl VulkanGsRenderer {
         let dep = [vk::SubpassDependency::default()
             .src_subpass(0)
             .dst_subpass(vk::SUBPASS_EXTERNAL)
-            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-            .dst_stage_mask(vk::PipelineStageFlags::TRANSFER)
-            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-            .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+            .src_stage_mask(
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+            )
+            .dst_stage_mask(
+                vk::PipelineStageFlags::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags::TRANSFER
+                    | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            )
+            .src_access_mask(
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            )
+            .dst_access_mask(
+                vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::COLOR_ATTACHMENT_READ
+                    | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            )];
         let render_pass = unsafe {
             device.create_render_pass(
                 &vk::RenderPassCreateInfo::default()
@@ -443,6 +652,16 @@ impl VulkanGsRenderer {
             )
         }
         .map_err(|e| format!("vkCreateRenderPass: {e}"))?;
+        let render_pass_load = unsafe {
+            device.create_render_pass(
+                &vk::RenderPassCreateInfo::default()
+                    .attachments(&load_attachments)
+                    .subpasses(&subpass)
+                    .dependencies(&dep),
+                None,
+            )
+        }
+        .map_err(|e| format!("vkCreateRenderPass(load): {e}"))?;
 
         let fb_views = [image_view, depth_view];
         let framebuffer = unsafe {
@@ -490,13 +709,18 @@ impl VulkanGsRenderer {
             vk::VertexInputAttributeDescription::default()
                 .location(2)
                 .binding(0)
-                .format(vk::Format::R32G32_SFLOAT)
+                .format(vk::Format::R32G32B32_SFLOAT)
                 .offset(28),
             vk::VertexInputAttributeDescription::default()
                 .location(3)
                 .binding(0)
                 .format(vk::Format::R32_SFLOAT)
-                .offset(36),
+                .offset(40),
+            vk::VertexInputAttributeDescription::default()
+                .location(4)
+                .binding(0)
+                .format(vk::Format::R32_SFLOAT)
+                .offset(44),
         ];
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
             .vertex_binding_descriptions(&binding_desc)
@@ -653,20 +877,124 @@ impl VulkanGsRenderer {
             [vk::PipelineColorBlendAttachmentState::default()
                 .color_write_mask(a_mask)
                 .blend_enable(false)],
+            // 12: Fix Mix RGBA (Cs*FIX + Cd*(1-FIX), writes src.a to DST_ALPHA)
+            [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(rgba_mask)
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::CONSTANT_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .alpha_blend_op(vk::BlendOp::ADD)],
+            // 13: Fix Mix RGB-only (Cs*FIX + Cd*(1-FIX), preserves DST_ALPHA)
+            [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(rgb_mask)
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::CONSTANT_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .alpha_blend_op(vk::BlendOp::ADD)],
+            // 14: Fix Additive RGBA (Cs*FIX + Cd, writes src.a to DST_ALPHA)
+            [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(rgba_mask)
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::CONSTANT_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .alpha_blend_op(vk::BlendOp::ADD)],
+            // 15: Fix Additive RGB-only (Cs*FIX + Cd, preserves DST_ALPHA)
+            [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(rgb_mask)
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::CONSTANT_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .alpha_blend_op(vk::BlendOp::ADD)],
+            // 16: Fix Reverse-Subtract (Cd - Cs*FIX, RGB-only)
+            [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(rgb_mask)
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::CONSTANT_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE)
+                .color_blend_op(vk::BlendOp::REVERSE_SUBTRACT)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .alpha_blend_op(vk::BlendOp::ADD)],
+            // 17: Fix Multiplicative (Cd*FIX, RGB-only)
+            [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(rgb_mask)
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::ZERO)
+                .dst_color_blend_factor(vk::BlendFactor::CONSTANT_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .alpha_blend_op(vk::BlendOp::ADD)],
+            // 18: Fix Inv-Multiplicative (Cd*(1-FIX), RGB-only)
+            [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(rgb_mask)
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::ZERO)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .alpha_blend_op(vk::BlendOp::ADD)],
+            // 19: SrcAlpha Additive RGB-only (Cs*As + Cd, preserves DST_ALPHA)
+            [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(rgb_mask)
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .alpha_blend_op(vk::BlendOp::ADD)],
+            // 20: Fix Reverse-Subtract RGBA ((Cd - Cs)*FIX, writes src.a to DST_ALPHA) for ALPHA_1 (a=1, b=0, c=2, d=2)
+            [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(rgba_mask)
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::CONSTANT_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::CONSTANT_ALPHA)
+                .color_blend_op(vk::BlendOp::REVERSE_SUBTRACT)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .alpha_blend_op(vk::BlendOp::ADD)],
+            // 21: Fix Reverse-Subtract RGB-only ((Cd - Cs)*FIX, preserves DST_ALPHA)
+            [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(rgb_mask)
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::CONSTANT_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::CONSTANT_ALPHA)
+                .color_blend_op(vk::BlendOp::REVERSE_SUBTRACT)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .alpha_blend_op(vk::BlendOp::ADD)],
         ];
         let color_blend_states: [vk::PipelineColorBlendStateCreateInfo<'_>; BLEND_VARIANTS] =
             std::array::from_fn(|i| {
                 vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_atts[i])
             });
 
-        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic_states = [
+            vk::DynamicState::VIEWPORT,
+            vk::DynamicState::SCISSOR,
+            vk::DynamicState::BLEND_CONSTANTS,
+        ];
         let dynamic_state =
             vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
         let push_ranges = [vk::PushConstantRange {
             stage_flags: vk::ShaderStageFlags::FRAGMENT,
             offset: 0,
-            size: 4,
+            size: 48,
         }];
         let pipeline_layout = unsafe {
             device.create_pipeline_layout(
@@ -709,6 +1037,126 @@ impl VulkanGsRenderer {
         unsafe {
             device.destroy_shader_module(vert_mod, None);
             device.destroy_shader_module(frag_mod, None);
+        }
+
+        // 4b. AMD FidelityFX Super Resolution 1.0 (EASU + RCAS) RenderPass & Pipelines
+        let fsr_att = [vk::AttachmentDescription::default()
+            .format(vk_color_fmt)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+        let fsr_color_ref = [vk::AttachmentReference::default()
+            .attachment(0)
+            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+        let fsr_subpass = [vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&fsr_color_ref)];
+        let fsr_dep = [vk::SubpassDependency::default()
+            .src_subpass(0)
+            .dst_subpass(vk::SUBPASS_EXTERNAL)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_stage_mask(
+                vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER,
+            )
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ)];
+        let fsr_render_pass = unsafe {
+            device.create_render_pass(
+                &vk::RenderPassCreateInfo::default()
+                    .attachments(&fsr_att)
+                    .subpasses(&fsr_subpass)
+                    .dependencies(&fsr_dep),
+                None,
+            )
+        }
+        .map_err(|e| format!("vkCreateRenderPass(fsr): {e}"))?;
+        let fsr_push_ranges = [vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::FRAGMENT,
+            offset: 0,
+            size: 32,
+        }];
+        let fsr_pipeline_layout = unsafe {
+            device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&layouts)
+                    .push_constant_ranges(&fsr_push_ranges),
+                None,
+            )
+        }
+        .map_err(|e| format!("vkCreatePipelineLayout(fsr): {e}"))?;
+        let fsr_vert_mod = create_shader_module(&device, FSR_QUAD_VERT_SPV)?;
+        let fsr_easu_mod = create_shader_module(&device, FSR_EASU_FRAG_SPV)?;
+        let fsr_rcas_mod = create_shader_module(&device, FSR_RCAS_FRAG_SPV)?;
+        let fsr_easu_stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(fsr_vert_mod)
+                .name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(fsr_easu_mod)
+                .name(c"main"),
+        ];
+        let fsr_rcas_stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(fsr_vert_mod)
+                .name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(fsr_rcas_mod)
+                .name(c"main"),
+        ];
+        let fsr_empty_vi = vk::PipelineVertexInputStateCreateInfo::default();
+        let fsr_dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let fsr_dyn =
+            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&fsr_dyn_states);
+        let fsr_blend_att = [vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(rgba_mask)
+            .blend_enable(false)];
+        let fsr_blend =
+            vk::PipelineColorBlendStateCreateInfo::default().attachments(&fsr_blend_att);
+        let fsr_pipe_infos = [
+            vk::GraphicsPipelineCreateInfo::default()
+                .stages(&fsr_easu_stages)
+                .vertex_input_state(&fsr_empty_vi)
+                .input_assembly_state(&input_assembly)
+                .viewport_state(&viewport_state)
+                .rasterization_state(&rasterizer)
+                .multisample_state(&multisampling)
+                .color_blend_state(&fsr_blend)
+                .dynamic_state(&fsr_dyn)
+                .layout(fsr_pipeline_layout)
+                .render_pass(fsr_render_pass)
+                .subpass(0),
+            vk::GraphicsPipelineCreateInfo::default()
+                .stages(&fsr_rcas_stages)
+                .vertex_input_state(&fsr_empty_vi)
+                .input_assembly_state(&input_assembly)
+                .viewport_state(&viewport_state)
+                .rasterization_state(&rasterizer)
+                .multisample_state(&multisampling)
+                .color_blend_state(&fsr_blend)
+                .dynamic_state(&fsr_dyn)
+                .layout(fsr_pipeline_layout)
+                .render_pass(fsr_render_pass)
+                .subpass(0),
+        ];
+        let fsr_pipes = unsafe {
+            device
+                .create_graphics_pipelines(vk::PipelineCache::null(), &fsr_pipe_infos, None)
+                .map_err(|(_, e)| format!("vkCreateGraphicsPipelines(fsr): {e}"))?
+        };
+        let fsr_easu_pipeline = fsr_pipes[0];
+        let fsr_rcas_pipeline = fsr_pipes[1];
+        unsafe {
+            device.destroy_shader_module(fsr_vert_mod, None);
+            device.destroy_shader_module(fsr_easu_mod, None);
+            device.destroy_shader_module(fsr_rcas_mod, None);
         }
 
         // 5. Persistently mapped Vertex & Readback/Staging buffers
@@ -768,6 +1216,8 @@ impl VulkanGsRenderer {
             depth_mem,
             depth_view,
             tex_slots,
+            rtt_slots,
+            feedback,
             tex_hash_map: HashMap::with_capacity(MAX_TEX_SLOTS),
             tex_samplers,
             tex_staging_buf,
@@ -776,15 +1226,29 @@ impl VulkanGsRenderer {
             tex_decode_scratch: Vec::with_capacity(256 * 256 * 4),
             frame_tex_map: HashMap::with_capacity(64),
             call_slot_scratch: Vec::with_capacity(1024),
-            filtered_calls_scratch: Vec::with_capacity(1024),
+            draw_targets_scratch: Vec::with_capacity(1024),
+            filtered_indices_scratch: Vec::with_capacity(1024),
+            vbuf_local_scratch: Vec::with_capacity(65_536),
             pending_uploads_scratch: Vec::with_capacity(32),
+            last_synced_uploads: 0,
             frame_counter: 0,
             desc_set_layout,
             desc_pool,
             render_pass,
+            render_pass_load,
             framebuffer,
             pipeline_layout,
             pipelines,
+            upscale: UpscaleConfig::default(),
+            gs_width: width,
+            gs_height: height,
+            fsr_render_pass,
+            fsr_pipeline_layout,
+            fsr_easu_pipeline,
+            fsr_rcas_pipeline,
+            fsr_src_ds,
+            fsr_easu_ds,
+            fsr_targets: None,
             vbuf,
             vbuf_mem,
             vbuf_mapped: vbuf_ptr.cast::<GpuVertex>(),
@@ -796,6 +1260,10 @@ impl VulkanGsRenderer {
                 device_name,
                 width,
                 height,
+                output_width: width,
+                output_height: height,
+                internal_scale: 1,
+                fsr_enabled: false,
                 native_bgra: color_format == ColorTargetFormat::Bgra8888,
                 dmabuf_capable,
                 frames_submitted: 0,
@@ -805,8 +1273,11 @@ impl VulkanGsRenderer {
                 cached_textures: 0,
                 frame_unique_textures: 0,
                 last_submit_us: 0,
+                last_prep_us: 0,
+                last_gpu_us: 0,
                 vram_bytes_allocated: color_bytes
                     + depth_bytes
+                    + fb_copy_bytes
                     + tex_stg_bytes
                     + vbuf_alloc_bytes
                     + staging_alloc_bytes,
@@ -850,6 +1321,46 @@ impl VulkanGsRenderer {
     /// Returns the configured hardware color target format (`RGBA8888` or zero-swizzle `BGRA8888`).
     pub const fn color_format(&self) -> ColorTargetFormat {
         self.color_format
+    }
+
+    /// Configures internal 3D resolution scaling (`1..=4`) and AMD FSR 1.0 (EASU + RCAS).
+    pub fn set_upscale_config(&mut self, mut cfg: UpscaleConfig) {
+        cfg.internal_scale = cfg.internal_scale.clamp(1, 4);
+        cfg.fsr_sharpness = cfg.fsr_sharpness.clamp(0.0, 1.0);
+        if let Some((ow, oh)) = cfg.output_resolution {
+            cfg.output_resolution = Some((ow.clamp(64, 3840), oh.clamp(64, 2160)));
+        }
+        self.upscale = cfg;
+        self.stats.internal_scale = cfg.internal_scale;
+        self.stats.fsr_enabled = cfg.fsr_enabled;
+    }
+
+    /// Returns the active internal resolution scaling and FSR 1.0 configuration.
+    pub const fn upscale_config(&self) -> UpscaleConfig {
+        self.upscale
+    }
+
+    /// Final output framebuffer width in pixels (accounting for internal scale & FSR output resolution).
+    pub const fn output_width(&self) -> u32 {
+        self.stats.output_width
+    }
+
+    /// Final output framebuffer height in pixels (accounting for internal scale & FSR output resolution).
+    pub const fn output_height(&self) -> u32 {
+        self.stats.output_height
+    }
+
+    /// Synchronizes the set of texture hashes resident in Vulkan GPU VRAM into `gs` so
+    /// mid-frame VRAM overwrites skip redundant CPU RGBA decoding for already-cached textures.
+    pub fn sync_resident_hashes(&mut self, gs: &mut GsState) {
+        if self.last_synced_uploads == self.stats.texture_uploads {
+            return;
+        }
+        self.last_synced_uploads = self.stats.texture_uploads;
+        gs.clear_gpu_tex_hashes();
+        for &h in self.tex_hash_map.keys() {
+            gs.register_gpu_tex_hash(h);
+        }
     }
 
     /// Ensures texture slot `slot_idx` owns a `VkImage` + `VkImageView` of exact dimensions
@@ -899,19 +1410,30 @@ impl VulkanGsRenderer {
         )?;
 
         let mut img_infos = [vk::DescriptorImageInfo::default(); SAMPLER_VARIANTS];
-        for (i, info) in img_infos.iter_mut().enumerate() {
-            *info = vk::DescriptorImageInfo::default()
-                .sampler(self.tex_samplers[i])
+        let mut samp_infos = [vk::DescriptorImageInfo::default(); SAMPLER_VARIANTS];
+        for i in 0..SAMPLER_VARIANTS {
+            img_infos[i] = vk::DescriptorImageInfo::default()
                 .image_view(view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            samp_infos[i] = vk::DescriptorImageInfo::default().sampler(self.tex_samplers[i]);
         }
-        let writes: [vk::WriteDescriptorSet<'_>; SAMPLER_VARIANTS] = std::array::from_fn(|i| {
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.tex_slots[slot_idx].desc_sets[i])
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(std::slice::from_ref(&img_infos[i]))
-        });
+        let mut writes = Vec::with_capacity(SAMPLER_VARIANTS * 2);
+        for i in 0..SAMPLER_VARIANTS {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.tex_slots[slot_idx].desc_sets[i])
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(std::slice::from_ref(&img_infos[i])),
+            );
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.tex_slots[slot_idx].desc_sets[i])
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .image_info(std::slice::from_ref(&samp_infos[i])),
+            );
+        }
         unsafe {
             self.device.update_descriptor_sets(&writes, &[]);
         }
@@ -1129,224 +1651,809 @@ impl VulkanGsRenderer {
     }
 
     /// Dynamically resizes the Vulkan color/depth render targets, framebuffer, and readback
-    /// staging buffer to match PS2 GS resolution switches (e.g. `320×224` -> `640×256` -> `512×512`)
-    /// without rebuilding the graphics pipeline or shader modules.
+    /// Resizes the main GPU color/depth attachments and readback staging buffer to match
+    /// internal scaled resolution (`render_w × render_h`) and optional FSR output dimensions
+    /// (`out_w × out_h`) without rebuilding graphics pipelines.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
-        let width = width.clamp(1, 2048);
-        let height = height.clamp(1, 2048);
-        if width == self.stats.width && height == self.stats.height {
+        let width = width.clamp(1, 2560);
+        let height = height.clamp(1, 2160);
+        let (out_w, out_h) = self.upscale.output_resolution.unwrap_or((width, height));
+        let out_w = out_w.clamp(1, 3840);
+        let out_h = out_h.clamp(1, 2160);
+        let need_fsr_targets = self.upscale.fsr_enabled || out_w != width || out_h != height;
+        let needed_staging = (width as usize * height as usize)
+            .max(out_w as usize * out_h as usize)
+            * 4;
+
+        let main_changed = width != self.stats.width || height != self.stats.height;
+        let fsr_changed = need_fsr_targets
+            && self
+                .fsr_targets
+                .as_ref()
+                .is_none_or(|t| t.width != out_w || t.height != out_h);
+        let staging_changed = needed_staging > self.staging_size;
+
+        self.stats.output_width = out_w;
+        self.stats.output_height = out_h;
+        self.stats.internal_scale = self.upscale.internal_scale;
+        self.stats.fsr_enabled = self.upscale.fsr_enabled;
+
+        if !main_changed && !fsr_changed && !staging_changed {
             return Ok(());
         }
         unsafe {
             let _ = self.device.device_wait_idle();
         }
         let vk_color_fmt = self.color_format.vk_format();
-        let frame_bytes = (width as usize) * (height as usize) * 4;
-        let export_dmabuf = self.stats.dmabuf_capable;
 
-        let (new_image, new_image_mem, new_color_bytes) = create_device_image(
+        if main_changed {
+            let export_dmabuf = self.stats.dmabuf_capable;
+            let (new_image, new_image_mem, new_color_bytes) = create_device_image(
+                &self.device,
+                &self.mem_props,
+                width,
+                height,
+                vk_color_fmt,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT
+                    | vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST,
+                export_dmabuf,
+            )?;
+            let new_image_view = create_image_view(
+                &self.device,
+                new_image,
+                vk_color_fmt,
+                vk::ImageAspectFlags::COLOR,
+            )?;
+            let (new_depth_image, new_depth_mem, _new_depth_bytes) = create_device_image(
+                &self.device,
+                &self.mem_props,
+                width,
+                height,
+                vk::Format::D32_SFLOAT,
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+                false,
+            )?;
+            let new_depth_view = create_image_view(
+                &self.device,
+                new_depth_image,
+                vk::Format::D32_SFLOAT,
+                vk::ImageAspectFlags::DEPTH,
+            )?;
+            let fb_attachments = [new_image_view, new_depth_view];
+            let new_framebuffer = unsafe {
+                self.device.create_framebuffer(
+                    &vk::FramebufferCreateInfo::default()
+                        .render_pass(self.render_pass)
+                        .attachments(&fb_attachments)
+                        .width(width)
+                        .height(height)
+                        .layers(1),
+                    None,
+                )
+            }
+            .map_err(|e| format!("vkCreateFramebuffer(resize): {e}"))?;
+
+            let (new_fb_copy_img, new_fb_copy_mem, new_fb_copy_bytes) = create_device_image(
+                &self.device,
+                &self.mem_props,
+                width,
+                height,
+                vk_color_fmt,
+                vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
+                false,
+            )?;
+            let new_fb_copy_view = create_image_view(
+                &self.device,
+                new_fb_copy_img,
+                vk_color_fmt,
+                vk::ImageAspectFlags::COLOR,
+            )?;
+            bind_image_to_desc_sets(
+                &self.device,
+                new_fb_copy_view,
+                &self.tex_samplers,
+                &self.feedback.desc_sets,
+            );
+            bind_single_desc_set(
+                &self.device,
+                new_image_view,
+                self.tex_samplers[1],
+                self.fsr_src_ds,
+            );
+
+            unsafe {
+                self.device.destroy_framebuffer(self.framebuffer, None);
+                self.device.destroy_image_view(self.image_view, None);
+                self.device.destroy_image(self.image, None);
+                self.device.free_memory(self.image_mem, None);
+                self.device.destroy_image_view(self.depth_view, None);
+                self.device.destroy_image(self.depth_image, None);
+                self.device.free_memory(self.depth_mem, None);
+                self.device.destroy_image_view(self.feedback.view, None);
+                self.device.destroy_image(self.feedback.image, None);
+                self.device.free_memory(self.feedback.mem, None);
+            }
+
+            self.image = new_image;
+            self.image_mem = new_image_mem;
+            self.image_view = new_image_view;
+            self.color_alloc_size = new_color_bytes;
+            self.depth_image = new_depth_image;
+            self.depth_mem = new_depth_mem;
+            self.depth_view = new_depth_view;
+            self.feedback.image = new_fb_copy_img;
+            self.feedback.mem = new_fb_copy_mem;
+            self.feedback.view = new_fb_copy_view;
+            self.feedback.alloc_bytes = new_fb_copy_bytes;
+            self.framebuffer = new_framebuffer;
+            self.stats.width = width;
+            self.stats.height = height;
+        }
+
+        if fsr_changed {
+            if let Some(old) = self.fsr_targets.take() {
+                unsafe {
+                    self.device.destroy_framebuffer(old.easu_fb, None);
+                    self.device.destroy_image_view(old.easu_view, None);
+                    self.device.destroy_image(old.easu_image, None);
+                    self.device.free_memory(old.easu_mem, None);
+                    self.device.destroy_framebuffer(old.out_fb, None);
+                    self.device.destroy_image_view(old.out_view, None);
+                    self.device.destroy_image(old.out_image, None);
+                    self.device.free_memory(old.out_mem, None);
+                }
+                self.stats.vram_bytes_allocated = self
+                    .stats
+                    .vram_bytes_allocated
+                    .saturating_sub(old.alloc_bytes);
+            }
+            let (easu_image, easu_mem, easu_bytes) = create_device_image(
+                &self.device,
+                &self.mem_props,
+                out_w,
+                out_h,
+                vk_color_fmt,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+                false,
+            )?;
+            let easu_view = create_image_view(
+                &self.device,
+                easu_image,
+                vk_color_fmt,
+                vk::ImageAspectFlags::COLOR,
+            )?;
+            let easu_att = [easu_view];
+            let easu_fb = unsafe {
+                self.device.create_framebuffer(
+                    &vk::FramebufferCreateInfo::default()
+                        .render_pass(self.fsr_render_pass)
+                        .attachments(&easu_att)
+                        .width(out_w)
+                        .height(out_h)
+                        .layers(1),
+                    None,
+                )
+            }
+            .map_err(|e| format!("vkCreateFramebuffer(fsr_easu): {e}"))?;
+            let (out_image, out_mem, out_bytes) = create_device_image(
+                &self.device,
+                &self.mem_props,
+                out_w,
+                out_h,
+                vk_color_fmt,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST,
+                false,
+            )?;
+            let out_view = create_image_view(
+                &self.device,
+                out_image,
+                vk_color_fmt,
+                vk::ImageAspectFlags::COLOR,
+            )?;
+            let out_att = [out_view];
+            let out_fb = unsafe {
+                self.device.create_framebuffer(
+                    &vk::FramebufferCreateInfo::default()
+                        .render_pass(self.fsr_render_pass)
+                        .attachments(&out_att)
+                        .width(out_w)
+                        .height(out_h)
+                        .layers(1),
+                    None,
+                )
+            }
+            .map_err(|e| format!("vkCreateFramebuffer(fsr_out): {e}"))?;
+            bind_single_desc_set(
+                &self.device,
+                easu_view,
+                self.tex_samplers[1],
+                self.fsr_easu_ds,
+            );
+            let alloc_bytes = easu_bytes + out_bytes;
+            self.stats.vram_bytes_allocated += alloc_bytes;
+            self.fsr_targets = Some(FsrPassTarget {
+                width: out_w,
+                height: out_h,
+                easu_image,
+                easu_mem,
+                easu_view,
+                easu_fb,
+                out_image,
+                out_mem,
+                out_view,
+                out_fb,
+                alloc_bytes,
+            });
+        }
+
+        if staging_changed {
+            let (new_staging_buf, new_staging_mem, new_staging_mapped, _new_stg_bytes) =
+                create_host_buffer(
+                    &self.device,
+                    &self.mem_props,
+                    needed_staging,
+                    vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+                    true,
+                )?;
+            unsafe {
+                self.device.unmap_memory(self.staging_mem);
+                self.device.destroy_buffer(self.staging_buf, None);
+                self.device.free_memory(self.staging_mem, None);
+            }
+            self.staging_buf = new_staging_buf;
+            self.staging_mem = new_staging_mem;
+            self.staging_mapped = new_staging_mapped;
+            self.staging_size = needed_staging;
+        }
+        Ok(())
+    }
+
+    /// Ensures offscreen RTT slot `rtt_idx` owns a color + depth `VkImage` + `VkFramebuffer`
+    /// of dimensions `(width, height)` bound to all 8 sampler descriptor sets.
+    fn ensure_rtt_slot_image(
+        &mut self,
+        rtt_idx: usize,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let w = width.clamp(16, MAX_TEX_DIM);
+        let h = height.clamp(16, MAX_TEX_DIM);
+        if let Some(gpu) = &self.rtt_slots[rtt_idx].gpu
+            && gpu.width == w
+            && gpu.height == h
+        {
+            return Ok(());
+        }
+        if let Some(old) = self.rtt_slots[rtt_idx].gpu.take() {
+            unsafe {
+                self.device.destroy_framebuffer(old.framebuffer, None);
+                self.device.destroy_image_view(old.depth_view, None);
+                self.device.destroy_image(old.depth_image, None);
+                self.device.free_memory(old.depth_mem, None);
+                self.device.destroy_image_view(old.view, None);
+                self.device.destroy_image(old.image, None);
+                self.device.free_memory(old.mem, None);
+            }
+            self.stats.vram_bytes_allocated = self
+                .stats
+                .vram_bytes_allocated
+                .saturating_sub(old.alloc_bytes);
+        }
+        let vk_color_fmt = self.color_format.vk_format();
+        let (image, mem, c_bytes) = create_device_image(
             &self.device,
             &self.mem_props,
-            width,
-            height,
+            w,
+            h,
             vk_color_fmt,
             vk::ImageUsageFlags::COLOR_ATTACHMENT
-                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::SAMPLED
                 | vk::ImageUsageFlags::TRANSFER_DST,
-            export_dmabuf,
+            false,
         )?;
-        let new_image_view = create_image_view(
+        let view = create_image_view(
             &self.device,
-            new_image,
+            image,
             vk_color_fmt,
             vk::ImageAspectFlags::COLOR,
         )?;
-        let (new_depth_image, new_depth_mem, _new_depth_bytes) = create_device_image(
+        let (depth_image, depth_mem, d_bytes) = create_device_image(
             &self.device,
             &self.mem_props,
-            width,
-            height,
+            w,
+            h,
             vk::Format::D32_SFLOAT,
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
             false,
         )?;
-        let new_depth_view = create_image_view(
+        let depth_view = create_image_view(
             &self.device,
-            new_depth_image,
+            depth_image,
             vk::Format::D32_SFLOAT,
             vk::ImageAspectFlags::DEPTH,
         )?;
-        let fb_attachments = [new_image_view, new_depth_view];
-        let new_framebuffer = unsafe {
+        let fb_views = [view, depth_view];
+        let framebuffer = unsafe {
             self.device.create_framebuffer(
                 &vk::FramebufferCreateInfo::default()
                     .render_pass(self.render_pass)
-                    .attachments(&fb_attachments)
-                    .width(width)
-                    .height(height)
+                    .attachments(&fb_views)
+                    .width(w)
+                    .height(h)
                     .layers(1),
                 None,
             )
         }
-        .map_err(|e| format!("vkCreateFramebuffer(resize): {e}"))?;
-        let (new_staging_buf, new_staging_mem, new_staging_mapped, _new_stg_bytes) =
-            create_host_buffer(
-                &self.device,
-                &self.mem_props,
-                frame_bytes,
-                vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
-                true,
-            )?;
+        .map_err(|e| format!("vkCreateFramebuffer(rtt {rtt_idx}): {e}"))?;
 
-        unsafe {
-            self.device.destroy_framebuffer(self.framebuffer, None);
-            self.device.destroy_image_view(self.image_view, None);
-            self.device.destroy_image(self.image, None);
-            self.device.free_memory(self.image_mem, None);
-            self.device.destroy_image_view(self.depth_view, None);
-            self.device.destroy_image(self.depth_image, None);
-            self.device.free_memory(self.depth_mem, None);
-            self.device.unmap_memory(self.staging_mem);
-            self.device.destroy_buffer(self.staging_buf, None);
-            self.device.free_memory(self.staging_mem, None);
-        }
-
-        self.image = new_image;
-        self.image_mem = new_image_mem;
-        self.image_view = new_image_view;
-        self.color_alloc_size = new_color_bytes;
-        self.depth_image = new_depth_image;
-        self.depth_mem = new_depth_mem;
-        self.depth_view = new_depth_view;
-        self.framebuffer = new_framebuffer;
-        self.staging_buf = new_staging_buf;
-        self.staging_mem = new_staging_mem;
-        self.staging_mapped = new_staging_mapped;
-        self.staging_size = frame_bytes;
-        self.stats.width = width;
-        self.stats.height = height;
+        bind_image_to_desc_sets(
+            &self.device,
+            view,
+            &self.tex_samplers,
+            &self.rtt_slots[rtt_idx].desc_sets,
+        );
+        let alloc_bytes = c_bytes + d_bytes;
+        self.rtt_slots[rtt_idx].gpu = Some(GpuRttImage {
+            width: w,
+            height: h,
+            image,
+            mem,
+            view,
+            depth_image,
+            depth_mem,
+            depth_view,
+            framebuffer,
+            alloc_bytes,
+            initialized: false,
+            last_layout: vk::ImageLayout::UNDEFINED,
+        });
+        self.stats.vram_bytes_allocated += alloc_bytes;
         Ok(())
     }
 
-    /// Renders an entire `GsState` scene: dynamically adapts to resolution changes, filters active
-    /// framebuffer target draws, resolves every textured draw call through the 128-slot LRU VRAM
-    /// texture cache, batches all new texture uploads + rasterization into ONE `vkQueueSubmit`.
+    fn acquire_rtt_slot(&mut self, fb_base: usize, fb_psm: u8, frame_id: u64) -> Option<usize> {
+        if let Some(idx) = self
+            .rtt_slots
+            .iter()
+            .position(|s| s.fb_base_bytes == Some(fb_base))
+        {
+            self.rtt_slots[idx].fb_psm = fb_psm;
+            self.rtt_slots[idx].last_used_frame = frame_id;
+            return Some(idx);
+        }
+        if let Some(idx) = self.rtt_slots.iter().position(|s| s.fb_base_bytes.is_none()) {
+            self.rtt_slots[idx].fb_base_bytes = Some(fb_base);
+            self.rtt_slots[idx].fb_psm = fb_psm;
+            self.rtt_slots[idx].last_used_frame = frame_id;
+            if let Some(gpu) = &mut self.rtt_slots[idx].gpu {
+                gpu.initialized = false;
+                gpu.last_layout = vk::ImageLayout::UNDEFINED;
+            }
+            return Some(idx);
+        }
+        let mut best: Option<(usize, u64)> = None;
+        for (idx, slot) in self.rtt_slots.iter().enumerate() {
+            if slot.last_used_frame == frame_id {
+                continue;
+            }
+            if best.is_none_or(|(_, f)| slot.last_used_frame < f) {
+                best = Some((idx, slot.last_used_frame));
+            }
+        }
+        let (victim, _) = best?;
+        self.rtt_slots[victim].fb_base_bytes = Some(fb_base);
+        self.rtt_slots[victim].fb_psm = fb_psm;
+        self.rtt_slots[victim].last_used_frame = frame_id;
+        if let Some(gpu) = &mut self.rtt_slots[victim].gpu {
+            gpu.initialized = false;
+            gpu.last_layout = vk::ImageLayout::UNDEFINED;
+        }
+        Some(victim)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cmd_image_barrier(
+        &self,
+        image: vk::Image,
+        old_layout: vk::ImageLayout,
+        new_layout: vk::ImageLayout,
+        src_stage: vk::PipelineStageFlags,
+        dst_stage: vk::PipelineStageFlags,
+        src_access: vk::AccessFlags,
+        dst_access: vk::AccessFlags,
+    ) {
+        let barrier = [vk::ImageMemoryBarrier::default()
+            .old_layout(old_layout)
+            .new_layout(new_layout)
+            .src_access_mask(src_access)
+            .dst_access_mask(dst_access)
+            .image(image)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            })];
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.cmd_buf,
+                src_stage,
+                dst_stage,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &barrier,
+            );
+        }
+    }
+
+    /// Renders an entire `GsState` scene: dynamically adapts to resolution changes, executes
+    /// live offscreen GPU render-to-texture passes (reflections, bloom, motion blur) and main-FB
+    /// feedback passes in chronological order, resolves textured draws through the 512-slot LRU
+    /// VRAM texture cache, and batches everything into ONE `vkQueueSubmit`.
     pub fn render_scene(
         &mut self,
         gs: &GsState,
         out_rgba: Option<&mut Vec<u8>>,
     ) -> Result<u32, String> {
-        self.resize(gs.fb_width.max(1), gs.fb_height.max(1))?;
+        let t_scene = Instant::now();
+        let gs_w = gs.fb_width.max(1);
+        let gs_h = gs.fb_height.max(1);
+        self.gs_width = gs_w;
+        self.gs_height = gs_h;
+        let scale = self.upscale.internal_scale.clamp(1, 4);
+        self.resize(gs_w.saturating_mul(scale), gs_h.saturating_mul(scale))?;
         self.frame_counter = self.frame_counter.wrapping_add(1);
         let frame_id = self.frame_counter;
 
         let raw_calls = gs.presentable_draw_calls();
 
-        // Filter to active display/frame buffer when double-buffering or offscreen RTT is active.
-        // Pick whichever of `disp_base_bytes` or `fb_base_bytes` received the full frame's draws
-        // (avoids picking a partially-flushed buffer across VBlank page flips).
-        let disp_cnt = gs
-            .disp_base_bytes
-            .map(|d| raw_calls.iter().filter(|dc| dc.fb_base_bytes == d).count())
-            .unwrap_or(0);
-        let fb_cnt = raw_calls
-            .iter()
-            .filter(|dc| dc.fb_base_bytes == gs.fb_base_bytes)
-            .count();
+        // Single-pass discovery over `raw_calls`: counts primary FB hits, collects offscreen RTT
+        // candidates, AND records the compact `<= 64`-edge `(consumer_fb, src_tbp0, tex_psm, w, h)`
+        // dependency graph so transitive liveness + coalescing run in O(edges) instead of 13 scans!
+        struct RttCand {
+            fb_base: usize,
+            fb_psm: u8,
+            fb_width: u32,
+            max_sc_y: u32,
+            valid_draws: u32,
+            sampled_dims: Option<(u32, u32)>,
+            live: bool,
+        }
+        #[derive(Clone, Copy)]
+        struct RttEdge {
+            consumer_fb: usize,
+            src_tbp: usize,
+            tex_psm: u8,
+            w: u32,
+            h: u32,
+        }
+
+        let is_color_psm = |p: u8| matches!(p, 0x00 | 0x01 | 0x02 | 0x0A);
+        let psm_class_matches = |fb_psm: u8, tex_psm: u8| -> bool {
+            let fb16 = matches!(fb_psm, 0x02 | 0x0A);
+            let tex16 = matches!(tex_psm, 0x02 | 0x0A);
+            is_color_psm(tex_psm) && fb16 == tex16
+        };
+
+        let mut disp_cnt = 0usize;
+        let mut fb_cnt = 0usize;
+        let disp_base = gs.disp_base_bytes;
+        let fb_base = gs.fb_base_bytes;
+
+        let mut swap_fbs: [usize; 4] = [usize::MAX; 4];
+        let mut swap_fb_len = 0usize;
+        let mut push_swap = |base: usize| {
+            if swap_fb_len < swap_fbs.len() && !swap_fbs[..swap_fb_len].contains(&base) {
+                swap_fbs[swap_fb_len] = base;
+                swap_fb_len += 1;
+            }
+        };
+        if let Some(d) = disp_base {
+            push_swap(d);
+        }
+        push_swap(fb_base);
+        for seen in gs.seen_disp_fbs().into_iter().flatten() {
+            push_swap(seen);
+        }
+
+        let mut rtt_cands: Vec<RttCand> = Vec::with_capacity(16);
+        let mut edges: Vec<RttEdge> = Vec::with_capacity(32);
+        let mut last_fb = usize::MAX;
+        let mut last_cand_idx: Option<usize> = None;
+        let mut last_edge_key = (usize::MAX, usize::MAX, 0xFFu8);
+
+        for dc in raw_calls {
+            let fb = dc.fb_base_bytes;
+            if disp_base == Some(fb) {
+                disp_cnt += 1;
+            }
+            if fb == fb_base {
+                fb_cnt += 1;
+            }
+
+            if dc.textured && is_color_psm(dc.tex0.psm) && dc.tex0.tbp0_bytes != fb {
+                let ek = (fb, dc.tex0.tbp0_bytes, dc.tex0.psm);
+                if ek != last_edge_key {
+                    last_edge_key = ek;
+                    if edges.len() < 128
+                        && !edges.iter().any(|e| {
+                            e.consumer_fb == ek.0 && e.src_tbp == ek.1 && e.tex_psm == ek.2
+                        })
+                    {
+                        edges.push(RttEdge {
+                            consumer_fb: fb,
+                            src_tbp: dc.tex0.tbp0_bytes,
+                            tex_psm: dc.tex0.psm,
+                            w: dc.tex0.width.clamp(16, MAX_TEX_DIM),
+                            h: dc.tex0.height.clamp(16, MAX_TEX_DIM),
+                        });
+                    }
+                }
+            }
+
+            if swap_fbs[..swap_fb_len].contains(&fb) {
+                continue;
+            }
+            if dc.fb_mask == 0xFFFF_FFFF {
+                continue;
+            }
+            if dc.textured && matches!(dc.tex0.psm, 0x30 | 0x31 | 0x32 | 0x3A) {
+                continue;
+            }
+            let sc_y = (dc.scissor.3 + 1).max(1) as u32;
+            if fb == last_fb
+                && let Some(ci) = last_cand_idx
+            {
+                let c = &mut rtt_cands[ci];
+                c.valid_draws += 1;
+                if sc_y > c.max_sc_y {
+                    c.max_sc_y = sc_y;
+                }
+            } else if let Some(ci) = rtt_cands.iter().position(|c| c.fb_base == fb) {
+                let c = &mut rtt_cands[ci];
+                c.valid_draws += 1;
+                if sc_y > c.max_sc_y {
+                    c.max_sc_y = sc_y;
+                }
+                last_fb = fb;
+                last_cand_idx = Some(ci);
+            } else if rtt_cands.len() < 32 {
+                let ci = rtt_cands.len();
+                rtt_cands.push(RttCand {
+                    fb_base: fb,
+                    fb_psm: dc.fb_psm,
+                    fb_width: dc.fb_width.clamp(64, MAX_TEX_DIM),
+                    max_sc_y: sc_y,
+                    valid_draws: 1,
+                    sampled_dims: None,
+                    live: false,
+                });
+                last_fb = fb;
+                last_cand_idx = Some(ci);
+            }
+        }
+
         let target_fb = if disp_cnt > fb_cnt && disp_cnt > 0 {
-            gs.disp_base_bytes
+            disp_base
         } else if fb_cnt > 0 {
-            Some(gs.fb_base_bytes)
+            Some(fb_base)
         } else {
             None
         };
 
-        // When `skip_main_fb_sw_raster` is active, the primary swap buffers live only in the GPU
-        // VkImage (never rasterized back into CPU `gs.vram`), so any post-process Sprite that
-        // samples `fb`, `disp`, or a chained 32-bit bloom/blur RT populated from `fb` would
-        // composite stale VRAM over the live 3D scene. `PSMZ*` depth-buffer sprites are always
-        // skipped since Vulkan maintains its own hardware D32_SFLOAT depth buffer.
-        let mut stale_rtt_ranges: [(usize, usize); 16] = [(usize::MAX, 0); 16];
-        let mut stale_rtt_len = 0usize;
-        if gs.skip_main_fb_sw_raster
-            && let Some(fb) = target_fb
-        {
-            let main_fb_bytes = ((gs.fb_width as usize) * (gs.fb_height as usize) * 4).max(0x10000);
-            stale_rtt_ranges[0] = (fb, fb.saturating_add(main_fb_bytes));
-            stale_rtt_len = 1;
-            if let Some(d) = gs.disp_base_bytes
-                && d != fb
-            {
-                stale_rtt_ranges[stale_rtt_len] = (d, d.saturating_add(main_fb_bytes));
-                stale_rtt_len += 1;
-            }
-            for _ in 0..4 {
-                let before = stale_rtt_len;
-                for dc in raw_calls {
-                    if dc.textured
-                        && dc.fb_base_bytes != fb
-                        && stale_rtt_len < stale_rtt_ranges.len()
-                        && stale_rtt_ranges[..stale_rtt_len]
+        if let Some(main_fb) = target_fb {
+            // Transitive liveness propagation over compact `edges` (`<= 128` entries!).
+            for _ in 0..5 {
+                let mut changed = false;
+                for e in &edges {
+                    let consumer_live = e.consumer_fb == main_fb
+                        || rtt_cands
                             .iter()
-                            .any(|&(lo, hi)| dc.tex0.tbp0_bytes >= lo && dc.tex0.tbp0_bytes < hi)
-                        && !stale_rtt_ranges[..stale_rtt_len]
-                            .iter()
-                            .any(|&(lo, _)| lo == dc.fb_base_bytes)
-                    {
-                        stale_rtt_ranges[stale_rtt_len] =
-                            (dc.fb_base_bytes, dc.fb_base_bytes.saturating_add(0x20000));
-                        stale_rtt_len += 1;
+                            .any(|c| c.live && c.fb_base == e.consumer_fb);
+                    if !consumer_live {
+                        continue;
+                    }
+                    if let Some(prod) = rtt_cands.iter_mut().find(|c| {
+                        c.fb_base == e.src_tbp
+                            && c.valid_draws >= 2
+                            && psm_class_matches(c.fb_psm, e.tex_psm)
+                    }) {
+                        if prod.sampled_dims.is_none() {
+                            prod.sampled_dims = Some((e.w, e.h));
+                        }
+                        if !prod.live {
+                            prod.live = true;
+                            changed = true;
+                        }
                     }
                 }
-                if stale_rtt_len == before {
+                if !changed {
                     break;
                 }
             }
         }
 
-        let mut filtered = std::mem::take(&mut self.filtered_calls_scratch);
-        filtered.clear();
+        // Allocate/reuse persistent GPU RTT slots for every live offscreen RTT.
+        let mut rtt_map: Vec<(usize, usize, u8, u32, u32)> = Vec::with_capacity(MAX_RTT_SLOTS);
+        for c in &rtt_cands {
+            if !c.live {
+                continue;
+            }
+            let (rw, rh) = c
+                .sampled_dims
+                .unwrap_or((c.fb_width, c.max_sc_y.min(c.fb_width).clamp(16, MAX_TEX_DIM)));
+            if let Some(r_idx) = self.acquire_rtt_slot(c.fb_base, c.fb_psm, frame_id) {
+                self.ensure_rtt_slot_image(r_idx, rw, rh)?;
+                rtt_map.push((c.fb_base, r_idx, c.fb_psm, rw, rh));
+            }
+        }
+
+        let main_fb_bytes = ((gs.fb_width as usize) * (gs.fb_height as usize) * 4).max(0x10000);
+        let find_rtt = |base: usize| -> Option<(usize, u8, u32, u32)> {
+            rtt_map
+                .iter()
+                .find(|&&(b, _, _, _, _)| b == base)
+                .map(|&(_, idx, psm, w, h)| (idx, psm, w, h))
+        };
+
+        // Filter raw draw calls by compact `u32` indices (zero 160-byte DrawCallRecord copies!).
+        // Coalesce MainFb-independent RTTs (car cubemap faces, road reflections) ahead of MainFb
+        // so MainFb's 3D scene renders in ONE uninterrupted pass without mid-frame LOAD/STORE.
+        let mut filtered_indices = std::mem::take(&mut self.filtered_indices_scratch);
+        filtered_indices.clear();
+        let mut draw_targets = std::mem::take(&mut self.draw_targets_scratch);
+        draw_targets.clear();
+
         match target_fb {
-            Some(fb) => {
-                filtered.extend(raw_calls.iter().copied().filter(|dc| {
-                    if dc.fb_base_bytes != fb {
-                        return false;
+            Some(main_fb) => {
+                let mut rtt_dep_main = [false; MAX_RTT_SLOTS];
+                let mut rtt_dep_other = [false; MAX_RTT_SLOTS];
+                for e in &edges {
+                    if let Some((r_idx, _, _, _)) = find_rtt(e.consumer_fb) {
+                        if e.src_tbp == main_fb {
+                            rtt_dep_main[r_idx] = true;
+                        } else if let Some((s_idx, s_psm, _, _)) = find_rtt(e.src_tbp)
+                            && s_idx != r_idx
+                            && psm_class_matches(s_psm, e.tex_psm)
+                        {
+                            rtt_dep_other[r_idx] = true;
+                        }
                     }
-                    if dc.textured
-                        && dc.prim == PrimKind::Sprite
-                        && (matches!(dc.tex0.psm, 0x30 | 0x31 | 0x32 | 0x3A)
-                            || stale_rtt_ranges[..stale_rtt_len].iter().any(|&(lo, hi)| {
-                                dc.tex0.tbp0_bytes >= lo && dc.tex0.tbp0_bytes < hi
-                            }))
-                    {
-                        return false;
+                }
+                for _ in 0..4 {
+                    let mut changed = false;
+                    for e in &edges {
+                        if let Some((r_idx, _, _, _)) = find_rtt(e.consumer_fb)
+                            && !rtt_dep_main[r_idx]
+                            && let Some((s_idx, s_psm, _, _)) = find_rtt(e.src_tbp)
+                            && rtt_dep_main[s_idx]
+                            && psm_class_matches(s_psm, e.tex_psm)
+                        {
+                            rtt_dep_main[r_idx] = true;
+                            changed = true;
+                        }
                     }
-                    true
-                }));
+                    if !changed {
+                        break;
+                    }
+                }
+
+                let mut leaf_buckets: [Vec<u32>; MAX_RTT_SLOTS] =
+                    std::array::from_fn(|_| Vec::new());
+                let mut comp_buckets: [Vec<u32>; MAX_RTT_SLOTS] =
+                    std::array::from_fn(|_| Vec::new());
+                let mut main_indices: Vec<u32> = Vec::with_capacity(raw_calls.len());
+                let mut main_targets: Vec<RenderTarget> = Vec::with_capacity(raw_calls.len());
+
+                for (raw_i, dc) in raw_calls.iter().enumerate() {
+                    let rt = if dc.fb_base_bytes == main_fb {
+                        RenderTarget::MainFb
+                    } else if let Some((r_idx, _, _, _)) = find_rtt(dc.fb_base_bytes) {
+                        RenderTarget::Rtt(r_idx)
+                    } else {
+                        continue;
+                    };
+                    if dc.textured {
+                        if matches!(dc.tex0.psm, 0x30 | 0x31 | 0x32 | 0x3A) {
+                            continue;
+                        }
+                        if rt != RenderTarget::MainFb && dc.tex0.tbp0_bytes == dc.fb_base_bytes {
+                            continue;
+                        }
+                        let is_gpu_rtt = find_rtt(dc.tex0.tbp0_bytes);
+                        let in_swap_fb = swap_fbs[..swap_fb_len]
+                            .iter()
+                            .any(|&lo| dc.tex0.tbp0_bytes >= lo && dc.tex0.tbp0_bytes < lo + main_fb_bytes);
+                        if in_swap_fb {
+                            if dc.tex0.tbp0_bytes != main_fb || !is_color_psm(dc.tex0.psm) {
+                                continue;
+                            }
+                        } else if let Some((_, r_psm, _, _)) = is_gpu_rtt {
+                            if !psm_class_matches(r_psm, dc.tex0.psm) {
+                                continue;
+                            }
+                        } else if matches!(dc.tex0.psm, 0x1B | 0x24 | 0x2C)
+                            && rtt_map.iter().any(|&(b, _, _, w, h)| {
+                                let span = (w as usize) * (h as usize) * 4;
+                                dc.tex0.tbp0_bytes >= b && dc.tex0.tbp0_bytes < b + span
+                            })
+                        {
+                            continue;
+                        }
+                    }
+                    let idx_u32 = raw_i as u32;
+                    match rt {
+                        RenderTarget::Rtt(r_idx) if !rtt_dep_main[r_idx] => {
+                            if rtt_dep_other[r_idx] {
+                                comp_buckets[r_idx].push(idx_u32);
+                            } else {
+                                leaf_buckets[r_idx].push(idx_u32);
+                            }
+                        }
+                        _ => {
+                            main_indices.push(idx_u32);
+                            main_targets.push(rt);
+                        }
+                    }
+                }
+
+                for (r_idx, bucket) in leaf_buckets.into_iter().enumerate() {
+                    if !bucket.is_empty() {
+                        draw_targets.resize(draw_targets.len() + bucket.len(), RenderTarget::Rtt(r_idx));
+                        filtered_indices.extend(bucket);
+                    }
+                }
+                for (r_idx, bucket) in comp_buckets.into_iter().enumerate() {
+                    if !bucket.is_empty() {
+                        draw_targets.resize(draw_targets.len() + bucket.len(), RenderTarget::Rtt(r_idx));
+                        filtered_indices.extend(bucket);
+                    }
+                }
+                filtered_indices.extend(main_indices);
+                draw_targets.extend(main_targets);
             }
             None => {
-                filtered.extend_from_slice(raw_calls);
+                filtered_indices.extend(0..raw_calls.len() as u32);
+                draw_targets.resize(raw_calls.len(), RenderTarget::MainFb);
             }
         }
 
         let mut call_slots = std::mem::take(&mut self.call_slot_scratch);
         call_slots.clear();
-        call_slots.resize(filtered.len(), 0);
+        call_slots.resize(filtered_indices.len(), TexBinding::Cache(0));
         let mut pending = std::mem::take(&mut self.pending_uploads_scratch);
         pending.clear();
-        // Keep `frame_tex_map` across frames (its key includes `dc.vram_gen`), skipping
-        // redundant VRAM hashing when VRAM hasn't been written since the previous frame!
-        if self.frame_tex_map.len() > 1024 {
+        if self.frame_tex_map.len() > 2048 {
             self.frame_tex_map.clear();
         }
 
         let mut staging_cursor = 0usize;
         let mut unique_tex_count = 0u32;
         let mut frame_seen_slots = [false; MAX_TEX_SLOTS];
+        let mut last_tex_key: Option<(FrameTexKey, usize)> = None;
 
-        for (i, dc) in filtered.iter().enumerate() {
+        for (i, &raw_idx) in filtered_indices.iter().enumerate() {
+            let dc = &raw_calls[raw_idx as usize];
             if !dc.textured {
                 continue;
+            }
+            if let Some(main_fb) = target_fb {
+                if dc.tex0.tbp0_bytes == main_fb && is_color_psm(dc.tex0.psm) {
+                    call_slots[i] = TexBinding::Feedback;
+                    continue;
+                }
+                if let Some((r_idx, r_psm, _, _)) = find_rtt(dc.tex0.tbp0_bytes)
+                    && psm_class_matches(r_psm, dc.tex0.psm)
+                {
+                    call_slots[i] = TexBinding::Rtt(r_idx);
+                    continue;
+                }
             }
             let tex_snap = gs.presentable_tex_snapshot(dc.tex_snap_id);
             let snap_key_hash = tex_snap.map_or(dc.clut_hash, |(h, _)| h ^ 0x9E37_79B9_7F4A_7C15);
@@ -1363,6 +2470,12 @@ impl VulkanGsRenderer {
                 dc.vram_gen,
                 snap_key_hash,
             );
+            if let Some((prev_k, prev_slot)) = last_tex_key
+                && prev_k == key
+            {
+                call_slots[i] = TexBinding::Cache(prev_slot);
+                continue;
+            }
             if let Some(&slot_idx) = self.frame_tex_map.get(&key) {
                 if !frame_seen_slots[slot_idx] {
                     frame_seen_slots[slot_idx] = true;
@@ -1372,7 +2485,8 @@ impl VulkanGsRenderer {
                         self.stats.texture_cache_hits += 1;
                     }
                 }
-                call_slots[i] = slot_idx;
+                last_tex_key = Some((key, slot_idx));
+                call_slots[i] = TexBinding::Cache(slot_idx);
                 continue;
             }
 
@@ -1388,14 +2502,14 @@ impl VulkanGsRenderer {
                 frame_seen_slots[slot_idx] = true;
                 self.stats.texture_cache_hits += 1;
                 self.frame_tex_map.insert(key, slot_idx);
-                call_slots[i] = slot_idx;
+                last_tex_key = Some((key, slot_idx));
+                call_slots[i] = TexBinding::Cache(slot_idx);
                 continue;
             }
 
             let Some(slot_idx) = self.acquire_lru_slot(hash, frame_id) else {
-                // >127 unique textures in a single frame: fall back safely to slot 0
                 self.frame_tex_map.insert(key, 0);
-                call_slots[i] = 0;
+                call_slots[i] = TexBinding::Cache(0);
                 continue;
             };
 
@@ -1404,9 +2518,9 @@ impl VulkanGsRenderer {
             let byte_len = (w as usize) * (h as usize) * 4;
             let aligned_cursor = (staging_cursor + 15) & !15;
             if aligned_cursor + byte_len > TEX_STAGING_BYTES {
-                // Flush pending staging batch so this texture fits cleanly at offset 0
                 if let Err(e) = self.flush_uploads_now(&pending) {
-                    self.filtered_calls_scratch = filtered;
+                    self.filtered_indices_scratch = filtered_indices;
+                    self.draw_targets_scratch = draw_targets;
                     self.call_slot_scratch = call_slots;
                     self.pending_uploads_scratch = pending;
                     return Err(e);
@@ -1416,14 +2530,16 @@ impl VulkanGsRenderer {
             }
             let buf_offset = (staging_cursor + 15) & !15;
             if let Err(e) = self.ensure_slot_image(slot_idx, w, h) {
-                self.filtered_calls_scratch = filtered;
+                self.filtered_indices_scratch = filtered_indices;
+                self.draw_targets_scratch = draw_targets;
                 self.call_slot_scratch = call_slots;
                 self.pending_uploads_scratch = pending;
                 return Err(e);
             }
 
-            if let Some((_, snap_rgba)) = tex_snap {
-                // SAFETY: `buf_offset + byte_len <= TEX_STAGING_BYTES` and GPU is idle.
+            if let Some((_, snap_rgba)) = tex_snap
+                && !snap_rgba.is_empty()
+            {
                 unsafe {
                     ptr::copy_nonoverlapping(
                         snap_rgba.as_ptr(),
@@ -1434,7 +2550,6 @@ impl VulkanGsRenderer {
             } else {
                 let mut decode_buf = std::mem::take(&mut self.tex_decode_scratch);
                 gs.decode_texture_rgba_into_with_clut(&dc.tex0, clut_snap, &mut decode_buf);
-                // SAFETY: `buf_offset + byte_len <= TEX_STAGING_BYTES` and GPU is idle.
                 unsafe {
                     ptr::copy_nonoverlapping(
                         decode_buf.as_ptr(),
@@ -1454,13 +2569,22 @@ impl VulkanGsRenderer {
             staging_cursor = buf_offset + byte_len;
             frame_seen_slots[slot_idx] = true;
             self.frame_tex_map.insert(key, slot_idx);
-            call_slots[i] = slot_idx;
+            last_tex_key = Some((key, slot_idx));
+            call_slots[i] = TexBinding::Cache(slot_idx);
         }
 
         self.stats.frame_unique_textures = unique_tex_count;
-        let result =
-            self.render_draw_calls_internal(&filtered, Some(&call_slots), &pending, out_rgba);
-        self.filtered_calls_scratch = filtered;
+        let result = self.render_draw_calls_internal(
+            raw_calls,
+            Some(&filtered_indices),
+            Some(&draw_targets),
+            Some(&call_slots),
+            &pending,
+            out_rgba,
+            t_scene,
+        );
+        self.filtered_indices_scratch = filtered_indices;
+        self.draw_targets_scratch = draw_targets;
         self.call_slot_scratch = call_slots;
         self.pending_uploads_scratch = pending;
         result
@@ -1473,86 +2597,89 @@ impl VulkanGsRenderer {
         draw_calls: &[DrawCallRecord],
         out_rgba: Option<&mut Vec<u8>>,
     ) -> Result<u32, String> {
-        self.render_draw_calls_internal(draw_calls, None, &[], out_rgba)
+        let t0 = Instant::now();
+        let scale = self.upscale.internal_scale.clamp(1, 4);
+        let gs_w = self.gs_width.max(1);
+        let gs_h = self.gs_height.max(1);
+        self.resize(gs_w.saturating_mul(scale), gs_h.saturating_mul(scale))?;
+        self.render_draw_calls_internal(draw_calls, None, None, None, &[], out_rgba, t0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_draw_calls_internal(
         &mut self,
         draw_calls: &[DrawCallRecord],
-        call_slots: Option<&[usize]>,
+        call_indices: Option<&[u32]>,
+        draw_targets: Option<&[RenderTarget]>,
+        call_slots: Option<&[TexBinding]>,
         pending_uploads: &[PendingTexUpload],
         out_rgba: Option<&mut Vec<u8>>,
+        t_start: Instant,
     ) -> Result<u32, String> {
-        let t0 = Instant::now();
-        let w = self.stats.width as f32;
-        let h = self.stats.height as f32;
+        let main_w = self.stats.width;
+        let main_h = self.stats.height;
+        let gs_w = self.gs_width.max(1);
+        let gs_h = self.gs_height.max(1);
+        let scale_x = (main_w as f32) / (gs_w as f32);
+        let scale_y = (main_h as f32) / (gs_h as f32);
 
-        let to_gpu_vert = |v: Vertex,
-                           override_rgba: Option<[u8; 4]>,
-                           layer_z: f32,
-                           tex_mode: f32,
-                           alpha_blend: bool,
-                           fix_alpha_opt: Option<u8>|
-         -> GpuVertex {
-            let c = override_rgba.unwrap_or(v.rgba);
-            // PS2 GS alpha range is 0x00..=0x80 (0x80 == 1.0 opaque!); ALPHA_1.C==2 uses FIX.
-            // Preserve real vertex alpha even when ABE=0 so framebuffer DST_ALPHA (`Ad`) stores
-            // accurate glossiness/reflection weights and circular UI stencil masks!
-            let raw_a = if alpha_blend {
-                fix_alpha_opt.unwrap_or(c[3])
-            } else {
-                c[3]
-            };
-            let alpha = ((raw_a as f32) / 128.0).clamp(0.0, 1.0);
-            // PS2 GS MODULATE/HIGHLIGHT multiplies (Ct * Cf) >> 7, so 0x80 == 1.0 brightness.
-            let rgb_div = if tex_mode >= 0.5 && !(2.5..4.5).contains(&tex_mode) {
-                128.0
-            } else {
-                255.0
-            };
-            GpuVertex {
-                pos_ndc: [(v.fx / w) * 2.0 - 1.0, (v.fy / h) * 2.0 - 1.0, layer_z],
-                color: [
-                    c[0] as f32 / rgb_div,
-                    c[1] as f32 / rgb_div,
-                    c[2] as f32 / rgb_div,
-                    alpha,
-                ],
-                uv: [v.u, v.v],
-                tex_enable: tex_mode,
+        let mut vbuf_local = std::mem::take(&mut self.vbuf_local_scratch);
+        vbuf_local.clear();
+        let push_tri = |vb: &mut Vec<GpuVertex>, a: GpuVertex, b: GpuVertex, c: GpuVertex| {
+            if vb.len() + 3 <= MAX_GPU_VERTICES - 3 {
+                vb.push(a);
+                vb.push(b);
+                vb.push(c);
             }
         };
 
-        let mut vert_count = 0usize;
-        let vbuf_mapped = self.vbuf_mapped;
-        let push_tri = |vc: &mut usize, a: GpuVertex, b: GpuVertex, c: GpuVertex| {
-            if *vc + 3 <= MAX_GPU_VERTICES - 3 {
-                unsafe {
-                    *vbuf_mapped.add(*vc) = a;
-                    *vbuf_mapped.add(*vc + 1) = b;
-                    *vbuf_mapped.add(*vc + 2) = c;
-                }
-                *vc += 3;
-            }
-        };
-
-        struct DrawBatch {
-            scissor: vk::Rect2D,
-            slot_idx: usize,
-            sampler_idx: usize,
-            pipe_idx: usize,
-            alpha_ref_bits: u32,
-            first_vertex: u32,
-            vertex_count: u32,
+        enum BatchOp {
+            Draw {
+                scissor: vk::Rect2D,
+                tex: TexBinding,
+                sampler_idx: usize,
+                pipe_idx: usize,
+                fix_alpha_bits: u32,
+                push_words: [u32; 12],
+                first_vertex: u32,
+                vertex_count: u32,
+            },
+            ClearDepth {
+                rect: vk::Rect2D,
+                depth: f32,
+            },
         }
-        let mut batches: Vec<DrawBatch> = Vec::with_capacity(32);
-        let fb_w = self.stats.width;
-        let fb_h = self.stats.height;
-        let to_scissor_rect = |s: (i32, i32, i32, i32)| -> vk::Rect2D {
-            let x0 = s.0.clamp(0, fb_w as i32);
-            let y0 = s.1.clamp(0, fb_h as i32);
-            let x1 = (s.2 + 1).clamp(x0, fb_w as i32);
-            let y1 = (s.3 + 1).clamp(y0, fb_h as i32);
+        struct PassChunk {
+            target: RenderTarget,
+            snapshot_main_fb: bool,
+            sampled_rtts: u16,
+            ops: Vec<BatchOp>,
+        }
+
+        let mut chunks: Vec<PassChunk> = Vec::with_capacity(32);
+        let mut main_fb_dirty_since_snap = false;
+        let mut last_feedback_sig: Option<(bool, u8, u8, u8, u8, u8, [u8; 4])> = None;
+
+        let target_logical_dims = |rt: RenderTarget, rtt_slots: &[GpuRttSlot]| -> (u32, u32) {
+            match rt {
+                RenderTarget::MainFb => (gs_w, gs_h),
+                RenderTarget::Rtt(r_idx) => rtt_slots[r_idx]
+                    .gpu
+                    .as_ref()
+                    .map_or((64, 64), |g| (g.width, g.height)),
+            }
+        };
+
+        let to_scissor_rect = |s: (i32, i32, i32, i32), rt: RenderTarget, tw: u32, th: u32| -> vk::Rect2D {
+            let (sx, sy, pw, ph) = if rt == RenderTarget::MainFb {
+                (scale_x, scale_y, main_w as i32, main_h as i32)
+            } else {
+                (1.0, 1.0, tw as i32, th as i32)
+            };
+            let x0 = ((s.0 as f32 * sx).floor() as i32).clamp(0, pw);
+            let y0 = ((s.1 as f32 * sy).floor() as i32).clamp(0, ph);
+            let x1 = (((s.2 + 1) as f32 * sx).ceil() as i32).clamp(x0, pw);
+            let y1 = (((s.3 + 1) as f32 * sy).ceil() as i32).clamp(y0, ph);
             vk::Rect2D {
                 offset: vk::Offset2D { x: x0, y: y0 },
                 extent: vk::Extent2D {
@@ -1562,14 +2689,22 @@ impl VulkanGsRenderer {
             }
         };
 
-        let total = draw_calls.len().max(1) as f32;
-        for (idx, dc) in draw_calls.iter().enumerate() {
+        let call_len = call_indices.map_or(draw_calls.len(), |ci| ci.len());
+        let total = call_len.max(1) as f32;
+        for idx in 0..call_len {
+            let dc = match call_indices {
+                Some(ci) => &draw_calls[ci[idx] as usize],
+                None => &draw_calls[idx],
+            };
+            let rt = draw_targets
+                .and_then(|t| t.get(idx).copied())
+                .unwrap_or(RenderTarget::MainFb);
+            let (tw, th) = target_logical_dims(rt, &self.rtt_slots);
+            let w = tw as f32;
+            let h = th as f32;
+
             let rgb_masked = (dc.fb_mask & 0x00FF_FFFF) == 0x00FF_FFFF;
             let alpha_masked = (dc.fb_mask & 0xFF00_0000) == 0xFF00_0000;
-            // Skip Z-only passes where all 4 RGBA channels are masked
-            if rgb_masked && alpha_masked {
-                continue;
-            }
             // Honour TEST_1 ZTST=NEVER and flat alpha test rejection
             if dc.test_1.zte && dc.test_1.ztst == 0 {
                 continue;
@@ -1585,9 +2720,169 @@ impl VulkanGsRenderer {
                 }
             }
 
-            let batch_start = vert_count as u32;
+            let is_depth_clear_sprite = dc.prim == PrimKind::Sprite
+                && dc.test_1.zte
+                && dc.test_1.ztst == 1
+                && !dc.zbuf_1.zmsk
+                && !dc.test_1.ate;
+
+            // Skip color-masked passes unless they perform a hardware Z-clear sprite
+            if rgb_masked && alpha_masked && !is_depth_clear_sprite {
+                continue;
+            }
+
+            let tex_binding = if dc.textured {
+                call_slots
+                    .and_then(|s| s.get(idx).copied())
+                    .unwrap_or(TexBinding::Cache(0))
+            } else {
+                TexBinding::Cache(0)
+            };
+
+            // Determine whether a fresh MainFb -> Feedback snapshot is needed before this draw
+            let mut need_snap = false;
+            if tex_binding == TexBinding::Feedback {
+                if rt == RenderTarget::MainFb {
+                    let sig = (
+                        dc.alpha_blend,
+                        dc.alpha_1.a,
+                        dc.alpha_1.b,
+                        dc.alpha_1.c,
+                        dc.alpha_1.d,
+                        dc.alpha_1.fix,
+                        dc.vertices[1].rgba,
+                    );
+                    if main_fb_dirty_since_snap || last_feedback_sig != Some(sig) {
+                        need_snap = true;
+                        main_fb_dirty_since_snap = false;
+                        last_feedback_sig = Some(sig);
+                    }
+                } else if main_fb_dirty_since_snap {
+                    need_snap = true;
+                    main_fb_dirty_since_snap = false;
+                    last_feedback_sig = None;
+                }
+            } else if rt == RenderTarget::MainFb {
+                main_fb_dirty_since_snap = true;
+                last_feedback_sig = None;
+            }
+
+            // Ensure current PassChunk targets `rt` (and breaks when a feedback snapshot is needed)
+            let need_new_chunk = need_snap
+                || chunks.last().is_none_or(|c| c.target != rt);
+            if need_new_chunk {
+                chunks.push(PassChunk {
+                    target: rt,
+                    snapshot_main_fb: need_snap,
+                    sampled_rtts: 0,
+                    ops: Vec::with_capacity(16),
+                });
+            }
+            if let TexBinding::Rtt(r_idx) = tex_binding
+                && let Some(cur) = chunks.last_mut()
+            {
+                cur.sampled_rtts |= 1u16 << r_idx;
+            }
+
+            // If this sprite writes depth unconditionally (`ZTST=ALWAYS, !ZMSK`), emit a hardware
+            // `vkCmdClearAttachments(DEPTH)` so persistent offscreen RTTs & mid-frame clears reset Z!
+            if is_depth_clear_sprite {
+                let v0 = dc.vertices[0];
+                let v1 = dc.vertices[1];
+                let (sx, sy, pw, ph) = if rt == RenderTarget::MainFb {
+                    (scale_x, scale_y, main_w as i32, main_h as i32)
+                } else {
+                    (1.0, 1.0, tw as i32, th as i32)
+                };
+                let lx0 = (v0.fx.min(v1.fx).floor() as i32).max(dc.scissor.0);
+                let ly0 = (v0.fy.min(v1.fy).floor() as i32).max(dc.scissor.1);
+                let lx1 = (v0.fx.max(v1.fx).ceil() as i32).min(dc.scissor.2 + 1);
+                let ly1 = (v0.fy.max(v1.fy).ceil() as i32).min(dc.scissor.3 + 1);
+                let x0 = ((lx0 as f32 * sx).floor() as i32).clamp(0, pw);
+                let y0 = ((ly0 as f32 * sy).floor() as i32).clamp(0, ph);
+                let x1 = ((lx1 as f32 * sx).ceil() as i32).clamp(x0, pw);
+                let y1 = ((ly1 as f32 * sy).ceil() as i32).clamp(y0, ph);
+                if x1 > x0 && y1 > y0 {
+                    let norm = if v1.z <= 0x00FF_FFFF {
+                        (v1.z as f32) / 16_777_215.0
+                    } else {
+                        (v1.z as f32) / (u32::MAX as f32)
+                    };
+                    let clear_z = (1.0 - norm).clamp(0.0, 1.0);
+                    if let Some(cur) = chunks.last_mut() {
+                        cur.ops.push(BatchOp::ClearDepth {
+                            rect: vk::Rect2D {
+                                offset: vk::Offset2D { x: x0, y: y0 },
+                                extent: vk::Extent2D {
+                                    width: (x1 - x0) as u32,
+                                    height: (y1 - y0) as u32,
+                                },
+                            },
+                            depth: clear_z,
+                        });
+                    }
+                }
+                if rgb_masked && alpha_masked {
+                    continue;
+                }
+            }
+
+            // When sampling a GPU RTT / Feedback target whose logical GS dimensions differ from
+            // `dc.tex0.width × height` (e.g. 512×508 MainFb sampled as 512×512), rescale UVs
+            // so texel coordinates land on exact physical pixels at ANY internal scale!
+            let (uv_sx, uv_sy) = match tex_binding {
+                TexBinding::Feedback => (
+                    (dc.tex0.width.max(1) as f32) / (gs_w as f32),
+                    (dc.tex0.height.max(1) as f32) / (gs_h as f32),
+                ),
+                TexBinding::Rtt(r_idx) => {
+                    let (rw, rh) = target_logical_dims(RenderTarget::Rtt(r_idx), &self.rtt_slots);
+                    (
+                        (dc.tex0.width.max(1) as f32) / (rw.max(1) as f32),
+                        (dc.tex0.height.max(1) as f32) / (rh.max(1) as f32),
+                    )
+                }
+                TexBinding::Cache(_) => (1.0f32, 1.0f32),
+            };
+
+            let to_gpu_vert = |v: Vertex,
+                               override_rgba: Option<[u8; 4]>,
+                               layer_z: f32,
+                               tex_mode: f32,
+                               fog_enable: bool|
+             -> GpuVertex {
+                let c = override_rgba.unwrap_or(v.rgba);
+                let alpha = ((c[3] as f32) / 128.0).clamp(0.0, 1.0);
+                let rgb_div = if tex_mode >= 0.5 && !(2.5..4.5).contains(&tex_mode) {
+                    128.0
+                } else {
+                    255.0
+                };
+                let q = if v.q.is_finite() && v.q.abs() > 1e-7 {
+                    v.q
+                } else {
+                    1.0
+                };
+                GpuVertex {
+                    pos_ndc: [(v.fx / w) * 2.0 - 1.0, (v.fy / h) * 2.0 - 1.0, layer_z],
+                    color: [
+                        c[0] as f32 / rgb_div,
+                        c[1] as f32 / rgb_div,
+                        c[2] as f32 / rgb_div,
+                        alpha,
+                    ],
+                    stq: [v.u * uv_sx * q, v.v * uv_sy * q, q],
+                    fog: if fog_enable {
+                        (v.fog as f32) / 255.0
+                    } else {
+                        1.0
+                    },
+                    tex_enable: tex_mode,
+                }
+            };
+
+            let batch_start = vbuf_local.len() as u32;
             let painter_z = 0.99 - ((idx as f32) / total) * 0.9;
-            // PS2 GS Reverse-Z (larger Z = closer) maps cleanly onto Vulkan LESS_OR_EQUAL [0..1]
             let z_active = dc.test_1.zte && dc.test_1.ztst >= 2;
             let map_z = |vz: u32| -> f32 {
                 if z_active {
@@ -1609,74 +2904,106 @@ impl VulkanGsRenderer {
                     (0, false) => 2.0,
                     (1, true) => 3.0,
                     (1, false) => 4.0,
-                    (_, true) => 5.0,
+                    (2, true) => 5.0,
                     (_, false) => 6.0,
+                    (_, true) => 7.0,
                 }
             };
 
-            // Select hardware depth + PS2 GS blend/mask pipeline variant
             let depth_mode = if !z_active {
-                2 // NoDepth (2D HUD / painter's order)
+                2 // NoDepth
             } else if dc.zbuf_1.zmsk {
                 1 // DepthRO
             } else {
                 0 // DepthRW
             };
-            // Hardware fragment-shader alpha test (`TEST_1.ATE` with `AFAIL=KEEP`)
-            let alpha_ref: f32 = if dc.test_1.ate && dc.test_1.afail == 0 {
+            let (atst_op, alpha_ref): (u32, f32) = if dc.test_1.ate && dc.test_1.afail == 0 {
                 match dc.test_1.atst {
-                    5 if dc.test_1.aref > 0 => ((dc.test_1.aref as f32) - 0.5) / 128.0, // GEQUAL
-                    6 => ((dc.test_1.aref as f32) + 0.5) / 128.0,                       // GREATER
-                    7 if dc.test_1.aref == 0 => 0.5 / 128.0, // NOTEQUAL 0
-                    _ => -1.0,
+                    0 => (1, 0.0),
+                    1 => (0, 0.0),
+                    2 => (2, ((dc.test_1.aref as f32) - 0.5).max(0.0) / 128.0),
+                    3 => (3, ((dc.test_1.aref as f32) + 0.5) / 128.0),
+                    4 => (4, (dc.test_1.aref as f32) / 128.0),
+                    5 if dc.test_1.aref > 0 => (5, ((dc.test_1.aref as f32) - 0.5) / 128.0),
+                    5 => (0, 0.0),
+                    6 => (6, ((dc.test_1.aref as f32) + 0.5) / 128.0),
+                    7 => (7, (dc.test_1.aref as f32) / 128.0),
+                    _ => (0, 0.0),
                 }
             } else {
-                -1.0
+                (0, 0.0)
             };
-            let alpha_ref_bits = alpha_ref.to_bits();
+            let wms_flag = if dc.textured { (dc.clamp_1.wms & 3) as u32 } else { 0 };
+            let wmt_flag = if dc.textured { (dc.clamp_1.wmt & 3) as u32 } else { 0 };
+            let fog_flag = u32::from(dc.fog_enable) << 8;
+            let pc_flags = atst_op | (wms_flag << 4) | (wmt_flag << 6) | fog_flag;
+            let (pc_tex_w, pc_tex_h) = match tex_binding {
+                TexBinding::Feedback => (gs_w as f32, gs_h as f32),
+                TexBinding::Rtt(r_idx) => {
+                    let (rw, rh) = target_logical_dims(RenderTarget::Rtt(r_idx), &self.rtt_slots);
+                    (rw.max(1) as f32, rh.max(1) as f32)
+                }
+                TexBinding::Cache(_) => {
+                    (dc.tex0.width.max(1) as f32, dc.tex0.height.max(1) as f32)
+                }
+            };
+            let push_words: [u32; 12] = [
+                alpha_ref.to_bits(),
+                pc_flags,
+                pc_tex_w.to_bits(),
+                pc_tex_h.to_bits(),
+                (dc.clamp_1.minu as f32).to_bits(),
+                (dc.clamp_1.maxu as f32).to_bits(),
+                (dc.clamp_1.minv as f32).to_bits(),
+                (dc.clamp_1.maxv as f32).to_bits(),
+                ((dc.fog_col[0] as f32) / 255.0).to_bits(),
+                ((dc.fog_col[1] as f32) / 255.0).to_bits(),
+                ((dc.fog_col[2] as f32) / 255.0).to_bits(),
+                0,
+            ];
+            let fix_alpha_val = if dc.alpha_blend && dc.alpha_1.c == 2 {
+                ((dc.alpha_1.fix as f32) / 128.0).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let fix_alpha_bits = fix_alpha_val.to_bits();
             let blend_mode = if rgb_masked {
-                11 // Alpha-only stencil/mask write (FBMSK = 0x00FFFFFF)
+                11
             } else if dc.alpha_blend {
                 let a = dc.alpha_1.a;
                 let b = dc.alpha_1.b;
                 let c = dc.alpha_1.c;
                 let d = dc.alpha_1.d;
                 match (a, b, c, d) {
-                    // (2 - 2) * C + Cs = Cs (opaque replace, e.g. NFS MW 3D world alpha=(2,2,0,0);
-                    // keep unprogrammed default ALPHA_1=0 falling through to standard SrcAlpha blend)
                     (2, 2, _, 0) | (1, 1, _, 0) => {
-                        if alpha_masked {
-                            1
-                        } else {
-                            0
-                        }
+                        if alpha_masked { 1 } else { 0 }
                     }
-                    // (X - X) * C + Cd = Cd (RGB untouched; writes DST_ALPHA only if unmasked!)
                     (x, y, _, 1) if x == y => {
                         if alpha_masked {
                             continue;
                         }
                         11
                     }
-                    (0, 2, 1, 1) => 6, // Cs*Ad + Cd (DstAlpha additive reflections)
-                    (0, 1, 1, 1) => 7, // Cs*Ad + Cd*(1-Ad) (DstAlpha circular masks)
-                    (1, 0, 1, 0) => 8, // Cs*(1-Ad) + Cd*Ad (DstAlpha inverse mix)
-                    (1, 2, 0 | 2, 2) => 9, // Cd*As (multiplicative shadow/lightmap)
-                    (2, 1, 0 | 2, 1) => 10, // Cd*(1-As) (inverse multiplicative shadow)
-                    (2, 0, _, 1) => 5, // Cd - Cs*As (reverse subtract)
-                    (0, 2, _, 1) => 4, // Cs*As + Cd (SrcAlpha additive)
-                    _ if alpha_masked => 3, // Cs*As + Cd*(1-As), preserve DST_ALPHA
-                    _ => 2,            // Cs*As + Cd*(1-As), write DST_ALPHA
+                    (0, 1, 2, 1) => if alpha_masked { 13 } else { 12 },
+                    (0, 2, 2, 1) => if alpha_masked { 15 } else { 14 },
+                    (2, 0, 2, 1) => 16,
+                    (1, 2, 2, 2) => 17,
+                    (2, 1, 2, 1) => 18,
+                    (1, 0, 2, 2) => if alpha_masked { 21 } else { 20 },
+                    (0, 2, 1, 1) => 6,
+                    (0, 1, 1, 1) => 7,
+                    (1, 0, 1, 0) => 8,
+                    (1, 2, 0, 2) => 9,
+                    (2, 1, 0, 1) => 10,
+                    (2, 0, _, 1) => 5,
+                    (0, 2, _, 1) => if alpha_masked { 19 } else { 4 },
+                    _ if alpha_masked => 3,
+                    _ => 2,
                 }
             } else if alpha_masked {
-                1 // Opaque RGB-only (preserve DST_ALPHA)
+                1
             } else {
-                0 // Opaque RGBA (write DST_ALPHA)
-            };
-            let fix_alpha_opt = if dc.alpha_blend && dc.alpha_1.c == 2 {
-                Some(dc.alpha_1.fix)
-            } else {
-                None
+                0
             };
             let pipe_idx = depth_mode * BLEND_VARIANTS + blend_mode;
 
@@ -1686,83 +3013,38 @@ impl VulkanGsRenderer {
                     let v1 = dc.vertices[1];
                     let z = map_z(v1.z);
                     let color = Some(v1.rgba);
-                    let tl = Vertex {
-                        x: v0.x.min(v1.x),
-                        y: v0.y.min(v1.y),
-                        fx: v0.fx.min(v1.fx),
-                        fy: v0.fy.min(v1.fy),
-                        u: v0.u,
-                        v: v0.v,
-                        ..v1
+                    let (x0, u0, x1, u1) = if v0.fx <= v1.fx {
+                        (v0.fx, v0.u, v1.fx, v1.u)
+                    } else {
+                        (v1.fx, v1.u, v0.fx, v0.u)
                     };
-                    let tr = Vertex {
-                        x: v0.x.max(v1.x),
-                        y: v0.y.min(v1.y),
-                        fx: v0.fx.max(v1.fx),
-                        fy: v0.fy.min(v1.fy),
-                        u: v1.u,
-                        v: v0.v,
-                        ..v1
+                    let (y0, tv0, y1, tv1) = if v0.fy <= v1.fy {
+                        (v0.fy, v0.v, v1.fy, v1.v)
+                    } else {
+                        (v1.fy, v1.v, v0.fy, v0.v)
                     };
-                    let bl = Vertex {
-                        x: v0.x.min(v1.x),
-                        y: v0.y.max(v1.y),
-                        fx: v0.fx.min(v1.fx),
-                        fy: v0.fy.max(v1.fy),
-                        u: v0.u,
-                        v: v1.v,
-                        ..v1
-                    };
-                    let br = Vertex {
-                        x: v0.x.max(v1.x),
-                        y: v0.y.max(v1.y),
-                        fx: v0.fx.max(v1.fx),
-                        fy: v0.fy.max(v1.fy),
-                        u: v1.u,
-                        v: v1.v,
-                        ..v1
-                    };
-                    let g_tl = to_gpu_vert(tl, color, z, tex_mode, dc.alpha_blend, fix_alpha_opt);
-                    let g_tr = to_gpu_vert(tr, color, z, tex_mode, dc.alpha_blend, fix_alpha_opt);
-                    let g_bl = to_gpu_vert(bl, color, z, tex_mode, dc.alpha_blend, fix_alpha_opt);
-                    let g_br = to_gpu_vert(br, color, z, tex_mode, dc.alpha_blend, fix_alpha_opt);
-                    push_tri(&mut vert_count, g_tl, g_tr, g_br);
-                    push_tri(&mut vert_count, g_tl, g_br, g_bl);
+                    let tl = Vertex { fx: x0, fy: y0, u: u0, v: tv0, q: 1.0, ..v1 };
+                    let tr = Vertex { fx: x1, fy: y0, u: u1, v: tv0, q: 1.0, ..v1 };
+                    let bl = Vertex { fx: x0, fy: y1, u: u0, v: tv1, q: 1.0, ..v1 };
+                    let br = Vertex { fx: x1, fy: y1, u: u1, v: tv1, q: 1.0, ..v1 };
+                    let g_tl = to_gpu_vert(tl, color, z, tex_mode, dc.fog_enable);
+                    let g_tr = to_gpu_vert(tr, color, z, tex_mode, dc.fog_enable);
+                    let g_bl = to_gpu_vert(bl, color, z, tex_mode, dc.fog_enable);
+                    let g_br = to_gpu_vert(br, color, z, tex_mode, dc.fog_enable);
+                    push_tri(&mut vbuf_local, g_tl, g_tr, g_br);
+                    push_tri(&mut vbuf_local, g_tl, g_br, g_bl);
                 }
                 PrimKind::Triangle | PrimKind::TriStrip | PrimKind::TriFan => {
-                    // PS2 GS hardware primitive guard: cull degenerate triangles spanning beyond
-                    // the GS rasterizer's 2048-pixel scissoring guard window (e.g. near-plane clip).
                     let [v0, v1, v2] = dc.vertices;
                     let span_x = v0.fx.max(v1.fx).max(v2.fx) - v0.fx.min(v1.fx).min(v2.fx);
                     let span_y = v0.fy.max(v1.fy).max(v2.fy) - v0.fy.min(v1.fy).min(v2.fy);
                     if span_x <= 2048.0 && span_y <= 2048.0 {
                         let flat_color = if dc.gouraud { None } else { Some(v2.rgba) };
                         push_tri(
-                            &mut vert_count,
-                            to_gpu_vert(
-                                v0,
-                                flat_color,
-                                map_z(v0.z),
-                                tex_mode,
-                                dc.alpha_blend,
-                                fix_alpha_opt,
-                            ),
-                            to_gpu_vert(
-                                v1,
-                                flat_color,
-                                map_z(v1.z),
-                                tex_mode,
-                                dc.alpha_blend,
-                                fix_alpha_opt,
-                            ),
-                            to_gpu_vert(
-                                v2,
-                                flat_color,
-                                map_z(v2.z),
-                                tex_mode,
-                                dc.alpha_blend,
-                                fix_alpha_opt,
-                            ),
+                            &mut vbuf_local,
+                            to_gpu_vert(v0, flat_color, map_z(v0.z), tex_mode, dc.fog_enable),
+                            to_gpu_vert(v1, flat_color, map_z(v1.z), tex_mode, dc.fog_enable),
+                            to_gpu_vert(v2, flat_color, map_z(v2.z), tex_mode, dc.fog_enable),
                         );
                     }
                 }
@@ -1773,30 +3055,15 @@ impl VulkanGsRenderer {
                     let dx = v1.fx - v0.fx;
                     let dy = v1.fy - v0.fy;
                     let len = (dx * dx + dy * dy).sqrt().max(1.0);
-                    // Shift to Vulkan pixel centers (+0.5 px) and extrude ±0.5 px along normal
                     let cx = 1.0 / w;
                     let cy = 1.0 / h;
                     let nx = (-dy / len) * cx;
                     let ny = (dx / len) * cy;
-                    let mut g0 = to_gpu_vert(
-                        v0,
-                        flat_color,
-                        map_z(v0.z),
-                        tex_mode,
-                        dc.alpha_blend,
-                        fix_alpha_opt,
-                    );
+                    let mut g0 = to_gpu_vert(v0, flat_color, map_z(v0.z), tex_mode, dc.fog_enable);
                     g0.pos_ndc[0] += cx;
                     g0.pos_ndc[1] += cy;
                     let mut g1 = g0;
-                    let mut g2 = to_gpu_vert(
-                        v1,
-                        flat_color,
-                        map_z(v1.z),
-                        tex_mode,
-                        dc.alpha_blend,
-                        fix_alpha_opt,
-                    );
+                    let mut g2 = to_gpu_vert(v1, flat_color, map_z(v1.z), tex_mode, dc.fog_enable);
                     g2.pos_ndc[0] += cx;
                     g2.pos_ndc[1] += cy;
                     let mut g3 = g2;
@@ -1808,22 +3075,15 @@ impl VulkanGsRenderer {
                     g2.pos_ndc[1] -= ny;
                     g3.pos_ndc[0] += nx;
                     g3.pos_ndc[1] += ny;
-                    push_tri(&mut vert_count, g0, g1, g3);
-                    push_tri(&mut vert_count, g0, g3, g2);
+                    push_tri(&mut vbuf_local, g0, g1, g3);
+                    push_tri(&mut vbuf_local, g0, g3, g2);
                 }
                 PrimKind::Point => {
                     let v0 = dc.vertices[0];
                     let z = map_z(v0.z);
                     let px_w = 2.0 / w;
                     let px_h = 2.0 / h;
-                    let tl = to_gpu_vert(
-                        v0,
-                        Some(v0.rgba),
-                        z,
-                        tex_mode,
-                        dc.alpha_blend,
-                        fix_alpha_opt,
-                    );
+                    let tl = to_gpu_vert(v0, Some(v0.rgba), z, tex_mode, dc.fog_enable);
                     let mut tr = tl;
                     tr.pos_ndc[0] += px_w;
                     let mut bl = tl;
@@ -1831,39 +3091,51 @@ impl VulkanGsRenderer {
                     let mut br = tl;
                     br.pos_ndc[0] += px_w;
                     br.pos_ndc[1] += px_h;
-                    push_tri(&mut vert_count, tl, tr, br);
-                    push_tri(&mut vert_count, tl, br, bl);
+                    push_tri(&mut vbuf_local, tl, tr, br);
+                    push_tri(&mut vbuf_local, tl, br, bl);
                 }
                 _ => {}
             }
-            let emitted = (vert_count as u32) - batch_start;
-            if emitted > 0 {
-                let sc = to_scissor_rect(dc.scissor);
-                let slot_idx = if dc.textured {
-                    call_slots.and_then(|s| s.get(idx).copied()).unwrap_or(0)
-                } else {
-                    0
-                };
+            let emitted = (vbuf_local.len() as u32) - batch_start;
+            if emitted > 0
+                && let Some(cur) = chunks.last_mut()
+            {
+                let sc = to_scissor_rect(dc.scissor, rt, tw, th);
                 let linear = dc.textured && dc.tex1.mmag_linear;
                 let repeat_u = dc.textured && dc.clamp_1.wms == 0;
                 let repeat_v = dc.textured && dc.clamp_1.wmt == 0;
                 let sampler_idx =
                     (linear as usize) | ((repeat_u as usize) << 1) | ((repeat_v as usize) << 2);
-                if let Some(last) = batches.last_mut()
-                    && last.scissor == sc
-                    && last.slot_idx == slot_idx
-                    && last.sampler_idx == sampler_idx
-                    && last.pipe_idx == pipe_idx
-                    && last.alpha_ref_bits == alpha_ref_bits
+                let merged = if let Some(BatchOp::Draw {
+                    scissor: l_sc,
+                    tex: l_tex,
+                    sampler_idx: l_samp,
+                    pipe_idx: l_pipe,
+                    fix_alpha_bits: l_fix,
+                    push_words: l_push,
+                    vertex_count: l_vc,
+                    ..
+                }) = cur.ops.last_mut()
+                    && *l_sc == sc
+                    && *l_tex == tex_binding
+                    && *l_samp == sampler_idx
+                    && *l_pipe == pipe_idx
+                    && *l_fix == fix_alpha_bits
+                    && *l_push == push_words
                 {
-                    last.vertex_count += emitted;
+                    *l_vc += emitted;
+                    true
                 } else {
-                    batches.push(DrawBatch {
+                    false
+                };
+                if !merged {
+                    cur.ops.push(BatchOp::Draw {
                         scissor: sc,
-                        slot_idx,
+                        tex: tex_binding,
                         sampler_idx,
                         pipe_idx,
-                        alpha_ref_bits,
+                        fix_alpha_bits,
+                        push_words,
                         first_vertex: batch_start,
                         vertex_count: emitted,
                     });
@@ -1871,44 +3143,67 @@ impl VulkanGsRenderer {
             }
         }
 
-        let scene_vert_count = vert_count;
-        // Force final framebuffer alpha = 1.0 across the full viewport after all DST_ALPHA
+        let scene_vert_count = vbuf_local.len();
+        // Force final MainFb alpha = 1.0 across the full viewport after all DST_ALPHA
         // draws complete so BGRA compositors (GPUI/Wayland) and DMA-BUF exports stay opaque.
-        if vert_count > 0 && vert_count + 3 <= MAX_GPU_VERTICES {
-            let alpha_start = vert_count as u32;
+        if !vbuf_local.is_empty() && vbuf_local.len() + 3 <= MAX_GPU_VERTICES {
+            let alpha_start = vbuf_local.len() as u32;
             let make_v = |x: f32, y: f32| GpuVertex {
                 pos_ndc: [x, y, 0.0],
                 color: [0.0, 0.0, 0.0, 1.0],
-                uv: [0.0, 0.0],
+                stq: [0.0, 0.0, 1.0],
+                fog: 1.0,
                 tex_enable: 0.0,
             };
-            unsafe {
-                *vbuf_mapped.add(vert_count) = make_v(-1.0, -1.0);
-                *vbuf_mapped.add(vert_count + 1) = make_v(3.0, -1.0);
-                *vbuf_mapped.add(vert_count + 2) = make_v(-1.0, 3.0);
-            }
-            vert_count += 3;
-            batches.push(DrawBatch {
+            vbuf_local.push(make_v(-1.0, -1.0));
+            vbuf_local.push(make_v(3.0, -1.0));
+            vbuf_local.push(make_v(-1.0, 3.0));
+            let op = BatchOp::Draw {
                 scissor: vk::Rect2D {
                     offset: vk::Offset2D { x: 0, y: 0 },
                     extent: vk::Extent2D {
-                        width: fb_w,
-                        height: fb_h,
+                        width: main_w,
+                        height: main_h,
                     },
                 },
-                slot_idx: 0,
+                tex: TexBinding::Cache(0),
                 sampler_idx: 0,
-                pipe_idx: 2 * BLEND_VARIANTS + 11, // NoDepth + AlphaOnly
-                alpha_ref_bits: (-1.0f32).to_bits(),
+                pipe_idx: 2 * BLEND_VARIANTS + 11,
+                fix_alpha_bits: 1.0f32.to_bits(),
+                push_words: [0u32; 12],
                 first_vertex: alpha_start,
                 vertex_count: 3,
-            });
+            };
+            if let Some(last) = chunks.last_mut()
+                && last.target == RenderTarget::MainFb
+            {
+                last.ops.push(op);
+            } else {
+                chunks.push(PassChunk {
+                    target: RenderTarget::MainFb,
+                    snapshot_main_fb: false,
+                    sampled_rtts: 0,
+                    ops: vec![op],
+                });
+            }
         }
+
+        // Single sequential burst memcpy from L2-cached `vbuf_local` into mapped GPU vertex buffer.
+        if !vbuf_local.is_empty() {
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    vbuf_local.as_ptr(),
+                    self.vbuf_mapped,
+                    vbuf_local.len().min(MAX_GPU_VERTICES),
+                );
+            }
+        }
+        self.vbuf_local_scratch = vbuf_local;
 
         let clear_values = [
             vk::ClearValue {
                 color: vk::ClearColorValue {
-                    float32: [0.0, 0.0, 0.0, 1.0],
+                    float32: [0.0, 0.0, 0.0, 0.0],
                 },
             },
             vk::ClearValue {
@@ -1918,23 +3213,6 @@ impl VulkanGsRenderer {
                 },
             },
         ];
-        let copy_region = [vk::BufferImageCopy {
-            buffer_offset: 0,
-            buffer_row_length: 0,
-            buffer_image_height: 0,
-            image_subresource: vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                mip_level: 0,
-                base_array_layer: 0,
-                layer_count: 1,
-            },
-            image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
-            image_extent: vk::Extent3D {
-                width: self.stats.width,
-                height: self.stats.height,
-                depth: 1,
-            },
-        }];
 
         unsafe {
             self.device
@@ -1949,101 +3227,619 @@ impl VulkanGsRenderer {
                 .map_err(|e| format!("begin_command_buffer: {e}"))?;
         }
 
-        // Record all new texture uploads for this frame BEFORE entering the RenderPass!
+        // Record all new CPU->GPU texture uploads BEFORE entering any RenderPass!
         self.record_pending_uploads(pending_uploads);
 
-        unsafe {
-            let rp_begin = vk::RenderPassBeginInfo::default()
-                .render_pass(self.render_pass)
-                .framebuffer(self.framebuffer)
-                .render_area(vk::Rect2D {
-                    offset: vk::Offset2D { x: 0, y: 0 },
-                    extent: vk::Extent2D {
-                        width: self.stats.width,
-                        height: self.stats.height,
+        let mut main_fb_started = false;
+        let mut rtt_layouts = [vk::ImageLayout::UNDEFINED; MAX_RTT_SLOTS];
+        let mut rtt_inited = [false; MAX_RTT_SLOTS];
+        for (i, slot) in self.rtt_slots.iter().enumerate() {
+            if let Some(gpu) = &slot.gpu {
+                rtt_layouts[i] = gpu.last_layout;
+                rtt_inited[i] = gpu.initialized;
+            }
+        }
+
+        // If no MainFb chunks exist (empty frame), still run one CLEAR pass on MainFb.
+        if !chunks.iter().any(|c| c.target == RenderTarget::MainFb) {
+            chunks.push(PassChunk {
+                target: RenderTarget::MainFb,
+                snapshot_main_fb: false,
+                sampled_rtts: 0,
+                ops: Vec::new(),
+            });
+        }
+
+        for chunk in &chunks {
+            // 1. Snapshot MainFb -> Feedback image if requested by this chunk
+            if chunk.snapshot_main_fb {
+                if !main_fb_started {
+                    let rp_begin = vk::RenderPassBeginInfo::default()
+                        .render_pass(self.render_pass)
+                        .framebuffer(self.framebuffer)
+                        .render_area(vk::Rect2D {
+                            offset: vk::Offset2D { x: 0, y: 0 },
+                            extent: vk::Extent2D {
+                                width: main_w,
+                                height: main_h,
+                            },
+                        })
+                        .clear_values(&clear_values);
+                    unsafe {
+                        self.device.cmd_begin_render_pass(
+                            self.cmd_buf,
+                            &rp_begin,
+                            vk::SubpassContents::INLINE,
+                        );
+                        self.device.cmd_end_render_pass(self.cmd_buf);
+                    }
+                    main_fb_started = true;
+                }
+                self.cmd_image_barrier(
+                    self.image,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                );
+                self.cmd_image_barrier(
+                    self.feedback.image,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::SHADER_READ,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                );
+                let img_copy = [vk::ImageCopy {
+                    src_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
                     },
-                })
-                .clear_values(&clear_values);
-
-            self.device
-                .cmd_begin_render_pass(self.cmd_buf, &rp_begin, vk::SubpassContents::INLINE);
-            if vert_count > 0 {
-                let dyn_viewport = [vk::Viewport {
-                    x: 0.0,
-                    y: 0.0,
-                    width: self.stats.width as f32,
-                    height: self.stats.height as f32,
-                    min_depth: 0.0,
-                    max_depth: 1.0,
+                    src_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                    dst_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    dst_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                    extent: vk::Extent3D {
+                        width: main_w,
+                        height: main_h,
+                        depth: 1,
+                    },
                 }];
-                self.device.cmd_set_viewport(self.cmd_buf, 0, &dyn_viewport);
-                self.device
-                    .cmd_bind_vertex_buffers(self.cmd_buf, 0, &[self.vbuf], &[0]);
-
-                let mut bound_pipe: Option<usize> = None;
-                let mut bound_ds: Option<(usize, usize)> = None;
-                let mut bound_scissor: Option<vk::Rect2D> = None;
-                let mut bound_aref: Option<u32> = None;
-
-                for batch in &batches {
-                    if bound_pipe != Some(batch.pipe_idx) {
-                        self.device.cmd_bind_pipeline(
-                            self.cmd_buf,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            self.pipelines[batch.pipe_idx],
-                        );
-                        bound_pipe = Some(batch.pipe_idx);
-                    }
-                    let ds_key = (batch.slot_idx, batch.sampler_idx);
-                    if bound_ds != Some(ds_key) {
-                        let ds = self.tex_slots[batch.slot_idx].desc_sets[batch.sampler_idx];
-                        self.device.cmd_bind_descriptor_sets(
-                            self.cmd_buf,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            self.pipeline_layout,
-                            0,
-                            &[ds],
-                            &[],
-                        );
-                        bound_ds = Some(ds_key);
-                    }
-                    if bound_scissor != Some(batch.scissor) {
-                        self.device
-                            .cmd_set_scissor(self.cmd_buf, 0, &[batch.scissor]);
-                        bound_scissor = Some(batch.scissor);
-                    }
-                    if bound_aref != Some(batch.alpha_ref_bits) {
-                        let bytes = batch.alpha_ref_bits.to_le_bytes();
-                        self.device.cmd_push_constants(
-                            self.cmd_buf,
-                            self.pipeline_layout,
-                            vk::ShaderStageFlags::FRAGMENT,
-                            0,
-                            &bytes,
-                        );
-                        bound_aref = Some(batch.alpha_ref_bits);
-                    }
-                    self.device.cmd_draw(
+                unsafe {
+                    self.device.cmd_copy_image(
                         self.cmd_buf,
-                        batch.vertex_count,
-                        1,
-                        batch.first_vertex,
-                        0,
+                        self.image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        self.feedback.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &img_copy,
                     );
                 }
-            }
-            self.device.cmd_end_render_pass(self.cmd_buf);
-
-            if out_rgba.is_some() {
-                self.device.cmd_copy_image_to_buffer(
-                    self.cmd_buf,
+                self.cmd_image_barrier(
                     self.image,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    self.staging_buf,
-                    &copy_region,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::AccessFlags::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                );
+                self.cmd_image_barrier(
+                    self.feedback.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::SHADER_READ,
                 );
             }
 
+            // 2. Transition every offscreen RTT sampled in this chunk to SHADER_READ_ONLY_OPTIMAL
+            let mut mask = chunk.sampled_rtts;
+            while mask != 0 {
+                let s_idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if let Some(gpu) = &self.rtt_slots[s_idx].gpu
+                    && rtt_layouts[s_idx] != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                {
+                    if !rtt_inited[s_idx] {
+                        let rp_begin = vk::RenderPassBeginInfo::default()
+                            .render_pass(self.render_pass)
+                            .framebuffer(gpu.framebuffer)
+                            .render_area(vk::Rect2D {
+                                offset: vk::Offset2D { x: 0, y: 0 },
+                                extent: vk::Extent2D {
+                                    width: gpu.width,
+                                    height: gpu.height,
+                                },
+                            })
+                            .clear_values(&clear_values);
+                        unsafe {
+                            self.device.cmd_begin_render_pass(
+                                self.cmd_buf,
+                                &rp_begin,
+                                vk::SubpassContents::INLINE,
+                            );
+                            self.device.cmd_end_render_pass(self.cmd_buf);
+                        }
+                        rtt_inited[s_idx] = true;
+                        rtt_layouts[s_idx] = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+                    }
+                    self.cmd_image_barrier(
+                        gpu.image,
+                        rtt_layouts[s_idx],
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                        vk::AccessFlags::SHADER_READ,
+                    );
+                    rtt_layouts[s_idx] = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                }
+            }
+
+            // 3. Prepare render target layout & select CLEAR vs LOAD render pass
+            let (rp, fb, extent) = match chunk.target {
+                RenderTarget::MainFb => {
+                    let rp = if main_fb_started {
+                        self.render_pass_load
+                    } else {
+                        main_fb_started = true;
+                        self.render_pass
+                    };
+                    (
+                        rp,
+                        self.framebuffer,
+                        vk::Extent2D {
+                            width: main_w,
+                            height: main_h,
+                        },
+                    )
+                }
+                RenderTarget::Rtt(r_idx) => {
+                    let gpu = self.rtt_slots[r_idx].gpu.as_ref().unwrap();
+                    let rp = if rtt_inited[r_idx] {
+                        if rtt_layouts[r_idx] != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL {
+                            self.cmd_image_barrier(
+                                gpu.image,
+                                rtt_layouts[r_idx],
+                                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                                vk::AccessFlags::SHADER_READ,
+                                vk::AccessFlags::COLOR_ATTACHMENT_READ
+                                    | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                            );
+                        }
+                        self.render_pass_load
+                    } else {
+                        rtt_inited[r_idx] = true;
+                        self.render_pass
+                    };
+                    rtt_layouts[r_idx] = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+                    (
+                        rp,
+                        gpu.framebuffer,
+                        vk::Extent2D {
+                            width: gpu.width,
+                            height: gpu.height,
+                        },
+                    )
+                }
+            };
+
+            let rp_begin = vk::RenderPassBeginInfo::default()
+                .render_pass(rp)
+                .framebuffer(fb)
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent,
+                })
+                .clear_values(&clear_values);
+
+            unsafe {
+                self.device.cmd_begin_render_pass(
+                    self.cmd_buf,
+                    &rp_begin,
+                    vk::SubpassContents::INLINE,
+                );
+                if !chunk.ops.is_empty() {
+                    let dyn_viewport = [vk::Viewport {
+                        x: 0.0,
+                        y: 0.0,
+                        width: extent.width as f32,
+                        height: extent.height as f32,
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    }];
+                    self.device.cmd_set_viewport(self.cmd_buf, 0, &dyn_viewport);
+                    self.device
+                        .cmd_bind_vertex_buffers(self.cmd_buf, 0, &[self.vbuf], &[0]);
+
+                    let mut bound_pipe: Option<usize> = None;
+                    let mut bound_ds: Option<(TexBinding, usize)> = None;
+                    let mut bound_scissor: Option<vk::Rect2D> = None;
+                    let mut bound_push: Option<[u32; 12]> = None;
+                    let mut bound_fix: Option<u32> = None;
+
+                    for op in &chunk.ops {
+                        match *op {
+                            BatchOp::ClearDepth { rect, depth } => {
+                                let att = [vk::ClearAttachment {
+                                    aspect_mask: vk::ImageAspectFlags::DEPTH,
+                                    color_attachment: 0,
+                                    clear_value: vk::ClearValue {
+                                        depth_stencil: vk::ClearDepthStencilValue {
+                                            depth,
+                                            stencil: 0,
+                                        },
+                                    },
+                                }];
+                                let clr_rect = [vk::ClearRect {
+                                    rect,
+                                    base_array_layer: 0,
+                                    layer_count: 1,
+                                }];
+                                self.device.cmd_clear_attachments(self.cmd_buf, &att, &clr_rect);
+                            }
+                            BatchOp::Draw {
+                                scissor,
+                                tex,
+                                sampler_idx,
+                                pipe_idx,
+                                fix_alpha_bits,
+                                push_words,
+                                first_vertex,
+                                vertex_count,
+                            } => {
+                                if bound_pipe != Some(pipe_idx) {
+                                    self.device.cmd_bind_pipeline(
+                                        self.cmd_buf,
+                                        vk::PipelineBindPoint::GRAPHICS,
+                                        self.pipelines[pipe_idx],
+                                    );
+                                    bound_pipe = Some(pipe_idx);
+                                }
+                                let ds_key = (tex, sampler_idx);
+                                if bound_ds != Some(ds_key) {
+                                    let ds = match tex {
+                                        TexBinding::Cache(s) => {
+                                            self.tex_slots[s].desc_sets[sampler_idx]
+                                        }
+                                        TexBinding::Rtt(r) => {
+                                            self.rtt_slots[r].desc_sets[sampler_idx]
+                                        }
+                                        TexBinding::Feedback => {
+                                            self.feedback.desc_sets[sampler_idx]
+                                        }
+                                    };
+                                    self.device.cmd_bind_descriptor_sets(
+                                        self.cmd_buf,
+                                        vk::PipelineBindPoint::GRAPHICS,
+                                        self.pipeline_layout,
+                                        0,
+                                        &[ds],
+                                        &[],
+                                    );
+                                    bound_ds = Some(ds_key);
+                                }
+                                if bound_scissor != Some(scissor) {
+                                    self.device.cmd_set_scissor(self.cmd_buf, 0, &[scissor]);
+                                    bound_scissor = Some(scissor);
+                                }
+                                if bound_fix != Some(fix_alpha_bits) {
+                                    let f = f32::from_bits(fix_alpha_bits);
+                                    self.device
+                                        .cmd_set_blend_constants(self.cmd_buf, &[f, f, f, f]);
+                                    bound_fix = Some(fix_alpha_bits);
+                                }
+                                if bound_push != Some(push_words) {
+                                    let mut bytes = [0u8; 48];
+                                    for (wi, &word) in push_words.iter().enumerate() {
+                                        bytes[wi * 4..wi * 4 + 4]
+                                            .copy_from_slice(&word.to_le_bytes());
+                                    }
+                                    self.device.cmd_push_constants(
+                                        self.cmd_buf,
+                                        self.pipeline_layout,
+                                        vk::ShaderStageFlags::FRAGMENT,
+                                        0,
+                                        &bytes,
+                                    );
+                                    bound_push = Some(push_words);
+                                }
+                                self.device.cmd_draw(self.cmd_buf, vertex_count, 1, first_vertex, 0);
+                            }
+                        }
+                    }
+                }
+                self.device.cmd_end_render_pass(self.cmd_buf);
+            }
+        }
+
+        // Persist updated RTT initialization & layout states across frames
+        for (i, slot) in self.rtt_slots.iter_mut().enumerate() {
+            if let Some(gpu) = &mut slot.gpu {
+                gpu.initialized = rtt_inited[i];
+                gpu.last_layout = rtt_layouts[i];
+            }
+        }
+
+        // Optional AMD FSR 1.0 (EASU + RCAS) or hardware bilinear output upscale pass
+        // executed inside the exact same single `vkQueueSubmit`.
+        let out_w = self.stats.output_width;
+        let out_h = self.stats.output_height;
+        let out_bytes = (out_w as usize) * (out_h as usize) * 4;
+        let mut final_image = self.image;
+        let mut final_image_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+
+        if let Some(fsr) = &self.fsr_targets {
+            let need_spatial = out_w != main_w || out_h != main_h;
+            if self.upscale.fsr_enabled {
+                self.cmd_image_barrier(
+                    self.image,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    vk::AccessFlags::SHADER_READ,
+                );
+                let out_vp = [vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: out_w as f32,
+                    height: out_h as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }];
+                let out_sc = [vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: vk::Extent2D {
+                        width: out_w,
+                        height: out_h,
+                    },
+                }];
+
+                let rcas_src_ds = if need_spatial {
+                    // Stage 1: AMD FSR 1.0 EASU (12-tap edge-adaptive directional Lanczos2)
+                    let easu_rp = vk::RenderPassBeginInfo::default()
+                        .render_pass(self.fsr_render_pass)
+                        .framebuffer(fsr.easu_fb)
+                        .render_area(out_sc[0]);
+                    let easu_vals: [f32; 8] = [
+                        main_w as f32,
+                        main_h as f32,
+                        1.0 / (main_w as f32),
+                        1.0 / (main_h as f32),
+                        out_w as f32,
+                        out_h as f32,
+                        1.0 / (out_w as f32),
+                        1.0 / (out_h as f32),
+                    ];
+                    let mut easu_bytes = [0u8; 32];
+                    for (wi, &f) in easu_vals.iter().enumerate() {
+                        easu_bytes[wi * 4..wi * 4 + 4].copy_from_slice(&f.to_le_bytes());
+                    }
+                    unsafe {
+                        self.device.cmd_begin_render_pass(
+                            self.cmd_buf,
+                            &easu_rp,
+                            vk::SubpassContents::INLINE,
+                        );
+                        self.device.cmd_bind_pipeline(
+                            self.cmd_buf,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.fsr_easu_pipeline,
+                        );
+                        self.device.cmd_set_viewport(self.cmd_buf, 0, &out_vp);
+                        self.device.cmd_set_scissor(self.cmd_buf, 0, &out_sc);
+                        self.device.cmd_bind_descriptor_sets(
+                            self.cmd_buf,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.fsr_pipeline_layout,
+                            0,
+                            &[self.fsr_src_ds],
+                            &[],
+                        );
+                        self.device.cmd_push_constants(
+                            self.cmd_buf,
+                            self.fsr_pipeline_layout,
+                            vk::ShaderStageFlags::FRAGMENT,
+                            0,
+                            &easu_bytes,
+                        );
+                        self.device.cmd_draw(self.cmd_buf, 3, 1, 0, 0);
+                        self.device.cmd_end_render_pass(self.cmd_buf);
+                    }
+                    self.cmd_image_barrier(
+                        fsr.easu_image,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                        vk::AccessFlags::SHADER_READ,
+                    );
+                    self.fsr_easu_ds
+                } else {
+                    self.fsr_src_ds
+                };
+
+                // Stage 2: AMD FSR 1.0 RCAS (5-tap contrast-adaptive sharpening)
+                let rcas_rp = vk::RenderPassBeginInfo::default()
+                    .render_pass(self.fsr_render_pass)
+                    .framebuffer(fsr.out_fb)
+                    .render_area(out_sc[0]);
+                let rcas_vals: [f32; 4] = [
+                    1.0 / (out_w as f32),
+                    1.0 / (out_h as f32),
+                    self.upscale.fsr_sharpness,
+                    0.0,
+                ];
+                let mut rcas_bytes = [0u8; 16];
+                for (wi, &f) in rcas_vals.iter().enumerate() {
+                    rcas_bytes[wi * 4..wi * 4 + 4].copy_from_slice(&f.to_le_bytes());
+                }
+                unsafe {
+                    self.device.cmd_begin_render_pass(
+                        self.cmd_buf,
+                        &rcas_rp,
+                        vk::SubpassContents::INLINE,
+                    );
+                    self.device.cmd_bind_pipeline(
+                        self.cmd_buf,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.fsr_rcas_pipeline,
+                    );
+                    self.device.cmd_set_viewport(self.cmd_buf, 0, &out_vp);
+                    self.device.cmd_set_scissor(self.cmd_buf, 0, &out_sc);
+                    self.device.cmd_bind_descriptor_sets(
+                        self.cmd_buf,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.fsr_pipeline_layout,
+                        0,
+                        &[rcas_src_ds],
+                        &[],
+                    );
+                    self.device.cmd_push_constants(
+                        self.cmd_buf,
+                        self.fsr_pipeline_layout,
+                        vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        &rcas_bytes,
+                    );
+                    self.device.cmd_draw(self.cmd_buf, 3, 1, 0, 0);
+                    self.device.cmd_end_render_pass(self.cmd_buf);
+                }
+                final_image = fsr.out_image;
+                final_image_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+            } else if need_spatial {
+                // Hardware bilinear upscale when output resolution differs and FSR is off
+                self.cmd_image_barrier(
+                    self.image,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                );
+                self.cmd_image_barrier(
+                    fsr.out_image,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::TRANSFER_WRITE,
+                );
+                let blit = [vk::ImageBlit {
+                    src_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    src_offsets: [
+                        vk::Offset3D { x: 0, y: 0, z: 0 },
+                        vk::Offset3D {
+                            x: main_w as i32,
+                            y: main_h as i32,
+                            z: 1,
+                        },
+                    ],
+                    dst_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    dst_offsets: [
+                        vk::Offset3D { x: 0, y: 0, z: 0 },
+                        vk::Offset3D {
+                            x: out_w as i32,
+                            y: out_h as i32,
+                            z: 1,
+                        },
+                    ],
+                }];
+                unsafe {
+                    self.device.cmd_blit_image(
+                        self.cmd_buf,
+                        self.image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        fsr.out_image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &blit,
+                        vk::Filter::LINEAR,
+                    );
+                }
+                final_image = fsr.out_image;
+                final_image_layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+            }
+        }
+
+        if out_rgba.is_some() {
+            let (src_stage, src_access) = if final_image_layout == vk::ImageLayout::TRANSFER_DST_OPTIMAL {
+                (vk::PipelineStageFlags::TRANSFER, vk::AccessFlags::TRANSFER_WRITE)
+            } else {
+                (
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                )
+            };
+            self.cmd_image_barrier(
+                final_image,
+                final_image_layout,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                src_stage,
+                vk::PipelineStageFlags::TRANSFER,
+                src_access,
+                vk::AccessFlags::TRANSFER_READ,
+            );
+            let final_copy = [vk::BufferImageCopy {
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                image_extent: vk::Extent3D {
+                    width: out_w,
+                    height: out_h,
+                    depth: 1,
+                },
+            }];
+            unsafe {
+                self.device.cmd_copy_image_to_buffer(
+                    self.cmd_buf,
+                    final_image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    self.staging_buf,
+                    &final_copy,
+                );
+            }
+        }
+
+        let prep_us = t_start.elapsed().as_micros() as u64;
+        let t_gpu = Instant::now();
+        unsafe {
             self.device
                 .end_command_buffer(self.cmd_buf)
                 .map_err(|e| format!("end_command_buffer: {e}"))?;
@@ -2060,18 +3856,22 @@ impl VulkanGsRenderer {
                 .reset_fences(&[self.fence])
                 .map_err(|e| format!("vkResetFences: {e}"))?;
         }
+        let gpu_us = t_gpu.elapsed().as_micros() as u64;
 
         if let Some(out) = out_rgba {
-            out.resize(self.staging_size, 0);
+            let copy_len = out_bytes.min(self.staging_size);
+            out.resize(copy_len, 0);
             unsafe {
-                ptr::copy_nonoverlapping(self.staging_mapped, out.as_mut_ptr(), self.staging_size);
+                ptr::copy_nonoverlapping(self.staging_mapped, out.as_mut_ptr(), copy_len);
             }
         }
 
         let tris = (scene_vert_count / 3) as u32;
         self.stats.frames_submitted += 1;
         self.stats.gpu_triangles_drawn += tris as u64;
-        self.stats.last_submit_us = t0.elapsed().as_micros() as u64;
+        self.stats.last_prep_us = prep_us;
+        self.stats.last_gpu_us = gpu_us;
+        self.stats.last_submit_us = t_start.elapsed().as_micros() as u64;
         Ok(tris)
     }
 
@@ -2214,12 +4014,28 @@ impl Drop for VulkanGsRenderer {
             for &pipe in &self.pipelines {
                 self.device.destroy_pipeline(pipe, None);
             }
+            self.device.destroy_pipeline(self.fsr_easu_pipeline, None);
+            self.device.destroy_pipeline(self.fsr_rcas_pipeline, None);
+            self.device
+                .destroy_pipeline_layout(self.fsr_pipeline_layout, None);
             self.device
                 .destroy_pipeline_layout(self.pipeline_layout, None);
             self.device.destroy_descriptor_pool(self.desc_pool, None);
             self.device
                 .destroy_descriptor_set_layout(self.desc_set_layout, None);
+            if let Some(fsr) = self.fsr_targets.take() {
+                self.device.destroy_framebuffer(fsr.easu_fb, None);
+                self.device.destroy_image_view(fsr.easu_view, None);
+                self.device.destroy_image(fsr.easu_image, None);
+                self.device.free_memory(fsr.easu_mem, None);
+                self.device.destroy_framebuffer(fsr.out_fb, None);
+                self.device.destroy_image_view(fsr.out_view, None);
+                self.device.destroy_image(fsr.out_image, None);
+                self.device.free_memory(fsr.out_mem, None);
+            }
             self.device.destroy_framebuffer(self.framebuffer, None);
+            self.device.destroy_render_pass(self.fsr_render_pass, None);
+            self.device.destroy_render_pass(self.render_pass_load, None);
             self.device.destroy_render_pass(self.render_pass, None);
             self.device.unmap_memory(self.tex_staging_mem);
             self.device.destroy_buffer(self.tex_staging_buf, None);
@@ -2234,6 +4050,20 @@ impl Drop for VulkanGsRenderer {
                     self.device.free_memory(gpu.mem, None);
                 }
             }
+            for slot in &mut self.rtt_slots {
+                if let Some(gpu) = slot.gpu.take() {
+                    self.device.destroy_framebuffer(gpu.framebuffer, None);
+                    self.device.destroy_image_view(gpu.depth_view, None);
+                    self.device.destroy_image(gpu.depth_image, None);
+                    self.device.free_memory(gpu.depth_mem, None);
+                    self.device.destroy_image_view(gpu.view, None);
+                    self.device.destroy_image(gpu.image, None);
+                    self.device.free_memory(gpu.mem, None);
+                }
+            }
+            self.device.destroy_image_view(self.feedback.view, None);
+            self.device.destroy_image(self.feedback.image, None);
+            self.device.free_memory(self.feedback.mem, None);
             self.device.unmap_memory(self.vbuf_mem);
             self.device.destroy_buffer(self.vbuf, None);
             self.device.free_memory(self.vbuf_mem, None);
@@ -2271,6 +4101,69 @@ fn device_supports_dmabuf(instance: &ash::Instance, phys: vk::PhysicalDevice) ->
         }
     }
     has_ext_fd && has_dma_buf
+}
+
+fn bind_single_desc_set(
+    device: &ash::Device,
+    view: vk::ImageView,
+    sampler: vk::Sampler,
+    desc_set: vk::DescriptorSet,
+) {
+    let img_info = [vk::DescriptorImageInfo::default()
+        .image_view(view)
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+    let samp_info = [vk::DescriptorImageInfo::default().sampler(sampler)];
+    let writes = [
+        vk::WriteDescriptorSet::default()
+            .dst_set(desc_set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+            .image_info(&img_info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(desc_set)
+            .dst_binding(1)
+            .descriptor_type(vk::DescriptorType::SAMPLER)
+            .image_info(&samp_info),
+    ];
+    unsafe {
+        device.update_descriptor_sets(&writes, &[]);
+    }
+}
+
+fn bind_image_to_desc_sets(
+    device: &ash::Device,
+    view: vk::ImageView,
+    samplers: &[vk::Sampler; SAMPLER_VARIANTS],
+    desc_sets: &[vk::DescriptorSet; SAMPLER_VARIANTS],
+) {
+    let mut img_infos = [vk::DescriptorImageInfo::default(); SAMPLER_VARIANTS];
+    let mut samp_infos = [vk::DescriptorImageInfo::default(); SAMPLER_VARIANTS];
+    for i in 0..SAMPLER_VARIANTS {
+        img_infos[i] = vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        samp_infos[i] = vk::DescriptorImageInfo::default().sampler(samplers[i]);
+    }
+    let mut writes = Vec::with_capacity(SAMPLER_VARIANTS * 2);
+    for i in 0..SAMPLER_VARIANTS {
+        writes.push(
+            vk::WriteDescriptorSet::default()
+                .dst_set(desc_sets[i])
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(std::slice::from_ref(&img_infos[i])),
+        );
+        writes.push(
+            vk::WriteDescriptorSet::default()
+                .dst_set(desc_sets[i])
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(std::slice::from_ref(&samp_infos[i])),
+        );
+    }
+    unsafe {
+        device.update_descriptor_sets(&writes, &[]);
+    }
 }
 
 fn create_device_image(

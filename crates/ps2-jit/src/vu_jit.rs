@@ -40,6 +40,7 @@ const OFF_CLIP_FLAGS: i32 = 120;
 const OFF_XTOP: i32 = 124;
 const OFF_XITOP: i32 = 128;
 const OFF_SCRATCH_VF: i32 = 132;
+const OFF_CLIP_PIPE: i32 = 148;
 
 #[repr(C)]
 struct VuJitCtx {
@@ -68,6 +69,7 @@ struct VuJitCtx {
     xtop: u32,
     xitop: u32,
     scratch_vf: [f32; 4],
+    clip_pipe: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -93,6 +95,7 @@ pub struct Vu1NativeJit {
     cached_code_gen: u64,
     code_has_q_ops: bool,
     code_has_p_ops: bool,
+    code_has_clip_ops: bool,
     code_has_fs_readers: bool,
     code_has_fm_readers: bool,
     pub stats: VuJitStats,
@@ -110,9 +113,11 @@ extern "C" fn vu_jit_slow_upper(ctx_ptr: *mut VuJitCtx, upper: u32) {
         vu.q = ctx.q_val;
         vu.i_reg = ctx.i_reg;
         vu.clip_flags = ctx.clip_flags;
+        vu.clip_pipe = ctx.clip_pipe;
         vu.exec_upper(upper);
         vu.vf[0] = [0.0, 0.0, 0.0, 1.0];
         ctx.clip_flags = vu.clip_flags;
+        ctx.clip_pipe = vu.clip_pipe;
     }
 }
 
@@ -129,6 +134,7 @@ extern "C" fn vu_jit_slow_lower(ctx_ptr: *mut VuJitCtx, lower: u32, next_seq: u3
         vu.p_delay = ctx.p_delay as u8;
         vu.i_reg = ctx.i_reg;
         vu.clip_flags = ctx.clip_flags;
+        vu.clip_pipe = ctx.clip_pipe;
         let gs = if ctx.gs_ptr.is_null() {
             None
         } else {
@@ -147,6 +153,7 @@ extern "C" fn vu_jit_slow_lower(ctx_ptr: *mut VuJitCtx, lower: u32, next_seq: u3
         ctx.p_delay = vu.p_delay as u32;
         ctx.i_reg = vu.i_reg;
         ctx.clip_flags = vu.clip_flags;
+        ctx.clip_pipe = vu.clip_pipe;
     }
 }
 
@@ -170,6 +177,7 @@ impl Vu1NativeJit {
             cached_code_gen: u64::MAX,
             code_has_q_ops: true,
             code_has_p_ops: false,
+            code_has_clip_ops: false,
             code_has_fs_readers: false,
             code_has_fm_readers: false,
             stats: VuJitStats::default(),
@@ -206,11 +214,19 @@ impl Vu1NativeJit {
         let code = vu.code_mem();
         let mut has_q = false;
         let mut has_p = false;
+        let mut has_clip = false;
         let mut has_fs_reader = false;
         let mut has_fm_reader = false;
         for chunk in code.as_chunks::<8>().0 {
             let lower = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let upper = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let up_op6 = upper & 0x3F;
+            if up_op6 >= 0x3C {
+                let up_sub = (((upper >> 6) & 0x1F) << 2) | (up_op6 & 3);
+                if up_sub == 0x1F {
+                    has_clip = true;
+                }
+            }
             if (upper & (1 << 31)) != 0 {
                 continue; // I-bit: lower is immediate float
             }
@@ -234,6 +250,7 @@ impl Vu1NativeJit {
         }
         self.code_has_q_ops = has_q;
         self.code_has_p_ops = has_p;
+        self.code_has_clip_ops = has_clip;
         self.code_has_fs_readers = has_fs_reader;
         self.code_has_fm_readers = has_fm_reader;
     }
@@ -283,6 +300,7 @@ impl Vu1NativeJit {
             xtop: vu.xtop as u32,
             xitop: vu.xitop as u32,
             scratch_vf: [0.0; 4],
+            clip_pipe: vu.clip_pipe,
         };
 
         while ctx.stopped == 0 && ctx.executed_insns < max_steps {
@@ -327,6 +345,13 @@ impl Vu1NativeJit {
             ctx.p_val = ctx.p_pending;
             ctx.p_delay = 0;
         }
+        while ctx.clip_pipe != 0 {
+            let stage0 = ctx.clip_pipe & 0xFF;
+            ctx.clip_pipe >>= 8;
+            if (stage0 & 0x80) != 0 {
+                ctx.clip_flags = ((ctx.clip_flags << 6) | (stage0 & 0x3F)) & 0x00FF_FFFF;
+            }
+        }
 
         vu.q = ctx.q_val;
         vu.q_pending = ctx.q_pending;
@@ -336,6 +361,7 @@ impl Vu1NativeJit {
         vu.p_delay = ctx.p_delay as u8;
         vu.i_reg = ctx.i_reg;
         vu.clip_flags = ctx.clip_flags;
+        vu.clip_pipe = ctx.clip_pipe;
         vu.pc = (ctx.next_pc as u16) & code_mask;
         vu.vf[0] = [0.0, 0.0, 0.0, 1.0];
         vu.vi[0] = 0;
@@ -574,6 +600,9 @@ impl Vu1NativeJit {
         if tick_p {
             emit_tick_delay(em, OFF_P_DELAY, OFF_P_PENDING, OFF_P_VAL);
         }
+        if self.code_has_clip_ops {
+            emit_tick_clip_pipe(em);
+        }
 
         let i_bit = (upper & (1 << 31)) != 0;
         let (u_dst, u_mask) = upper_write_vf(upper);
@@ -633,6 +662,9 @@ impl Vu1NativeJit {
         }
         if tick_p {
             emit_tick_delay(em, OFF_P_DELAY, OFF_P_PENDING, OFF_P_VAL);
+        }
+        if self.code_has_clip_ops {
+            emit_tick_clip_pipe(em);
         }
         // Branches never read or write VF registers -> zero VF hazard with Upper!
         self.emit_upper_or_slow(em, upper, needs_mac);
@@ -867,6 +899,25 @@ fn emit_tick_delay(em: &mut X86Emitter, off_delay: i32, off_pending: i32, off_va
     em.store32(Reg64::Rbx, off_val, Reg64::Rax);
     em.patch_here(skip);
     em.patch_here(not_zero);
+}
+
+fn emit_tick_clip_pipe(em: &mut X86Emitter) {
+    em.load32(Reg64::Rax, Reg64::Rbx, OFF_CLIP_PIPE);
+    em.test_rr64(Reg64::Rax, Reg64::Rax);
+    let skip = em.jcc_rel32(Jcc::E);
+    em.mov_rr64(Reg64::Rdx, Reg64::Rax);
+    em.shr_ri32(Reg64::Rax, 8);
+    em.store32(Reg64::Rbx, OFF_CLIP_PIPE, Reg64::Rax);
+    em.test_ri32(Reg64::Rdx, 0x80);
+    let no_commit = em.jcc_rel32(Jcc::E);
+    em.and_ri32(Reg64::Rdx, 0x3F);
+    em.load32(Reg64::Rax, Reg64::Rbx, OFF_CLIP_FLAGS);
+    em.shl_ri32(Reg64::Rax, 6);
+    em.or_rr32(Reg64::Rax, Reg64::Rdx);
+    em.and_ri32(Reg64::Rax, 0x00FF_FFFF);
+    em.store32(Reg64::Rbx, OFF_CLIP_FLAGS, Reg64::Rax);
+    em.patch_here(skip);
+    em.patch_here(no_commit);
 }
 
 fn emit_cond_next_pc(em: &mut X86Emitter, cc: Jcc, target: u16, fallthrough: u16) {
@@ -1318,8 +1369,50 @@ fn emit_vu_upper_native(em: &mut X86Emitter, upper: u32) -> bool {
                     em.mulps_rr(0, 1);
                     emit_store_vf_masked(em, Reg64::R13, 0, 0, dest);
                 }
-                // CLIPw.xyz -> delegate to exact helper (fast & infrequent)
-                0x1F => return false,
+                // CLIPw.xyz -> native SSE2 4-cycle clip_pipe update (bit-exact with VuUnit::exec_upper)
+                0x1F => {
+                    // xmm0 = vf[fs] = (x, y, z, w)
+                    em.movups_load(0, Reg64::R12, fs * 16);
+                    // xmm1 = broadcast(|vf[ft].w|)
+                    em.movups_load(1, Reg64::R12, ft * 16);
+                    em.shufps_rri(1, 1, 0xFF);
+                    emit_const_broadcast(em, 2, 0x7FFF_FFFF);
+                    em.andps_rr(1, 2);
+                    // xmm2 = broadcast(-|vf[ft].w|)
+                    em.movaps_rr(2, 1);
+                    emit_const_broadcast(em, 3, 0x8000_0000);
+                    em.xorps_rr(2, 3);
+                    // eax[0..3] = (s.x > +w, s.y > +w, s.z > +w) via (+w < s)
+                    em.cmpltps_rr(1, 0);
+                    em.movmskps_r32_xmm(Reg64::Rax, 1);
+                    // ecx[0..3] = (s.x < -w, s.y < -w, s.z < -w)
+                    em.cmpltps_rr(0, 2);
+                    em.movmskps_r32_xmm(Reg64::Rcx, 0);
+                    // Pack 6-bit mask: bit0=+x, bit1=-x, bit2=+y, bit3=-y, bit4=+z, bit5=-z
+                    em.mov_rr32(Reg64::Rdx, Reg64::Rax);
+                    em.and_ri32(Reg64::Rdx, 1); // +x -> bit 0
+                    em.mov_rr32(Reg64::R10, Reg64::Rax);
+                    em.and_ri32(Reg64::R10, 2);
+                    em.shl_ri32(Reg64::R10, 1);
+                    em.or_rr32(Reg64::Rdx, Reg64::R10); // +y -> bit 2
+                    em.and_ri32(Reg64::Rax, 4);
+                    em.shl_ri32(Reg64::Rax, 2);
+                    em.or_rr32(Reg64::Rdx, Reg64::Rax); // +z -> bit 4
+                    em.mov_rr32(Reg64::R10, Reg64::Rcx);
+                    em.and_ri32(Reg64::R10, 1);
+                    em.shl_ri32(Reg64::R10, 1);
+                    em.or_rr32(Reg64::Rdx, Reg64::R10); // -x -> bit 1
+                    em.mov_rr32(Reg64::R10, Reg64::Rcx);
+                    em.and_ri32(Reg64::R10, 2);
+                    em.shl_ri32(Reg64::R10, 2);
+                    em.or_rr32(Reg64::Rdx, Reg64::R10); // -y -> bit 3
+                    em.and_ri32(Reg64::Rcx, 4);
+                    em.shl_ri32(Reg64::Rcx, 3);
+                    em.or_rr32(Reg64::Rdx, Reg64::Rcx); // -z -> bit 5
+                    em.or_ri32(Reg64::Rdx, 0x80); // valid stage-3 tag
+                    // Write byte 3 of `ctx.clip_pipe` (`(0x80 | bits) << 24`)
+                    em.store8(Reg64::Rbx, OFF_CLIP_PIPE + 3, Reg64::Rdx);
+                }
                 // ADDAq / MADDAq / ADDAi / MADDAi / SUBAq / MSUBAq / SUBAi / MSUBAi
                 0x20 => {
                     em.movups_load(0, Reg64::R12, fs * 16);

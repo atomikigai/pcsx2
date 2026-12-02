@@ -766,6 +766,10 @@ pub fn decode_machine(machine: &mut Ps2Machine, bytes: &[u8]) -> CoreResult<()> 
         *c = r.u8()?;
     }
     machine.gs.current_uv = (r.f32()?, r.f32()?);
+    machine.gs.current_st = (
+        machine.gs.current_uv.0 * machine.gs.current_q,
+        machine.gs.current_uv.1 * machine.gs.current_q,
+    );
     machine.gs.xy_offset = (r.i32()?, r.i32()?);
     machine.gs.scissor = (r.i32()?, r.i32()?, r.i32()?, r.i32()?);
     machine.gs.test_1 = ps2_gs::Test1State::decode(r.u64()?);

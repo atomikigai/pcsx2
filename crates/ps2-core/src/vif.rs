@@ -207,6 +207,285 @@ impl VifUnit {
         }
     }
 
+    /// High-throughput bulk VIF stream consumer for contiguous 32-bit-aligned DMA buffers.
+    ///
+    /// Returns `(bytes_consumed, hit_path3_unmask)` where `bytes_consumed` is always a multiple
+    /// of 4. Fast-paths common unmasked `MODE=0` unpacks (`V4-32`, `V3-32`, `V2-32`, `V4-16`,
+    /// `V4-8`, `V2-16`, `S-32`) and `DIRECT` GIF Path 2 transfers directly into `vu.data_mem` / `gs`.
+    pub fn push_bytes_slice(
+        &mut self,
+        data: &[u8],
+        vu: &mut VuUnit,
+        mut gs: Option<&mut GsState>,
+    ) -> (usize, bool) {
+        let len = data.len() & !3;
+        let mut pos = 0usize;
+        let dmem_qwords = vu.data_mem().len() >> 4;
+        let dmem_qmask = (dmem_qwords - 1) as u16;
+
+        while pos < len {
+            match &mut self.transfer {
+                VifTransfer::Direct {
+                    qwords_remaining,
+                    word_idx,
+                    ..
+                } if *word_idx == 0 && pos + 16 <= len => {
+                    let count = (*qwords_remaining).min((len - pos) >> 4);
+                    if let Some(gs_ref) = gs.as_deref_mut() {
+                        gs_ref.push_gif_qwords_slice(&data[pos..pos + count * 16]);
+                    }
+                    pos += count * 16;
+                    *qwords_remaining -= count;
+                    if *qwords_remaining == 0 {
+                        self.finish_transfer();
+                    }
+                    continue;
+                }
+                VifTransfer::Unpack {
+                    dest_qword,
+                    format,
+                    usn,
+                    masked,
+                    qwords_remaining,
+                    cycle_written,
+                    byte_len,
+                    ..
+                } if !*masked && *byte_len == 0 && self.mode == 0 => {
+                    let cl = (self.cycle & 0xFF) as u16;
+                    let wl = ((self.cycle >> 8) & 0xFF) as u16;
+                    let skip_active = wl > 0 && wl < cl;
+                    let fmt = *format;
+                    let is_usn = *usn;
+                    let dmem = vu.data_mem_mut();
+
+                    match fmt {
+                        0xC if pos + 16 <= len => {
+                            // V4-32: 16 bytes -> 16 bytes
+                            if !skip_active {
+                                let avail = (*qwords_remaining).min((len - pos) >> 4);
+                                let mut rem = avail;
+                                let mut dq = (*dest_qword) & dmem_qmask;
+                                while rem > 0 {
+                                    let run = rem.min(dmem_qwords - (dq as usize));
+                                    let dst_b = (dq as usize) << 4;
+                                    let bytes = run << 4;
+                                    dmem[dst_b..dst_b + bytes]
+                                        .copy_from_slice(&data[pos..pos + bytes]);
+                                    pos += bytes;
+                                    dq = dq.wrapping_add(run as u16) & dmem_qmask;
+                                    rem -= run;
+                                }
+                                *dest_qword = dest_qword.wrapping_add(avail as u16);
+                                *cycle_written = cycle_written.wrapping_add(avail as u16);
+                                *qwords_remaining -= avail;
+                                self.unpack_qwords += avail as u64;
+                            } else {
+                                let avail = (*qwords_remaining).min((len - pos) >> 4);
+                                let skip = cl - wl;
+                                for _ in 0..avail {
+                                    let dst_b = ((*dest_qword & dmem_qmask) as usize) << 4;
+                                    dmem[dst_b..dst_b + 16].copy_from_slice(&data[pos..pos + 16]);
+                                    pos += 16;
+                                    *dest_qword = dest_qword.wrapping_add(1);
+                                    *cycle_written += 1;
+                                    if *cycle_written >= wl {
+                                        *dest_qword = dest_qword.wrapping_add(skip);
+                                        *cycle_written = 0;
+                                    }
+                                }
+                                *qwords_remaining -= avail;
+                                self.unpack_qwords += avail as u64;
+                            }
+                            if *qwords_remaining == 0 {
+                                self.finish_transfer();
+                            }
+                            continue;
+                        }
+                        0x8 if pos + 12 <= len => {
+                            // V3-32: 12 bytes -> [x, y, z, 0]
+                            let avail = (*qwords_remaining).min((len - pos) / 12);
+                            let skip = if skip_active { cl - wl } else { 0 };
+                            for _ in 0..avail {
+                                let dst_b = ((*dest_qword & dmem_qmask) as usize) << 4;
+                                dmem[dst_b..dst_b + 12].copy_from_slice(&data[pos..pos + 12]);
+                                dmem[dst_b + 12..dst_b + 16].fill(0);
+                                pos += 12;
+                                *dest_qword = dest_qword.wrapping_add(1);
+                                *cycle_written += 1;
+                                if skip_active && *cycle_written >= wl {
+                                    *dest_qword = dest_qword.wrapping_add(skip);
+                                    *cycle_written = 0;
+                                }
+                            }
+                            *qwords_remaining -= avail;
+                            self.unpack_qwords += avail as u64;
+                            if *qwords_remaining == 0 {
+                                self.finish_transfer();
+                            }
+                            continue;
+                        }
+                        0x4 if pos + 8 <= len => {
+                            // V2-32: 8 bytes -> [x, y, 0, 0]
+                            let avail = (*qwords_remaining).min((len - pos) >> 3);
+                            let skip = if skip_active { cl - wl } else { 0 };
+                            for _ in 0..avail {
+                                let dst_b = ((*dest_qword & dmem_qmask) as usize) << 4;
+                                dmem[dst_b..dst_b + 8].copy_from_slice(&data[pos..pos + 8]);
+                                dmem[dst_b + 8..dst_b + 16].fill(0);
+                                pos += 8;
+                                *dest_qword = dest_qword.wrapping_add(1);
+                                *cycle_written += 1;
+                                if skip_active && *cycle_written >= wl {
+                                    *dest_qword = dest_qword.wrapping_add(skip);
+                                    *cycle_written = 0;
+                                }
+                            }
+                            *qwords_remaining -= avail;
+                            self.unpack_qwords += avail as u64;
+                            if *qwords_remaining == 0 {
+                                self.finish_transfer();
+                            }
+                            continue;
+                        }
+                        0xD if pos + 8 <= len => {
+                            // V4-16: 8 bytes -> 4 × 32-bit sign/zero-extended lanes
+                            let avail = (*qwords_remaining).min((len - pos) >> 3);
+                            let skip = if skip_active { cl - wl } else { 0 };
+                            for _ in 0..avail {
+                                let dst_b = ((*dest_qword & dmem_qmask) as usize) << 4;
+                                let mut out = [0u8; 16];
+                                for lane in 0..4 {
+                                    let raw = u16::from_le_bytes([
+                                        data[pos + lane * 2],
+                                        data[pos + lane * 2 + 1],
+                                    ]);
+                                    let ext = if is_usn {
+                                        raw as u32
+                                    } else {
+                                        (raw as i16) as i32 as u32
+                                    };
+                                    out[lane * 4..lane * 4 + 4]
+                                        .copy_from_slice(&ext.to_le_bytes());
+                                }
+                                dmem[dst_b..dst_b + 16].copy_from_slice(&out);
+                                pos += 8;
+                                *dest_qword = dest_qword.wrapping_add(1);
+                                *cycle_written += 1;
+                                if skip_active && *cycle_written >= wl {
+                                    *dest_qword = dest_qword.wrapping_add(skip);
+                                    *cycle_written = 0;
+                                }
+                            }
+                            *qwords_remaining -= avail;
+                            self.unpack_qwords += avail as u64;
+                            if *qwords_remaining == 0 {
+                                self.finish_transfer();
+                            }
+                            continue;
+                        }
+                        0xE => {
+                            // V4-8: 4 bytes -> 4 × 32-bit sign/zero-extended lanes
+                            let avail = (*qwords_remaining).min((len - pos) >> 2);
+                            let skip = if skip_active { cl - wl } else { 0 };
+                            for _ in 0..avail {
+                                let dst_b = ((*dest_qword & dmem_qmask) as usize) << 4;
+                                let mut out = [0u8; 16];
+                                for lane in 0..4 {
+                                    let raw = data[pos + lane];
+                                    let ext = if is_usn {
+                                        raw as u32
+                                    } else {
+                                        (raw as i8) as i32 as u32
+                                    };
+                                    out[lane * 4..lane * 4 + 4]
+                                        .copy_from_slice(&ext.to_le_bytes());
+                                }
+                                dmem[dst_b..dst_b + 16].copy_from_slice(&out);
+                                pos += 4;
+                                *dest_qword = dest_qword.wrapping_add(1);
+                                *cycle_written += 1;
+                                if skip_active && *cycle_written >= wl {
+                                    *dest_qword = dest_qword.wrapping_add(skip);
+                                    *cycle_written = 0;
+                                }
+                            }
+                            *qwords_remaining -= avail;
+                            self.unpack_qwords += avail as u64;
+                            if *qwords_remaining == 0 {
+                                self.finish_transfer();
+                            }
+                            continue;
+                        }
+                        0x5 => {
+                            // V2-16: 4 bytes -> [x, y, 0, 0]
+                            let avail = (*qwords_remaining).min((len - pos) >> 2);
+                            let skip = if skip_active { cl - wl } else { 0 };
+                            for _ in 0..avail {
+                                let dst_b = ((*dest_qword & dmem_qmask) as usize) << 4;
+                                let r0 = u16::from_le_bytes([data[pos], data[pos + 1]]);
+                                let r1 = u16::from_le_bytes([data[pos + 2], data[pos + 3]]);
+                                let e0 = if is_usn { r0 as u32 } else { (r0 as i16) as i32 as u32 };
+                                let e1 = if is_usn { r1 as u32 } else { (r1 as i16) as i32 as u32 };
+                                dmem[dst_b..dst_b + 4].copy_from_slice(&e0.to_le_bytes());
+                                dmem[dst_b + 4..dst_b + 8].copy_from_slice(&e1.to_le_bytes());
+                                dmem[dst_b + 8..dst_b + 16].fill(0);
+                                pos += 4;
+                                *dest_qword = dest_qword.wrapping_add(1);
+                                *cycle_written += 1;
+                                if skip_active && *cycle_written >= wl {
+                                    *dest_qword = dest_qword.wrapping_add(skip);
+                                    *cycle_written = 0;
+                                }
+                            }
+                            *qwords_remaining -= avail;
+                            self.unpack_qwords += avail as u64;
+                            if *qwords_remaining == 0 {
+                                self.finish_transfer();
+                            }
+                            continue;
+                        }
+                        0x0 => {
+                            // S-32: 4 bytes -> [w, w, w, w]
+                            let avail = (*qwords_remaining).min((len - pos) >> 2);
+                            let skip = if skip_active { cl - wl } else { 0 };
+                            for _ in 0..avail {
+                                let dst_b = ((*dest_qword & dmem_qmask) as usize) << 4;
+                                let b = &data[pos..pos + 4];
+                                dmem[dst_b..dst_b + 4].copy_from_slice(b);
+                                dmem[dst_b + 4..dst_b + 8].copy_from_slice(b);
+                                dmem[dst_b + 8..dst_b + 12].copy_from_slice(b);
+                                dmem[dst_b + 12..dst_b + 16].copy_from_slice(b);
+                                pos += 4;
+                                *dest_qword = dest_qword.wrapping_add(1);
+                                *cycle_written += 1;
+                                if skip_active && *cycle_written >= wl {
+                                    *dest_qword = dest_qword.wrapping_add(skip);
+                                    *cycle_written = 0;
+                                }
+                            }
+                            *qwords_remaining -= avail;
+                            self.unpack_qwords += avail as u64;
+                            if *qwords_remaining == 0 {
+                                self.finish_transfer();
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+
+            let word = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            self.push_word(word, vu, gs.as_deref_mut());
+            if self.take_path3_unmask_event() {
+                return (pos, true);
+            }
+        }
+        (pos, false)
+    }
+
     /// Feeds one 32-bit word into the VIF command/data state machine.
     pub fn push_word(&mut self, word: u32, vu: &mut VuUnit, gs: Option<&mut GsState>) {
         match &mut self.transfer {

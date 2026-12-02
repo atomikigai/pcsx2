@@ -44,6 +44,9 @@ pub struct VuUnit {
     pub i_reg: f32,
     pub r_reg: u32,
     pub clip_flags: u32,
+    /// 4-cycle `CLIPw.xyz` hardware pipeline shift register (4 × 8-bit stages: bit 7 = valid,
+    /// bits 0..5 = 6-bit clip flags). Stage 0 commits into `clip_flags` at the start of cycle T+4.
+    pub clip_pipe: u32,
     pub mac_flags: u16,
     pub status_flags: u16,
     /// Latched VIF1 double-buffer base qword (`XTOP`) and vertex count (`XITOP`).
@@ -88,6 +91,7 @@ impl VuUnit {
             i_reg: 0.0,
             r_reg: 0x3F80_0000,
             clip_flags: 0,
+            clip_pipe: 0,
             mac_flags: 0,
             status_flags: 0,
             xtop: 0,
@@ -122,6 +126,7 @@ impl VuUnit {
         self.i_reg = 0.0;
         self.r_reg = 0x3F80_0000;
         self.clip_flags = 0;
+        self.clip_pipe = 0;
         self.mac_flags = 0;
         self.status_flags = 0;
         self.xtop = 0;
@@ -293,6 +298,13 @@ impl VuUnit {
                     self.p = self.p_pending;
                 }
             }
+            if self.clip_pipe != 0 {
+                let stage0 = self.clip_pipe & 0xFF;
+                self.clip_pipe >>= 8;
+                if (stage0 & 0x80) != 0 {
+                    self.clip_flags = ((self.clip_flags << 6) | (stage0 & 0x3F)) & 0x00FF_FFFF;
+                }
+            }
             let mask = (self.code_mem.len() / 8) - 1;
             let off = ((self.pc as usize) & mask) * 8;
             let lower = u32::from_le_bytes([
@@ -368,6 +380,13 @@ impl VuUnit {
         if self.p_delay > 0 {
             self.p = self.p_pending;
             self.p_delay = 0;
+        }
+        while self.clip_pipe != 0 {
+            let stage0 = self.clip_pipe & 0xFF;
+            self.clip_pipe >>= 8;
+            if (stage0 & 0x80) != 0 {
+                self.clip_flags = ((self.clip_flags << 6) | (stage0 & 0x3F)) & 0x00FF_FFFF;
+            }
         }
         self.running = false;
         if let Some(t) = t_run {
@@ -669,38 +688,40 @@ impl VuUnit {
                     // ADDAbc (0x00..=0x03) / SUBAbc (0x04..=0x07)
                     0x00..=0x03 => {
                         let bc = t[(sub & 3) as usize];
-                        self.write_acc_masked(dest, [s[0] + bc, s[1] + bc, s[2] + bc, s[3] + bc]);
+                        let res = [s[0] + bc, s[1] + bc, s[2] + bc, s[3] + bc];
+                        self.write_acc_masked(dest, res);
+                        mac_val = Some(res);
                     }
                     0x04..=0x07 => {
                         let bc = t[(sub & 3) as usize];
-                        self.write_acc_masked(dest, [s[0] - bc, s[1] - bc, s[2] - bc, s[3] - bc]);
+                        let res = [s[0] - bc, s[1] - bc, s[2] - bc, s[3] - bc];
+                        self.write_acc_masked(dest, res);
+                        mac_val = Some(res);
                     }
                     // MADDAbc (0x08..=0x0B) / MSUBAbc (0x0C..=0x0F)
                     0x08..=0x0B => {
                         let bc = t[(sub & 3) as usize];
                         let a = self.acc;
-                        self.write_acc_masked(
-                            dest,
-                            [
-                                a[0] + s[0] * bc,
-                                a[1] + s[1] * bc,
-                                a[2] + s[2] * bc,
-                                a[3] + s[3] * bc,
-                            ],
-                        );
+                        let res = [
+                            a[0] + s[0] * bc,
+                            a[1] + s[1] * bc,
+                            a[2] + s[2] * bc,
+                            a[3] + s[3] * bc,
+                        ];
+                        self.write_acc_masked(dest, res);
+                        mac_val = Some(res);
                     }
                     0x0C..=0x0F => {
                         let bc = t[(sub & 3) as usize];
                         let a = self.acc;
-                        self.write_acc_masked(
-                            dest,
-                            [
-                                a[0] - s[0] * bc,
-                                a[1] - s[1] * bc,
-                                a[2] - s[2] * bc,
-                                a[3] - s[3] * bc,
-                            ],
-                        );
+                        let res = [
+                            a[0] - s[0] * bc,
+                            a[1] - s[1] * bc,
+                            a[2] - s[2] * bc,
+                            a[3] - s[3] * bc,
+                        ];
+                        self.write_acc_masked(dest, res);
+                        mac_val = Some(res);
                     }
                     // ITOF0 / ITOF4 / ITOF12 / ITOF15
                     0x10..=0x13 => {
@@ -743,11 +764,15 @@ impl VuUnit {
                     // MULAbc (0x18..=0x1B) / MULAq (0x1C) / MULAi (0x1E)
                     0x18..=0x1B => {
                         let bc = t[(sub & 3) as usize];
-                        self.write_acc_masked(dest, [s[0] * bc, s[1] * bc, s[2] * bc, s[3] * bc]);
+                        let res = [s[0] * bc, s[1] * bc, s[2] * bc, s[3] * bc];
+                        self.write_acc_masked(dest, res);
+                        mac_val = Some(res);
                     }
                     0x1C => {
                         let q = self.q;
-                        self.write_acc_masked(dest, [s[0] * q, s[1] * q, s[2] * q, s[3] * q]);
+                        let res = [s[0] * q, s[1] * q, s[2] * q, s[3] * q];
+                        self.write_acc_masked(dest, res);
+                        mac_val = Some(res);
                     }
                     // ABS (0x1D)
                     0x1D => self.write_vf_masked(
@@ -757,9 +782,11 @@ impl VuUnit {
                     ),
                     0x1E => {
                         let i = self.i_reg;
-                        self.write_acc_masked(dest, [s[0] * i, s[1] * i, s[2] * i, s[3] * i]);
+                        let res = [s[0] * i, s[1] * i, s[2] * i, s[3] * i];
+                        self.write_acc_masked(dest, res);
+                        mac_val = Some(res);
                     }
-                    // CLIPw.xyz
+                    // CLIPw.xyz (4-cycle pipeline latency in VU micro mode!)
                     0x1F => {
                         let w = t[3].abs();
                         let mut bits = 0u32;
@@ -781,118 +808,129 @@ impl VuUnit {
                         if s[2] < -w {
                             bits |= 1 << 5;
                         }
-                        self.clip_flags = ((self.clip_flags << 6) | bits) & 0x00FF_FFFF;
+                        if self.running {
+                            self.clip_pipe =
+                                (self.clip_pipe & 0x00FF_FFFF) | ((0x80 | bits) << 24);
+                        } else {
+                            self.clip_flags = ((self.clip_flags << 6) | bits) & 0x00FF_FFFF;
+                        }
                     }
                     // ADDAq / MADDAq / ADDAi / MADDAi / SUBAq / MSUBAq / SUBAi / MSUBAi
                     0x20 => {
                         let q = self.q;
-                        self.write_acc_masked(dest, [s[0] + q, s[1] + q, s[2] + q, s[3] + q]);
+                        let res = [s[0] + q, s[1] + q, s[2] + q, s[3] + q];
+                        self.write_acc_masked(dest, res);
+                        mac_val = Some(res);
                     }
                     0x21 => {
                         let q = self.q;
                         let a = self.acc;
-                        self.write_acc_masked(
-                            dest,
-                            [
-                                a[0] + s[0] * q,
-                                a[1] + s[1] * q,
-                                a[2] + s[2] * q,
-                                a[3] + s[3] * q,
-                            ],
-                        );
+                        let res = [
+                            a[0] + s[0] * q,
+                            a[1] + s[1] * q,
+                            a[2] + s[2] * q,
+                            a[3] + s[3] * q,
+                        ];
+                        self.write_acc_masked(dest, res);
+                        mac_val = Some(res);
                     }
                     0x22 => {
                         let i = self.i_reg;
-                        self.write_acc_masked(dest, [s[0] + i, s[1] + i, s[2] + i, s[3] + i]);
+                        let res = [s[0] + i, s[1] + i, s[2] + i, s[3] + i];
+                        self.write_acc_masked(dest, res);
+                        mac_val = Some(res);
                     }
                     0x23 => {
                         let i = self.i_reg;
                         let a = self.acc;
-                        self.write_acc_masked(
-                            dest,
-                            [
-                                a[0] + s[0] * i,
-                                a[1] + s[1] * i,
-                                a[2] + s[2] * i,
-                                a[3] + s[3] * i,
-                            ],
-                        );
+                        let res = [
+                            a[0] + s[0] * i,
+                            a[1] + s[1] * i,
+                            a[2] + s[2] * i,
+                            a[3] + s[3] * i,
+                        ];
+                        self.write_acc_masked(dest, res);
+                        mac_val = Some(res);
                     }
                     0x24 => {
                         let q = self.q;
-                        self.write_acc_masked(dest, [s[0] - q, s[1] - q, s[2] - q, s[3] - q]);
+                        let res = [s[0] - q, s[1] - q, s[2] - q, s[3] - q];
+                        self.write_acc_masked(dest, res);
+                        mac_val = Some(res);
                     }
                     0x25 => {
                         let q = self.q;
                         let a = self.acc;
-                        self.write_acc_masked(
-                            dest,
-                            [
-                                a[0] - s[0] * q,
-                                a[1] - s[1] * q,
-                                a[2] - s[2] * q,
-                                a[3] - s[3] * q,
-                            ],
-                        );
+                        let res = [
+                            a[0] - s[0] * q,
+                            a[1] - s[1] * q,
+                            a[2] - s[2] * q,
+                            a[3] - s[3] * q,
+                        ];
+                        self.write_acc_masked(dest, res);
+                        mac_val = Some(res);
                     }
                     0x26 => {
                         let i = self.i_reg;
-                        self.write_acc_masked(dest, [s[0] - i, s[1] - i, s[2] - i, s[3] - i]);
+                        let res = [s[0] - i, s[1] - i, s[2] - i, s[3] - i];
+                        self.write_acc_masked(dest, res);
+                        mac_val = Some(res);
                     }
                     0x27 => {
                         let i = self.i_reg;
                         let a = self.acc;
-                        self.write_acc_masked(
-                            dest,
-                            [
-                                a[0] - s[0] * i,
-                                a[1] - s[1] * i,
-                                a[2] - s[2] * i,
-                                a[3] - s[3] * i,
-                            ],
-                        );
+                        let res = [
+                            a[0] - s[0] * i,
+                            a[1] - s[1] * i,
+                            a[2] - s[2] * i,
+                            a[3] - s[3] * i,
+                        ];
+                        self.write_acc_masked(dest, res);
+                        mac_val = Some(res);
                     }
                     // ADDA / MADDA / MULA / SUBA / MSUBA / OPMULA
-                    0x28 => self.write_acc_masked(
-                        dest,
-                        [s[0] + t[0], s[1] + t[1], s[2] + t[2], s[3] + t[3]],
-                    ),
+                    0x28 => {
+                        let res = [s[0] + t[0], s[1] + t[1], s[2] + t[2], s[3] + t[3]];
+                        self.write_acc_masked(dest, res);
+                        mac_val = Some(res);
+                    }
                     0x29 => {
                         let a = self.acc;
-                        self.write_acc_masked(
-                            dest,
-                            [
-                                a[0] + s[0] * t[0],
-                                a[1] + s[1] * t[1],
-                                a[2] + s[2] * t[2],
-                                a[3] + s[3] * t[3],
-                            ],
-                        );
+                        let res = [
+                            a[0] + s[0] * t[0],
+                            a[1] + s[1] * t[1],
+                            a[2] + s[2] * t[2],
+                            a[3] + s[3] * t[3],
+                        ];
+                        self.write_acc_masked(dest, res);
+                        mac_val = Some(res);
                     }
-                    0x2A => self.write_acc_masked(
-                        dest,
-                        [s[0] * t[0], s[1] * t[1], s[2] * t[2], s[3] * t[3]],
-                    ),
-                    0x2C => self.write_acc_masked(
-                        dest,
-                        [s[0] - t[0], s[1] - t[1], s[2] - t[2], s[3] - t[3]],
-                    ),
+                    0x2A => {
+                        let res = [s[0] * t[0], s[1] * t[1], s[2] * t[2], s[3] * t[3]];
+                        self.write_acc_masked(dest, res);
+                        mac_val = Some(res);
+                    }
+                    0x2C => {
+                        let res = [s[0] - t[0], s[1] - t[1], s[2] - t[2], s[3] - t[3]];
+                        self.write_acc_masked(dest, res);
+                        mac_val = Some(res);
+                    }
                     0x2D => {
                         let a = self.acc;
-                        self.write_acc_masked(
-                            dest,
-                            [
-                                a[0] - s[0] * t[0],
-                                a[1] - s[1] * t[1],
-                                a[2] - s[2] * t[2],
-                                a[3] - s[3] * t[3],
-                            ],
-                        );
+                        let res = [
+                            a[0] - s[0] * t[0],
+                            a[1] - s[1] * t[1],
+                            a[2] - s[2] * t[2],
+                            a[3] - s[3] * t[3],
+                        ];
+                        self.write_acc_masked(dest, res);
+                        mac_val = Some(res);
                     }
-                    0x2E => self.write_acc_masked(
-                        dest,
-                        [s[1] * t[2], s[2] * t[0], s[0] * t[1], self.acc[3]],
-                    ),
+                    0x2E => {
+                        let res = [s[1] * t[2], s[2] * t[0], s[0] * t[1], self.acc[3]];
+                        self.write_acc_masked(dest, res);
+                        mac_val = Some(res);
+                    }
                     // NOP (0x2F) and others
                     _ => {}
                 }
