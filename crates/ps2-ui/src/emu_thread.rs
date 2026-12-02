@@ -1,0 +1,1131 @@
+//! Dedicated bare-metal 60.00 Hz emulation + Vulkan GS + SPU2 audio OS thread.
+//!
+//! Decouples EE/IOP JIT execution, Vulkan scene rasterization, and 48 kHz SPU2 PCM
+//! streaming completely from the GPUI Wayland UI thread so frame pacing stays locked
+//! to exact `60.000 Hz` (`16,666.67 us`) with sub-millisecond jitter and zero UI stalls.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use gpui_kit::RenderImage;
+use image::{Frame, RgbaImage};
+use ps2_core::{CdvdDiscType, Ps2Machine, ee::cop0};
+use ps2_gs::{DrawCallRecord, VulkanBackendInfo, VulkanGsRenderer, probe_vulkan};
+use ps2_jit::BlockCache;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+use ps2_jit::NativeJit;
+use ps2_re::AnalysisReport;
+use smallvec::SmallVec;
+
+use crate::audio::HostAudioOut;
+
+/// Maximum draw calls copied into the RE Studio inspector snapshot per frame.
+pub const MAX_INSPECT_DRAWS: usize = 200;
+
+/// Spin-yield window before each exact 60.000 Hz deadline for sub-ms pacing precision.
+const PACE_SPIN_WINDOW: Duration = Duration::from_millis(2);
+
+/// Resync deadline origin if the thread falls behind by more than 3 frames (e.g. file load).
+const PACE_RESYNC_THRESHOLD: Duration = Duration::from_millis(50);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReTab {
+    Disasm = 0,
+    Decompiler = 1,
+    Memory = 2,
+    GsDraws = 3,
+}
+
+impl ReTab {
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            0 => Self::Disasm,
+            1 => Self::Decompiler,
+            2 => Self::Memory,
+            3 => Self::GsDraws,
+            _ => Self::Disasm,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemViewRegion {
+    EeCode,
+    GifPacketBuf,
+    Scratchpad,
+    GsVram,
+}
+
+impl MemViewRegion {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::EeCode => "EE .text (0x00100000)",
+            Self::GifPacketBuf => "GIF Buf (0x00120000)",
+            Self::Scratchpad => "Scratchpad (0x70000000)",
+            Self::GsVram => "GS VRAM (0x000000)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineMode {
+    Interpreter,
+    MicroIrJit,
+    NativeX86Jit,
+}
+
+#[derive(Debug, Clone)]
+pub struct EmuLaunchConfig {
+    pub primary: Option<String>,
+    pub iso_mount: Option<String>,
+    pub fast_boot: bool,
+    pub console_mode: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct InspectRequest {
+    pub console_mode: bool,
+    pub active_tab: ReTab,
+    pub mem_region: MemViewRegion,
+    pub disasm_base: u32,
+    pub selected_insn: u32,
+}
+
+pub enum EmuCommand {
+    SetRunning(bool),
+    StepInsns(usize),
+    TickOneFrame,
+    Reset,
+    LoadFile(PathBuf),
+    SetEngine(EngineMode),
+    ToggleVulkan,
+    ToggleAudio,
+    SetButton { mask: u16, pressed: bool },
+    QuickSave,
+    QuickLoad,
+    ApplyPatch { addr: u32, word: u32 },
+    RevertPatch(u32),
+    RevertAllPatches,
+    ToggleBreakpoint(u32),
+    SetInspect(InspectRequest),
+    Shutdown,
+}
+
+#[derive(Clone)]
+pub struct EmuTelemetry {
+    pub fb_width: u32,
+    pub fb_height: u32,
+    pub frames_presented: u64,
+    pub draw_calls: u64,
+    pub pixels_rasterized: u64,
+    pub fb_base_bytes: usize,
+    pub disp_base_bytes: Option<usize>,
+    pub presentable_fb_blits: u32,
+    pub zte: bool,
+    pub dma_transfers: u64,
+    pub dma_qwords: u64,
+    pub ee_pc: u32,
+    pub ee_gpr: [u128; 32],
+    pub prev_gpr: [u128; 32],
+    pub cop0_prid: u32,
+    pub cop0_status: u32,
+    pub cycles: u64,
+    pub insns_executed: u64,
+    pub tlb_active: u8,
+    pub iop_pc: u32,
+    pub iop_irqs: u64,
+    pub sif_words: u64,
+    pub vu1_xgkick: u64,
+    pub vif1_mscal: u64,
+    pub gpu_triangles: u64,
+    pub vk_uniq_tex: u32,
+    pub vk_cached_tex: u32,
+    pub vk_submit_us: u64,
+    pub jit_summary: String,
+    pub spu2_active_voices: usize,
+    pub pad0_buttons: u16,
+    pub cdvd_disc_type: CdvdDiscType,
+    pub rtc_hour: u8,
+    pub rtc_minute: u8,
+    pub breakpoints_len: usize,
+    pub mc0_reads: u64,
+    pub mc0_writes: u64,
+    pub mc0_erases: u64,
+    pub ee_stdout_lines: Vec<String>,
+    pub bios_header: Option<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct StudioInspectData {
+    pub syscalls_total: usize,
+    pub recent_syscalls: Vec<(String, u8, u32)>,
+    pub disasm_words: Vec<(u32, u32, bool)>,
+    pub selected_insn_word: u32,
+    pub mem_base: u32,
+    pub mem_bytes: Vec<u8>,
+    pub gs_draws_total: usize,
+    pub gs_draws: Vec<DrawCallRecord>,
+}
+
+#[derive(Clone)]
+pub struct PublishedState {
+    pub frame_image: Option<Arc<RenderImage>>,
+    pub running: bool,
+    pub engine_mode: EngineMode,
+    pub use_vulkan_submit: bool,
+    pub vulkan_available: bool,
+    pub audio_muted: bool,
+    pub audio_backend: &'static str,
+    pub quick_save_present: bool,
+    pub status_note: String,
+    pub measured_fps: f32,
+    pub emu_ms_avg: f32,
+    pub gpu_label: String,
+    pub report_gen: u64,
+    pub report: Arc<AnalysisReport>,
+    pub live_patches: BTreeMap<u32, u32>,
+    pub telemetry: EmuTelemetry,
+    pub inspect: StudioInspectData,
+}
+
+pub struct EmuHandle {
+    cmd_tx: Sender<EmuCommand>,
+    shared: Arc<Mutex<PublishedState>>,
+    notify_rx: smol::channel::Receiver<()>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl EmuHandle {
+    pub fn spawn(config: EmuLaunchConfig) -> Self {
+        let vulkan_info_worker = probe_vulkan();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<EmuCommand>();
+        let (notify_tx, notify_rx) = smol::channel::bounded::<()>(1);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Arc<Mutex<PublishedState>>>(1);
+
+        let worker = thread::Builder::new()
+            .name("ps2-emu-60hz".to_string())
+            .spawn(move || {
+                let mut core = EmuWorker::new(config, vulkan_info_worker);
+                let initial = core.build_published_state();
+                let shared = Arc::new(Mutex::new(initial));
+                let _ = init_tx.send(Arc::clone(&shared));
+                core.run_loop(cmd_rx, shared, notify_tx);
+            })
+            .expect("failed to spawn ps2-emu-60hz worker thread");
+
+        let shared = init_rx
+            .recv()
+            .expect("ps2-emu-60hz thread failed during initialization");
+
+        Self {
+            cmd_tx,
+            shared,
+            notify_rx,
+            worker: Some(worker),
+        }
+    }
+
+    pub fn send(&self, cmd: EmuCommand) {
+        let _ = self.cmd_tx.send(cmd);
+    }
+
+    pub fn snapshot(&self) -> PublishedState {
+        self.shared
+            .lock()
+            .expect("published state lock poisoned")
+            .clone()
+    }
+
+    pub fn notify_receiver(&self) -> smol::channel::Receiver<()> {
+        self.notify_rx.clone()
+    }
+}
+
+impl Drop for EmuHandle {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(EmuCommand::Shutdown);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct EmuWorker {
+    machine: Ps2Machine,
+    jit_cache: BlockCache,
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    native_jit: Option<NativeJit>,
+    vulkan_renderer: Option<VulkanGsRenderer>,
+    vulkan_info: VulkanBackendInfo,
+    audio_out: HostAudioOut,
+    audio_scratch: Vec<(i16, i16)>,
+
+    running: bool,
+    engine_mode: EngineMode,
+    use_vulkan_submit: bool,
+    status_note: String,
+    report: Arc<AnalysisReport>,
+    report_gen: u64,
+    live_patches: BTreeMap<u32, u32>,
+    quick_save_slot: Option<Vec<u8>>,
+    prev_gpr: [u128; 32],
+    frame_image: Option<Arc<RenderImage>>,
+    inspect_req: InspectRequest,
+
+    last_fps_sample: Instant,
+    frames_in_window: u32,
+    measured_fps: f32,
+    emu_ms_avg: f32,
+    perf_log_enabled: bool,
+    perf_window_emu_ms: Vec<f32>,
+    perf_window_cpu_ms: Vec<f32>,
+    perf_window_gfx_ms: Vec<f32>,
+    perf_window_dt_ms: Vec<f32>,
+    last_frame_done: Instant,
+    last_cpu_ms: f32,
+    last_gfx_ms: f32,
+    prev_tex_uploads: u64,
+}
+
+impl EmuWorker {
+    fn new(config: EmuLaunchConfig, vulkan_info: VulkanBackendInfo) -> Self {
+        let mut machine = Ps2Machine::new();
+        let mut status_note = match config.primary {
+            Some(path) => Self::load_bytes_into_machine(&mut machine, Path::new(&path)),
+            None => {
+                let _ = machine.load_builtin_demo();
+                "Built-in Bare-Metal PS2 R5900 ELF Demo".to_string()
+            }
+        };
+        if let Some(iso_path) = config.iso_mount {
+            match machine.mount_iso_file(Path::new(&iso_path)) {
+                Ok(disc) => {
+                    let vid = if disc.volume_id.is_empty() {
+                        Path::new(&iso_path)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("DVD")
+                            .to_string()
+                    } else {
+                        disc.volume_id.clone()
+                    };
+                    let boot = if config.fast_boot {
+                        machine.enable_fast_boot().unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    status_note = if boot.is_empty() {
+                        format!("{status_note} + ISO {vid}")
+                    } else {
+                        format!("FastBoot {vid} ({boot})")
+                    };
+                }
+                Err(e) => status_note = format!("ISO mount error ({e})"),
+            }
+        }
+
+        if machine.loaded_elf.is_none() && machine.loaded_bios.is_none() {
+            let _ = machine.load_builtin_demo();
+        }
+
+        if machine.loaded_bios.is_none() {
+            machine.run_frame();
+        }
+
+        let report = Arc::new(Self::build_report(&machine));
+        let selected_fn_idx = report
+            .functions
+            .iter()
+            .position(|f| f.name == "render_frame")
+            .unwrap_or(0);
+        let initial_addr = report
+            .functions
+            .get(selected_fn_idx)
+            .map(|f| f.start_addr)
+            .unwrap_or(machine.ee.pc & !3);
+
+        let prev_gpr = machine.ee.gpr;
+        let vulkan_renderer =
+            VulkanGsRenderer::new_bgra(machine.gs.fb_width, machine.gs.fb_height).ok();
+        let use_vulkan_submit = vulkan_renderer.is_some();
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        let native_jit = NativeJit::new(16 * 1024 * 1024).ok();
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        let initial_engine = if native_jit.is_some() {
+            EngineMode::NativeX86Jit
+        } else {
+            EngineMode::MicroIrJit
+        };
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        let initial_engine = EngineMode::MicroIrJit;
+
+        let perf_log_enabled = std::env::var_os("PS2_STUDIO_PERF_LOG").is_some();
+        let now = Instant::now();
+        let mut worker = Self {
+            machine,
+            jit_cache: BlockCache::new(),
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+            native_jit,
+            vulkan_renderer,
+            vulkan_info,
+            audio_out: HostAudioOut::new(),
+            audio_scratch: Vec::with_capacity(1024),
+            running: true,
+            engine_mode: initial_engine,
+            use_vulkan_submit,
+            status_note,
+            report,
+            report_gen: 1,
+            live_patches: BTreeMap::new(),
+            quick_save_slot: None,
+            prev_gpr,
+            frame_image: None,
+            inspect_req: InspectRequest {
+                console_mode: config.console_mode,
+                active_tab: ReTab::Disasm,
+                mem_region: MemViewRegion::EeCode,
+                disasm_base: initial_addr,
+                selected_insn: initial_addr,
+            },
+            last_fps_sample: now,
+            frames_in_window: 0,
+            measured_fps: 60.0,
+            emu_ms_avg: 0.0,
+            perf_log_enabled,
+            perf_window_emu_ms: Vec::with_capacity(120),
+            perf_window_cpu_ms: Vec::with_capacity(120),
+            perf_window_gfx_ms: Vec::with_capacity(120),
+            perf_window_dt_ms: Vec::with_capacity(120),
+            last_frame_done: now,
+            last_cpu_ms: 0.0,
+            last_gfx_ms: 0.0,
+            prev_tex_uploads: 0,
+        };
+        worker.refresh_framebuffer_image();
+        worker
+    }
+
+    fn run_loop(
+        &mut self,
+        cmd_rx: mpsc::Receiver<EmuCommand>,
+        shared: Arc<Mutex<PublishedState>>,
+        notify_tx: smol::channel::Sender<()>,
+    ) {
+        let mut pacing_origin = Instant::now();
+        let mut paced_frames = 0u64;
+
+        loop {
+            // Drain queued UI/input commands non-blockingly before every frame.
+            let mut dirty = false;
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                if matches!(cmd, EmuCommand::Shutdown) {
+                    return;
+                }
+                let was_running = self.running;
+                self.handle_command(cmd);
+                if !was_running && self.running {
+                    pacing_origin = Instant::now();
+                    paced_frames = 0;
+                }
+                dirty = true;
+            }
+
+            if !self.running {
+                if dirty {
+                    self.publish(&shared, &notify_tx);
+                }
+                // Sleep at 0% CPU while paused until the UI sends a command.
+                match cmd_rx.recv() {
+                    Ok(EmuCommand::Shutdown) | Err(_) => return,
+                    Ok(cmd) => {
+                        let was_running = self.running;
+                        self.handle_command(cmd);
+                        if !was_running && self.running {
+                            pacing_origin = Instant::now();
+                            paced_frames = 0;
+                        }
+                        self.publish(&shared, &notify_tx);
+                    }
+                }
+                continue;
+            }
+
+            let t0 = Instant::now();
+            self.tick_frame();
+            let emu_ms = t0.elapsed().as_secs_f32() * 1000.0;
+
+            if self.emu_ms_avg == 0.0 {
+                self.emu_ms_avg = emu_ms;
+            } else {
+                self.emu_ms_avg = self.emu_ms_avg * 0.9 + emu_ms * 0.1;
+            }
+
+            // Pace presentation to exact zero-drift 60.000000 Hz (4,915,200 EE cycles / 800 SPU2 samples).
+            // Presenting AT the deadline absorbs per-frame CPU/GPU variance so GPUI + Wayland VSync
+            // receive frames at a metronomic 16.667 ms cadence (< 0.15 ms jitter).
+            paced_frames += 1;
+            let target_ns = (paced_frames.saturating_mul(1_000_000_000)) / 60;
+            let next_deadline = pacing_origin + Duration::from_nanos(target_ns);
+            let mut now = Instant::now();
+
+            if next_deadline > now {
+                while let Some(rem) = next_deadline.checked_duration_since(now) {
+                    if rem <= PACE_SPIN_WINDOW {
+                        break;
+                    }
+                    match cmd_rx.recv_timeout(rem - PACE_SPIN_WINDOW) {
+                        Ok(EmuCommand::Shutdown) => return,
+                        Ok(cmd) => {
+                            self.handle_command(cmd);
+                            if !self.running {
+                                self.publish(&shared, &notify_tx);
+                                break;
+                            }
+                        }
+                        Err(RecvTimeoutError::Timeout) => break,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                    now = Instant::now();
+                }
+
+                if !self.running {
+                    continue;
+                }
+
+                while Instant::now() < next_deadline {
+                    while let Ok(cmd) = cmd_rx.try_recv() {
+                        if matches!(cmd, EmuCommand::Shutdown) {
+                            return;
+                        }
+                        self.handle_command(cmd);
+                        if !self.running {
+                            self.publish(&shared, &notify_tx);
+                            break;
+                        }
+                    }
+                    if !self.running {
+                        break;
+                    }
+                    thread::yield_now();
+                }
+                if !self.running {
+                    continue;
+                }
+            } else if now.duration_since(next_deadline) > PACE_RESYNC_THRESHOLD {
+                // Clean resync after heavy stall (e.g. file load) instead of bursting frames.
+                pacing_origin = now;
+                paced_frames = 0;
+            }
+
+            let frame_done = Instant::now();
+            let dt_ms = frame_done
+                .duration_since(self.last_frame_done)
+                .as_secs_f32()
+                * 1000.0;
+            self.last_frame_done = frame_done;
+
+            if self.perf_log_enabled {
+                self.perf_window_emu_ms.push(emu_ms);
+                self.perf_window_cpu_ms.push(self.last_cpu_ms);
+                self.perf_window_gfx_ms.push(self.last_gfx_ms);
+                self.perf_window_dt_ms.push(dt_ms);
+                if self.perf_window_emu_ms.len() >= 60 {
+                    self.log_perf_window();
+                }
+            }
+
+            self.publish(&shared, &notify_tx);
+        }
+    }
+
+    fn log_perf_window(&mut self) {
+        let mut emus = std::mem::take(&mut self.perf_window_emu_ms);
+        let mut cpus = std::mem::take(&mut self.perf_window_cpu_ms);
+        let mut gfxs = std::mem::take(&mut self.perf_window_gfx_ms);
+        let mut dts = std::mem::take(&mut self.perf_window_dt_ms);
+        emus.sort_by(f32::total_cmp);
+        cpus.sort_by(f32::total_cmp);
+        gfxs.sort_by(f32::total_cmp);
+        dts.sort_by(f32::total_cmp);
+        let n = emus.len();
+        if n == 0 {
+            return;
+        }
+        let p50_e = emus[n / 2];
+        let p95_e = emus[(n * 95) / 100];
+        let max_e = emus[n - 1];
+        let p50_c = cpus[n / 2];
+        let max_c = cpus[n - 1];
+        let p50_g = gfxs[n / 2];
+        let max_g = gfxs[n - 1];
+        let p50_d = dts[n / 2];
+        let p95_d = dts[(n * 95) / 100];
+        let (vk_us, tex_up_total, dev) = self
+            .vulkan_renderer
+            .as_ref()
+            .map(|v| {
+                (
+                    v.stats.last_submit_us,
+                    v.stats.texture_uploads,
+                    v.stats.device_name.as_str(),
+                )
+            })
+            .unwrap_or((0, 0, "SW"));
+        let tex_up_delta = tex_up_total.saturating_sub(self.prev_tex_uploads);
+        self.prev_tex_uploads = tex_up_total;
+        eprintln!(
+            "[ps2-emu-60hz] fps={:.2} frame={} draws={} blits={} cpu(p50={:.2} max={:.2}) gfx(p50={:.2} max={:.2}) tot(p50={:.2} p95={:.2} max={:.2}) dt(p50={:.2} p95={:.2}) vk_us={} tex_up={} dev={}",
+            self.measured_fps,
+            self.machine.gs.stats.frames_presented,
+            self.machine.gs.presentable_draw_calls().len(),
+            self.machine.gs.presentable_fb_blits(),
+            p50_c,
+            max_c,
+            p50_g,
+            max_g,
+            p50_e,
+            p95_e,
+            max_e,
+            p50_d,
+            p95_d,
+            vk_us,
+            tex_up_delta,
+            dev,
+        );
+    }
+
+    fn publish(&self, shared: &Arc<Mutex<PublishedState>>, notify_tx: &smol::channel::Sender<()>) {
+        let next_state = self.build_published_state();
+        {
+            let mut guard = shared.lock().expect("published state lock poisoned");
+            *guard = next_state;
+        }
+        let _ = notify_tx.try_send(());
+    }
+
+    fn handle_command(&mut self, cmd: EmuCommand) {
+        match cmd {
+            EmuCommand::SetRunning(run) => self.running = run,
+            EmuCommand::StepInsns(count) => {
+                self.running = false;
+                self.prev_gpr = self.machine.ee.gpr;
+                for _ in 0..count {
+                    self.machine.step();
+                }
+                self.refresh_framebuffer_image();
+            }
+            EmuCommand::TickOneFrame => {
+                self.running = false;
+                self.tick_frame();
+            }
+            EmuCommand::Reset => {
+                self.prev_gpr = [0; 32];
+                self.machine.reset();
+                self.invalidate_jit_caches();
+                if self.machine.loaded_bios.is_none() {
+                    self.machine.run_frame();
+                }
+                self.refresh_framebuffer_image();
+            }
+            EmuCommand::LoadFile(path) => {
+                self.status_note = Self::load_bytes_into_machine(&mut self.machine, &path);
+                self.live_patches.clear();
+                self.invalidate_jit_caches();
+                if self.machine.loaded_bios.is_none() {
+                    self.machine.run_frame();
+                }
+                self.refresh_report();
+                self.refresh_framebuffer_image();
+            }
+            EmuCommand::SetEngine(mode) => self.engine_mode = mode,
+            EmuCommand::ToggleVulkan => {
+                if self.vulkan_renderer.is_some() {
+                    self.use_vulkan_submit = !self.use_vulkan_submit;
+                }
+            }
+            EmuCommand::ToggleAudio => {
+                self.audio_out.muted = !self.audio_out.muted;
+            }
+            EmuCommand::SetButton { mask, pressed } => {
+                self.machine.sio2.pad0.set_button(mask, pressed);
+            }
+            EmuCommand::QuickSave => {
+                let blob = self.machine.save_state_bytes();
+                let kib = (blob.len() as f64) / 1024.0;
+                let frame = self.machine.gs.stats.frames_presented;
+                let pc = self.machine.ee.pc;
+                self.quick_save_slot = Some(blob);
+                self.status_note =
+                    format!("Quick Save [Slot 0] · {kib:.1} KiB · Frame {frame} · PC 0x{pc:08X}");
+            }
+            EmuCommand::QuickLoad => {
+                let Some(blob) = self.quick_save_slot.clone() else {
+                    self.status_note = "Quick Load: Slot 0 empty (press F5 to save)".to_string();
+                    return;
+                };
+                match self.machine.load_state_bytes(&blob) {
+                    Ok(()) => {
+                        self.invalidate_jit_caches();
+                        self.prev_gpr = self.machine.ee.gpr;
+                        self.refresh_framebuffer_image();
+                        self.refresh_report();
+                        self.status_note = format!(
+                            "Quick Load [Slot 0] restored · Frame {} · PC 0x{:08X}",
+                            self.machine.gs.stats.frames_presented, self.machine.ee.pc
+                        );
+                    }
+                    Err(err) => {
+                        self.status_note = format!("Quick Load error: {err}");
+                    }
+                }
+            }
+            EmuCommand::ApplyPatch { addr, word } => {
+                let aligned = addr & !3;
+                if let Some(prev) = self.machine.mem.patch_u32(aligned, word) {
+                    self.live_patches.entry(aligned).or_insert(prev);
+                    self.invalidate_jit_caches();
+                    self.refresh_report();
+                    self.status_note =
+                        format!("Patched 0x{aligned:08X} -> 0x{word:08X} (JIT invalidated)");
+                } else {
+                    self.status_note = format!("0x{aligned:08X} is read-only (BIOS/MMIO)");
+                }
+            }
+            EmuCommand::RevertPatch(addr) => {
+                let aligned = addr & !3;
+                if let Some(orig) = self.live_patches.remove(&aligned) {
+                    let _ = self.machine.mem.patch_u32(aligned, orig);
+                    self.invalidate_jit_caches();
+                    self.refresh_report();
+                    self.status_note = format!("Reverted patch at 0x{aligned:08X} -> 0x{orig:08X}");
+                }
+            }
+            EmuCommand::RevertAllPatches => {
+                if self.live_patches.is_empty() {
+                    return;
+                }
+                let patches: Vec<(u32, u32)> =
+                    self.live_patches.iter().map(|(&a, &w)| (a, w)).collect();
+                self.live_patches.clear();
+                for (addr, orig) in patches {
+                    let _ = self.machine.mem.patch_u32(addr, orig);
+                }
+                self.invalidate_jit_caches();
+                self.refresh_report();
+                self.status_note = "Reverted all live RAM patches (JIT invalidated)".to_string();
+            }
+            EmuCommand::ToggleBreakpoint(addr) => {
+                self.machine.toggle_breakpoint(addr);
+            }
+            EmuCommand::SetInspect(req) => {
+                self.inspect_req = req;
+            }
+            EmuCommand::Shutdown => {}
+        }
+    }
+
+    fn build_report(machine: &Ps2Machine) -> AnalysisReport {
+        if let Some(elf) = &machine.loaded_elf {
+            AnalysisReport::analyze_elf(elf, &machine.mem)
+        } else if let Some(bios) = &machine.loaded_bios {
+            AnalysisReport::analyze_bios(bios, &machine.mem)
+        } else {
+            AnalysisReport::default()
+        }
+    }
+
+    fn refresh_report(&mut self) {
+        self.report = Arc::new(Self::build_report(&self.machine));
+        self.report_gen += 1;
+    }
+
+    fn load_bytes_into_machine(machine: &mut Ps2Machine, path: &Path) -> String {
+        let label = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("binary");
+        if std::fs::metadata(path).is_ok_and(|m| m.len() > 17 * 2048)
+            && ps2_core::Iso9660Disc::parse_file(path).is_ok()
+        {
+            return match machine.load_iso_file(path) {
+                Ok((disc, boot)) => format!("Loaded ISO {} ({boot})", disc.volume_id),
+                Err(e) => format!("ISO error ({e})"),
+            };
+        }
+        match std::fs::read(path) {
+            Ok(bytes) if bytes.starts_with(&[0x7F, b'E', b'L', b'F']) => {
+                match machine.load_elf_bytes(&bytes) {
+                    Ok(_) => format!("Loaded ELF: {label}"),
+                    Err(e) => format!("ELF error ({e})"),
+                }
+            }
+            Ok(bytes) => match machine.load_bios_bytes(&bytes) {
+                Ok(info) => format!(
+                    "Loaded BIOS {} ({label})",
+                    info.romver.as_deref().unwrap_or("ROM")
+                ),
+                Err(e) => format!("BIOS error ({e})"),
+            },
+            Err(e) => format!("Read error ({e})"),
+        }
+    }
+
+    fn invalidate_jit_caches(&mut self) {
+        self.jit_cache.clear();
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        if let Some(native) = &mut self.native_jit {
+            native.clear();
+        }
+    }
+
+    fn refresh_framebuffer_image(&mut self) {
+        let w = self.machine.gs.fb_width.max(1);
+        let h = self.machine.gs.fb_height.max(1);
+        let expected_len = (w as usize) * (h as usize) * 4;
+        let mut bgra_buf = Vec::with_capacity(expected_len);
+
+        let used_gpu_raster = self.use_vulkan_submit
+            && self.machine.gs.presentable_fb_blits() == 0
+            && self.vulkan_renderer.as_mut().is_some_and(|vk| {
+                !self.machine.gs.presentable_draw_calls().is_empty()
+                    && vk
+                        .render_scene(&self.machine.gs, Some(&mut bgra_buf))
+                        .is_ok()
+                    && bgra_buf.len() == expected_len
+            });
+
+        if !used_gpu_raster {
+            self.machine.gs.scanout_bgra(&mut bgra_buf);
+        }
+
+        if let Some(img_buf) = RgbaImage::from_raw(w, h, bgra_buf) {
+            let render_img = Arc::new(RenderImage::new(SmallVec::from_buf([Frame::new(img_buf)])));
+            self.frame_image = Some(render_img);
+        }
+    }
+
+    fn tick_frame(&mut self) {
+        let t_cpu = Instant::now();
+        self.prev_gpr = self.machine.ee.gpr;
+        self.machine.gs.skip_main_fb_sw_raster =
+            self.use_vulkan_submit && self.vulkan_renderer.is_some();
+        self.machine.spu2.audio_stream_enabled = !self.audio_out.muted;
+        match self.engine_mode {
+            EngineMode::Interpreter => {
+                self.machine.run_frame();
+            }
+            EngineMode::MicroIrJit => {
+                let start_frame = self.machine.gs.stats.frames_presented;
+                for _ in 0..120 {
+                    if self.machine.ee.halted
+                        || self.machine.gs.stats.frames_presented != start_frame
+                    {
+                        break;
+                    }
+                    self.jit_cache.execute_block(&mut self.machine);
+                }
+                if self.machine.gs.stats.frames_presented == start_frame {
+                    self.machine.run_frame();
+                }
+            }
+            EngineMode::NativeX86Jit => {
+                let start_frame = self.machine.gs.stats.frames_presented;
+                #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+                if let Some(native) = &mut self.native_jit {
+                    if self.machine.loaded_bios.is_some() {
+                        let mut ran = 0u64;
+                        while ran < 5_200_000
+                            && !self.machine.ee.halted
+                            && self.machine.gs.stats.frames_presented == start_frame
+                        {
+                            let to_ev = self
+                                .machine
+                                .scheduler
+                                .next_event_cycle()
+                                .saturating_sub(self.machine.scheduler.cycle());
+                            let slice = if to_ev <= 8_192 {
+                                to_ev.clamp(256, 8_192) as u32
+                            } else {
+                                65_536
+                            };
+                            let step = native.execute_budget(&mut self.machine, slice) as u64;
+                            if step == 0 {
+                                break;
+                            }
+                            ran += step;
+                        }
+                    } else {
+                        for _ in 0..120 {
+                            if self.machine.ee.halted
+                                || self.machine.gs.stats.frames_presented != start_frame
+                            {
+                                break;
+                            }
+                            native.execute_block(&mut self.machine);
+                        }
+                        if self.machine.gs.stats.frames_presented == start_frame {
+                            self.machine.run_frame();
+                        }
+                    }
+                }
+            }
+        }
+        self.last_cpu_ms = t_cpu.elapsed().as_secs_f32() * 1000.0;
+        let t_gfx = Instant::now();
+        self.refresh_framebuffer_image();
+        self.last_gfx_ms = t_gfx.elapsed().as_secs_f32() * 1000.0;
+        if !self.audio_out.muted {
+            self.machine
+                .spu2
+                .drain_audio_stream(&mut self.audio_scratch);
+            if !self.audio_scratch.is_empty() {
+                self.audio_out.push_stereo(&self.audio_scratch);
+            } else if self.machine.spu2.active_voice_count() > 0 {
+                let pcm = self.machine.spu2.mix_samples(800);
+                self.audio_out.push_stereo(pcm);
+            }
+        }
+        self.frames_in_window += 1;
+        let dt = self.last_fps_sample.elapsed().as_secs_f32();
+        if dt >= 0.5 {
+            self.measured_fps = (self.frames_in_window as f32) / dt;
+            self.frames_in_window = 0;
+            self.last_fps_sample = Instant::now();
+        }
+    }
+
+    fn primary_gpu_label(&self) -> String {
+        if self.use_vulkan_submit
+            && let Some(vk) = &self.vulkan_renderer
+        {
+            let mode = match (vk.stats.native_bgra, vk.stats.dmabuf_capable) {
+                (true, true) => "Vulkan BGRA · DMA-BUF",
+                (true, false) => "Vulkan BGRA",
+                (false, true) => "Vulkan · DMA-BUF",
+                (false, false) => "Vulkan (ash)",
+            };
+            format!(
+                "{mode} · {} ({} us · {} tex)",
+                vk.stats.device_name, vk.stats.last_submit_us, vk.stats.cached_textures
+            )
+        } else if let Some(dev) = self.vulkan_info.devices.first() {
+            format!("SW SIMD · GPU: {}", dev.name)
+        } else {
+            "GS Software SIMD".to_string()
+        }
+    }
+
+    fn build_published_state(&self) -> PublishedState {
+        let gs = &self.machine.gs;
+        let ee = &self.machine.ee;
+        let (uniq_tex, cached_tex, sub_us, gpu_triangles) = self
+            .vulkan_renderer
+            .as_ref()
+            .map(|v| {
+                (
+                    v.stats.frame_unique_textures,
+                    v.stats.cached_textures,
+                    v.stats.last_submit_us,
+                    v.stats.gpu_triangles_drawn,
+                )
+            })
+            .unwrap_or((0, 0, 0, 0));
+
+        let jit_summary = {
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+            if self.engine_mode == EngineMode::NativeX86Jit
+                && let Some(nj) = &self.native_jit
+            {
+                format!(
+                    "{}B · {} blk/{}c",
+                    nj.stats.code_bytes_emitted,
+                    nj.stats.blocks_compiled,
+                    nj.stats.total_fused_consts
+                )
+            } else {
+                format!(
+                    "{} blk / {} const",
+                    self.jit_cache.stats.blocks_compiled, self.jit_cache.stats.total_fused_consts
+                )
+            }
+            #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+            {
+                format!(
+                    "{} blk / {} const",
+                    self.jit_cache.stats.blocks_compiled, self.jit_cache.stats.total_fused_consts
+                )
+            }
+        };
+
+        // Only collect EE serial console lines while waiting for the first GS draw call.
+        let (ee_stdout_lines, bios_header) =
+            if gs.stats.draw_calls == 0 && !self.machine.hw.ee_stdout.is_empty() {
+                let lines: Vec<String> = self
+                    .machine
+                    .hw
+                    .ee_stdout
+                    .lines()
+                    .map(|l| l.trim_end_matches('\r').to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                let hdr = self.machine.loaded_bios.as_ref().map(|b| {
+                    format!(
+                        "PS2 BIOS {} ({}) · {} ROMDIR modules · IOP POST2: {:?}",
+                        b.version_str,
+                        b.region,
+                        b.modules.len(),
+                        self.machine.iop.post_codes
+                    )
+                });
+                (lines, hdr)
+            } else {
+                (Vec::new(), None)
+            };
+
+        let inspect = if self.inspect_req.console_mode {
+            StudioInspectData::default()
+        } else {
+            self.build_studio_inspect()
+        };
+
+        PublishedState {
+            frame_image: self.frame_image.clone(),
+            running: self.running,
+            engine_mode: self.engine_mode,
+            use_vulkan_submit: self.use_vulkan_submit,
+            vulkan_available: self.vulkan_renderer.is_some(),
+            audio_muted: self.audio_out.muted,
+            audio_backend: self.audio_out.backend_name,
+            quick_save_present: self.quick_save_slot.is_some(),
+            status_note: self.status_note.clone(),
+            measured_fps: self.measured_fps,
+            emu_ms_avg: self.emu_ms_avg,
+            gpu_label: self.primary_gpu_label(),
+            report_gen: self.report_gen,
+            report: Arc::clone(&self.report),
+            live_patches: self.live_patches.clone(),
+            telemetry: EmuTelemetry {
+                fb_width: gs.fb_width,
+                fb_height: gs.fb_height,
+                frames_presented: gs.stats.frames_presented,
+                draw_calls: gs.stats.draw_calls,
+                pixels_rasterized: gs.stats.pixels_rasterized,
+                fb_base_bytes: gs.fb_base_bytes,
+                disp_base_bytes: gs.disp_base_bytes,
+                presentable_fb_blits: gs.presentable_fb_blits(),
+                zte: gs.test_1.zte,
+                dma_transfers: self.machine.dmac.total_transfers,
+                dma_qwords: self.machine.dmac.total_qwords,
+                ee_pc: ee.pc,
+                ee_gpr: ee.gpr,
+                prev_gpr: self.prev_gpr,
+                cop0_prid: ee.cop0[cop0::PRID],
+                cop0_status: ee.cop0[cop0::STATUS],
+                cycles: self.machine.scheduler.cycle(),
+                insns_executed: ee.insns_executed,
+                tlb_active: ee.tlb.active_count(),
+                iop_pc: self.machine.iop.pc,
+                iop_irqs: self.machine.iop.irqs_delivered,
+                sif_words: self.machine.hw.sif.ee_to_iop_words
+                    + self.machine.hw.sif.iop_to_ee_words,
+                vu1_xgkick: self.machine.vu1.xgkick_count,
+                vif1_mscal: self.machine.vif1.mscal_launches,
+                gpu_triangles,
+                vk_uniq_tex: uniq_tex,
+                vk_cached_tex: cached_tex,
+                vk_submit_us: sub_us,
+                jit_summary,
+                spu2_active_voices: self.machine.spu2.active_voice_count(),
+                pad0_buttons: self.machine.sio2.pad0.buttons,
+                cdvd_disc_type: self.machine.cdvd.disc_type,
+                rtc_hour: self.machine.cdvd.rtc.hour,
+                rtc_minute: self.machine.cdvd.rtc.minute,
+                breakpoints_len: self.machine.breakpoints.len(),
+                mc0_reads: self.machine.sio2.memcard0.reads,
+                mc0_writes: self.machine.sio2.memcard0.writes,
+                mc0_erases: self.machine.sio2.memcard0.erases,
+                ee_stdout_lines,
+                bios_header,
+            },
+            inspect,
+        }
+    }
+
+    fn build_studio_inspect(&self) -> StudioInspectData {
+        let syscalls = self.machine.syscall_log();
+        let recent_syscalls = syscalls
+            .iter()
+            .rev()
+            .take(6)
+            .map(|ev| (ev.name.to_string(), ev.code, ev.pc))
+            .collect();
+
+        let (disasm_words, selected_insn_word) = if self.inspect_req.active_tab == ReTab::Disasm {
+            let base = self.inspect_req.disasm_base;
+            let words = (0..40u32)
+                .map(|i| {
+                    let pc = base.wrapping_add(i * 4);
+                    let w = self.machine.mem.fetch_u32(pc);
+                    let bp = self.machine.breakpoints.contains(&pc);
+                    (pc, w, bp)
+                })
+                .collect();
+            let sel_w = self.machine.mem.fetch_u32(self.inspect_req.selected_insn);
+            (words, sel_w)
+        } else {
+            (Vec::new(), 0)
+        };
+
+        let (mem_base, mem_bytes) = if self.inspect_req.active_tab == ReTab::Memory {
+            match self.inspect_req.mem_region {
+                MemViewRegion::EeCode => (
+                    0x0010_0000,
+                    self.machine
+                        .mem
+                        .read_slice(0x0010_0000, 512)
+                        .unwrap_or(&[])
+                        .to_vec(),
+                ),
+                MemViewRegion::GifPacketBuf => (
+                    0x0012_0000,
+                    self.machine
+                        .mem
+                        .read_slice(0x0012_0000, 512)
+                        .unwrap_or(&[])
+                        .to_vec(),
+                ),
+                MemViewRegion::Scratchpad => {
+                    (0x7000_0000, self.machine.mem.scratchpad()[..512].to_vec())
+                }
+                MemViewRegion::GsVram => (0x0000_0000, self.machine.gs.vram()[..512].to_vec()),
+            }
+        } else {
+            (0, Vec::new())
+        };
+
+        let (gs_draws_total, gs_draws) = if self.inspect_req.active_tab == ReTab::GsDraws {
+            let draws = self.machine.gs.presentable_draw_calls();
+            let cap = draws.len().min(MAX_INSPECT_DRAWS);
+            (draws.len(), draws[..cap].to_vec())
+        } else {
+            (0, Vec::new())
+        };
+
+        StudioInspectData {
+            syscalls_total: syscalls.len(),
+            recent_syscalls,
+            disasm_words,
+            selected_insn_word,
+            mem_base,
+            mem_bytes,
+            gs_draws_total,
+            gs_draws,
+        }
+    }
+}

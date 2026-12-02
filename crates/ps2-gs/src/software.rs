@@ -393,11 +393,13 @@ impl ZBuf1State {
     }
 }
 
-/// A GS vertex in integer screen coordinates (after subtracting `XYOFFSET_1`).
+/// A GS vertex in integer screen coordinates plus 1/16th-pixel subpixel floats (after subtracting `XYOFFSET`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Vertex {
     pub x: i32,
     pub y: i32,
+    pub fx: f32,
+    pub fy: f32,
     pub z: u32,
     pub rgba: [u8; 4],
     pub u: f32,
@@ -1851,9 +1853,22 @@ impl GsState {
         } else {
             self.current_uv
         };
+        // In Interlaced FRAME mode (SMODE2.INT=1, FFMD=1, half-height 640x224/256 fields),
+        // PS2 titles shift XYOFFSET.OFY by +8 subpixels (+0.5 px) on odd fields to cancel
+        // CRT 480i scanline interlacing. On progressive host displays, removing that exact
+        // 0.5-pixel field jitter locks even/odd fields together (zero vertical screen bounce).
+        let ofy = if (self.priv_regs.smode2 & 0x3) == 0x3 && (xy_off.1 & 0xF) == 8 {
+            xy_off.1 - 8
+        } else {
+            xy_off.1
+        };
+        let rel_x = raw_x_fixed - xy_off.0;
+        let rel_y = raw_y_fixed - ofy;
         let v = Vertex {
-            x: (raw_x_fixed - xy_off.0) >> 4,
-            y: (raw_y_fixed - xy_off.1) >> 4,
+            x: rel_x >> 4,
+            y: rel_y >> 4,
+            fx: (rel_x as f32) * 0.0625,
+            fy: (rel_y as f32) * 0.0625,
             z,
             rgba: self.current_rgba,
             u,

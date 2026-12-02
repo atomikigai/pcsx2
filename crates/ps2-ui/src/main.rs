@@ -3,13 +3,14 @@
 #![forbid(unsafe_code)]
 
 mod audio;
+mod emu_thread;
 
-use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
-use audio::HostAudioOut;
+use emu_thread::{
+    EmuCommand, EmuHandle, EmuLaunchConfig, EngineMode, InspectRequest, MAX_INSPECT_DRAWS,
+    MemViewRegion, PublishedState, ReTab,
+};
 use gpui_kit::assets::{AllAssets, IconName as LucideIcon};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::status_bar::StatusBar;
@@ -18,114 +19,57 @@ use gpui_kit::component::{
     ActiveTheme, Icon, Sizable, StyledExt as _, Theme, ThemeMode, TitleBar, h_flex, v_flex,
 };
 use gpui_kit::{actions, prelude::FluentBuilder as _, *};
-use image::{Frame, RgbaImage};
-use ps2_core::{CdvdDiscType, GPR_NAMES, Ps2Machine, ee::cop0, pad_button};
-use ps2_gs::{VulkanBackendInfo, VulkanGsRenderer, probe_vulkan};
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-use ps2_jit::NativeJit;
-use ps2_jit::{BlockCache, HostCpuCaps};
-use ps2_re::{AnalysisReport, InsnCategory, decode_insn};
-use smallvec::SmallVec;
-use smol::Timer;
+use ps2_core::{CdvdDiscType, GPR_NAMES, pad_button};
+use ps2_jit::HostCpuCaps;
+use ps2_re::{InsnCategory, decode_insn};
 
 actions!(ps2_studio, [Quit]);
 
-const FRAME_TICK: Duration = Duration::from_millis(16);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReTab {
-    Disasm = 0,
-    Decompiler = 1,
-    Memory = 2,
-    GsDraws = 3,
-}
-
-impl ReTab {
-    fn from_index(idx: usize) -> Self {
-        match idx {
-            0 => Self::Disasm,
-            1 => Self::Decompiler,
-            2 => Self::Memory,
-            3 => Self::GsDraws,
-            _ => Self::Disasm,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MemViewRegion {
-    EeCode,
-    GifPacketBuf,
-    Scratchpad,
-    GsVram,
-}
-
-impl MemViewRegion {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::EeCode => "EE .text (0x00100000)",
-            Self::GifPacketBuf => "GIF Buf (0x00120000)",
-            Self::Scratchpad => "Scratchpad (0x70000000)",
-            Self::GsVram => "GS VRAM (0x000000)",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EngineMode {
-    Interpreter,
-    MicroIrJit,
-    NativeX86Jit,
-}
-
 struct Ps2Studio {
     focus_handle: FocusHandle,
-    audio_out: HostAudioOut,
-    machine: Ps2Machine,
-    jit_cache: BlockCache,
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-    native_jit: Option<NativeJit>,
-    vulkan_renderer: Option<VulkanGsRenderer>,
-    use_vulkan_submit: bool,
-    report: AnalysisReport,
+    emu: EmuHandle,
+    state: PublishedState,
     cpu_caps: HostCpuCaps,
-    vulkan_info: VulkanBackendInfo,
 
-    running: bool,
-    engine_mode: EngineMode,
     active_tab: ReTab,
     mem_region: MemViewRegion,
     selected_fn_idx: usize,
     selected_insn_addr: u32,
-    live_patches: BTreeMap<u32, u32>,
-    quick_save_slot: Option<Vec<u8>>,
     decompiled_cache: String,
+    seen_report_gen: u64,
 
-    prev_gpr: [u128; 32],
-    bgra_scratch: Vec<u8>,
     frame_image: Option<Arc<RenderImage>>,
-    last_fps_sample: Instant,
-    frames_in_window: u32,
-    measured_fps: f32,
-    status_note: String,
+    /// Keeps the previously presented frame alive for 1 VSync before freeing its GPUI
+    /// GPU sprite-atlas tile (`window.drop_image`), eliminating atlas VRAM growth & stutters.
+    prev_frame_image: Option<Arc<RenderImage>>,
+    status_override: Option<String>,
+    console_mode: bool,
 }
 
 impl Ps2Studio {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut machine = Ps2Machine::new();
         let args: Vec<String> = std::env::args().skip(1).collect();
         let mut primary: Option<String> = None;
         let mut iso_mount: Option<String> = None;
         let mut fast_boot = false;
+        let mut console_mode = false;
         let mut i = 0;
         while i < args.len() {
             match args[i].as_str() {
+                "--bios" if i + 1 < args.len() => {
+                    primary = Some(args[i + 1].clone());
+                    i += 2;
+                }
                 "--iso" if i + 1 < args.len() => {
                     iso_mount = Some(args[i + 1].clone());
                     i += 2;
                 }
                 "--fast-boot" => {
                     fast_boot = true;
+                    i += 1;
+                }
+                "--console" => {
+                    console_mode = true;
                     i += 1;
                 }
                 other if !other.starts_with("--") && primary.is_none() => {
@@ -137,124 +81,44 @@ impl Ps2Studio {
                 }
             }
         }
-        let mut status_note = match primary {
-            Some(path) => Self::load_bytes_into_machine(&mut machine, Path::new(&path)),
-            None => {
-                let _ = machine.load_builtin_demo();
-                "Built-in Bare-Metal PS2 R5900 ELF Demo".to_string()
-            }
-        };
-        if let Some(iso_path) = iso_mount {
-            match machine.mount_iso_file(Path::new(&iso_path)) {
-                Ok(disc) => {
-                    let vid = if disc.volume_id.is_empty() {
-                        Path::new(&iso_path)
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("DVD")
-                            .to_string()
-                    } else {
-                        disc.volume_id.clone()
-                    };
-                    let boot = if fast_boot {
-                        machine.enable_fast_boot().unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
-                    status_note = if boot.is_empty() {
-                        format!("{status_note} + ISO {vid}")
-                    } else {
-                        format!("FastBoot {vid} ({boot})")
-                    };
-                }
-                Err(e) => status_note = format!("ISO mount error ({e})"),
-            }
-        }
 
-        if machine.loaded_elf.is_none() && machine.loaded_bios.is_none() {
-            let _ = machine.load_builtin_demo();
-        }
-
-        // Render initial frame for ELFs; let BIOS boot cleanly with exact 295 MHz JIT timing.
-        if machine.loaded_bios.is_none() {
-            machine.run_frame();
-        }
-
-        let report = Self::build_report(&machine);
-        let selected_fn_idx = report
+        let emu = EmuHandle::spawn(EmuLaunchConfig {
+            primary,
+            iso_mount,
+            fast_boot,
+            console_mode,
+        });
+        let state = emu.snapshot();
+        let selected_fn_idx = state
+            .report
             .functions
             .iter()
             .position(|f| f.name == "render_frame")
             .unwrap_or(0);
-        let selected_insn_addr = report
+        let selected_insn_addr = state
+            .report
             .functions
             .get(selected_fn_idx)
             .map(|f| f.start_addr)
-            .unwrap_or(machine.ee.pc & !3);
-        let decompiled_cache = report
+            .unwrap_or(state.telemetry.ee_pc & !3);
+        let decompiled_cache = state
+            .report
             .decompile_index(selected_fn_idx)
             .unwrap_or_else(|| "// No function discovered".to_string());
-
-        let prev_gpr = machine.ee.gpr;
-        let cpu_caps = HostCpuCaps::detect();
-        let vulkan_info = probe_vulkan();
-        // Zero-swizzle native BGRA8888 Vulkan render target (+ DMA-BUF export on supported GPUs)
-        let vulkan_renderer =
-            VulkanGsRenderer::new_bgra(machine.gs.fb_width, machine.gs.fb_height).ok();
-        let use_vulkan_submit = vulkan_renderer.is_some();
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-        let native_jit = NativeJit::new(16 * 1024 * 1024).ok();
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-        let initial_engine = if native_jit.is_some() {
-            EngineMode::NativeX86Jit
-        } else {
-            EngineMode::MicroIrJit
-        };
-        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
-        let initial_engine = EngineMode::MicroIrJit;
+        let seen_report_gen = state.report_gen;
+        let frame_image = state.frame_image.clone();
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
-        let mut studio = Self {
-            focus_handle,
-            audio_out: HostAudioOut::new(),
-            machine,
-            jit_cache: BlockCache::new(),
-            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-            native_jit,
-            vulkan_renderer,
-            use_vulkan_submit,
-            report,
-            cpu_caps,
-            vulkan_info,
-            running: true,
-            engine_mode: initial_engine,
-            active_tab: ReTab::Disasm,
-            mem_region: MemViewRegion::EeCode,
-            selected_fn_idx,
-            selected_insn_addr,
-            live_patches: BTreeMap::new(),
-            quick_save_slot: None,
-            decompiled_cache,
-            prev_gpr,
-            bgra_scratch: Vec::new(),
-            frame_image: None,
-            last_fps_sample: Instant::now(),
-            frames_in_window: 0,
-            measured_fps: 60.0,
-            status_note,
-        };
-        studio.refresh_framebuffer_image();
 
-        // Spawn 60 Hz frame ticker on the GPUI executor
+        // Zero-polling wakeup loop: GPUI repaints immediately when the dedicated
+        // `ps2-emu-60hz` thread publishes a new VBlank frame or command snapshot.
+        let notify_rx = emu.notify_receiver();
         cx.spawn_in(window, async move |this, cx| {
-            loop {
-                Timer::after(FRAME_TICK).await;
-                let ok = this.update(cx, |studio, cx| {
-                    if studio.running {
-                        studio.tick_frame();
-                        cx.notify();
-                    }
+            while notify_rx.recv().await.is_ok() {
+                let ok = this.update_in(cx, |studio, window, cx| {
+                    studio.apply_published_state(window);
+                    cx.notify();
                 });
                 if ok.is_err() {
                     break;
@@ -263,81 +127,80 @@ impl Ps2Studio {
         })
         .detach();
 
-        studio
-    }
-
-    fn build_report(machine: &Ps2Machine) -> AnalysisReport {
-        if let Some(elf) = &machine.loaded_elf {
-            AnalysisReport::analyze_elf(elf, &machine.mem)
-        } else if let Some(bios) = &machine.loaded_bios {
-            AnalysisReport::analyze_bios(bios, &machine.mem)
-        } else {
-            AnalysisReport::default()
+        Self {
+            focus_handle,
+            emu,
+            state,
+            cpu_caps: HostCpuCaps::detect(),
+            active_tab: ReTab::Disasm,
+            mem_region: MemViewRegion::EeCode,
+            selected_fn_idx,
+            selected_insn_addr,
+            decompiled_cache,
+            seen_report_gen,
+            frame_image,
+            prev_frame_image: None,
+            status_override: None,
+            console_mode,
         }
     }
 
-    fn load_bytes_into_machine(machine: &mut Ps2Machine, path: &Path) -> String {
-        let label = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("binary");
-        if std::fs::metadata(path).is_ok_and(|m| m.len() > 17 * 2048)
-            && ps2_core::Iso9660Disc::parse_file(path).is_ok()
-        {
-            return match machine.load_iso_file(path) {
-                Ok((disc, boot)) => format!("Loaded ISO {} ({boot})", disc.volume_id),
-                Err(e) => format!("ISO error ({e})"),
-            };
-        }
-        match std::fs::read(path) {
-            Ok(bytes) if bytes.starts_with(&[0x7F, b'E', b'L', b'F']) => {
-                match machine.load_elf_bytes(&bytes) {
-                    Ok(_) => format!("Loaded ELF: {label}"),
-                    Err(e) => format!("ELF error ({e})"),
-                }
+    fn apply_published_state(&mut self, window: &mut Window) {
+        let next = self.emu.snapshot();
+
+        // Rotate GPUI sprite-atlas ring (keep at most 2 frames allocated in GPU VRAM).
+        let image_changed = match (&self.frame_image, &next.frame_image) {
+            (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+            (None, Some(_)) | (Some(_), None) => true,
+            (None, None) => false,
+        };
+        if image_changed {
+            if let Some(old) = self.prev_frame_image.take() {
+                let _ = window.drop_image(old);
             }
-            Ok(bytes) => match machine.load_bios_bytes(&bytes) {
-                Ok(info) => format!(
-                    "Loaded BIOS {} ({label})",
-                    info.romver.as_deref().unwrap_or("ROM")
-                ),
-                Err(e) => format!("BIOS error ({e})"),
-            },
-            Err(e) => format!("Read error ({e})"),
+            self.prev_frame_image = self.frame_image.take();
+            self.frame_image = next.frame_image.clone();
         }
-    }
 
-    fn invalidate_jit_caches(&mut self) {
-        self.jit_cache.clear();
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-        if let Some(native) = &mut self.native_jit {
-            native.clear();
-        }
-    }
-
-    fn refresh_re_views(&mut self) {
-        self.report = Self::build_report(&self.machine);
-        if self.selected_fn_idx >= self.report.functions.len() {
-            self.selected_fn_idx = 0;
-        }
-        self.decompiled_cache = self
-            .report
-            .decompile_index(self.selected_fn_idx)
-            .unwrap_or_else(|| "// No function discovered".to_string());
-    }
-
-    fn load_file_path(&mut self, path: &Path) {
-        self.status_note = Self::load_bytes_into_machine(&mut self.machine, path);
-        self.live_patches.clear();
-        self.invalidate_jit_caches();
-        self.machine.run_frame();
-        self.refresh_re_views();
-        if let Some(f) = self.report.functions.get(self.selected_fn_idx) {
-            self.selected_insn_addr = f.start_addr;
+        if next.report_gen != self.seen_report_gen {
+            self.seen_report_gen = next.report_gen;
+            if self.selected_fn_idx >= next.report.functions.len() {
+                self.selected_fn_idx = 0;
+            }
+            if let Some(f) = next.report.functions.get(self.selected_fn_idx) {
+                self.selected_insn_addr = f.start_addr;
+            } else {
+                self.selected_insn_addr = next.telemetry.ee_pc & !3;
+            }
+            self.decompiled_cache = next
+                .report
+                .decompile_index(self.selected_fn_idx)
+                .unwrap_or_else(|| "// No function discovered".to_string());
+            self.status_override = None;
+            self.state = next;
+            self.sync_inspect_request();
         } else {
-            self.selected_insn_addr = self.machine.ee.pc & !3;
+            self.state = next;
         }
-        self.refresh_framebuffer_image();
+    }
+
+    fn current_disasm_base(&self) -> u32 {
+        self.state
+            .report
+            .functions
+            .get(self.selected_fn_idx)
+            .map(|f| f.start_addr)
+            .unwrap_or(self.state.telemetry.ee_pc & !3)
+    }
+
+    fn sync_inspect_request(&self) {
+        self.emu.send(EmuCommand::SetInspect(InspectRequest {
+            console_mode: self.console_mode,
+            active_tab: self.active_tab,
+            mem_region: self.mem_region,
+            disasm_base: self.current_disasm_base(),
+            selected_insn: self.selected_insn_addr,
+        }));
     }
 
     fn open_file_dialog(&mut self, cx: &mut Context<Self>) {
@@ -352,7 +215,8 @@ impl Ps2Studio {
                 && let Some(path) = paths.into_iter().next()
             {
                 let _ = this.update(cx, |studio, cx| {
-                    studio.load_file_path(&path);
+                    studio.status_override = None;
+                    studio.emu.send(EmuCommand::LoadFile(path));
                     cx.notify();
                 });
             }
@@ -362,6 +226,7 @@ impl Ps2Studio {
 
     fn export_decompiled_c(&mut self, cx: &mut Context<Self>) {
         let fn_name = self
+            .state
             .report
             .functions
             .get(self.selected_fn_idx)
@@ -378,207 +243,15 @@ impl Ps2Studio {
             if let Ok(Ok(Some(path))) = rx.await {
                 let res = std::fs::write(&path, export_body);
                 let _ = this.update(cx, |studio, cx| {
-                    studio.status_note = match res {
+                    studio.status_override = Some(match res {
                         Ok(()) => format!("Exported C: {}", path.display()),
                         Err(e) => format!("Export error: {e}"),
-                    };
+                    });
                     cx.notify();
                 });
             }
         })
         .detach();
-    }
-
-    fn apply_live_patch(&mut self, addr: u32, new_word: u32) {
-        let aligned = addr & !3;
-        if let Some(prev) = self.machine.mem.patch_u32(aligned, new_word) {
-            self.live_patches.entry(aligned).or_insert(prev);
-            self.invalidate_jit_caches();
-            self.refresh_re_views();
-            self.status_note =
-                format!("Patched 0x{aligned:08X} -> 0x{new_word:08X} (JIT invalidated)");
-        } else {
-            self.status_note = format!("0x{aligned:08X} is read-only (BIOS/MMIO)");
-        }
-    }
-
-    fn revert_patch(&mut self, addr: u32) {
-        let aligned = addr & !3;
-        if let Some(orig) = self.live_patches.remove(&aligned) {
-            let _ = self.machine.mem.patch_u32(aligned, orig);
-            self.invalidate_jit_caches();
-            self.refresh_re_views();
-            self.status_note = format!("Reverted patch at 0x{aligned:08X} -> 0x{orig:08X}");
-        }
-    }
-
-    fn revert_all_patches(&mut self) {
-        if self.live_patches.is_empty() {
-            return;
-        }
-        let patches: Vec<(u32, u32)> = self.live_patches.iter().map(|(&a, &w)| (a, w)).collect();
-        self.live_patches.clear();
-        for (addr, orig) in patches {
-            let _ = self.machine.mem.patch_u32(addr, orig);
-        }
-        self.invalidate_jit_caches();
-        self.refresh_re_views();
-        self.status_note = "Reverted all live RAM patches (JIT invalidated)".to_string();
-    }
-
-    fn refresh_framebuffer_image(&mut self) {
-        let w = self.machine.gs.fb_width.max(1);
-        let h = self.machine.gs.fb_height.max(1);
-        let expected_len = (w as usize) * (h as usize) * 4;
-        let mut bgra_buf = std::mem::take(&mut self.bgra_scratch);
-        if bgra_buf.capacity() < expected_len {
-            bgra_buf.reserve(expected_len - bgra_buf.len());
-        }
-
-        // Native GPU `B8G8R8A8_UNORM` rasterization with 128-slot multi-texture LRU cache,
-        // dynamic resolution switches (640x256 interlaced OSDSYS / 512x512 PAL), and Context 2
-        // double-buffer filtering. Falls back cleanly to full-VRAM GS scanout when a frame has
-        // no captured draw calls or performs direct Host->VRAM framebuffer BITBLTs (e.g. FMVs).
-        let used_gpu_raster = self.use_vulkan_submit
-            && self.machine.gs.presentable_fb_blits() == 0
-            && self.vulkan_renderer.as_mut().is_some_and(|vk| {
-                !self.machine.gs.presentable_draw_calls().is_empty()
-                    && vk
-                        .render_scene(&self.machine.gs, Some(&mut bgra_buf))
-                        .is_ok()
-                    && bgra_buf.len() == expected_len
-            });
-
-        if !used_gpu_raster {
-            self.machine.gs.scanout_bgra(&mut bgra_buf);
-        }
-
-        // Pass buffer ownership directly into `RgbaImage::from_raw` (0 `.clone()` per frame!)
-        if let Some(img_buf) = RgbaImage::from_raw(w, h, bgra_buf) {
-            let render_img = Arc::new(RenderImage::new(SmallVec::from_buf([Frame::new(img_buf)])));
-            self.frame_image = Some(render_img);
-        }
-    }
-
-    fn tick_frame(&mut self) {
-        self.prev_gpr = self.machine.ee.gpr;
-        self.machine.gs.skip_main_fb_sw_raster =
-            self.use_vulkan_submit && self.vulkan_renderer.is_some();
-        match self.engine_mode {
-            EngineMode::Interpreter => {
-                self.machine.run_frame();
-            }
-            EngineMode::MicroIrJit => {
-                let start_frame = self.machine.gs.stats.frames_presented;
-                for _ in 0..120 {
-                    if self.machine.ee.halted
-                        || self.machine.gs.stats.frames_presented != start_frame
-                    {
-                        break;
-                    }
-                    self.jit_cache.execute_block(&mut self.machine);
-                }
-                if self.machine.gs.stats.frames_presented == start_frame {
-                    self.machine.run_frame();
-                }
-            }
-            EngineMode::NativeX86Jit => {
-                let start_frame = self.machine.gs.stats.frames_presented;
-                #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-                if let Some(native) = &mut self.native_jit {
-                    if self.machine.loaded_bios.is_some() {
-                        // Run 1 real-time PS2 frame (~4.9M EE cycles @ 295 MHz / 60 Hz) per UI tick.
-                        // `GsState::begin_vblank()` automatically double-buffers draw calls at VBlank.
-                        let mut ran = 0u64;
-                        while ran < 4_915_200 && !self.machine.ee.halted {
-                            let step = native.execute_budget(&mut self.machine, 65_536) as u64;
-                            if step == 0 {
-                                break;
-                            }
-                            ran += step;
-                        }
-                    } else {
-                        for _ in 0..120 {
-                            if self.machine.ee.halted
-                                || self.machine.gs.stats.frames_presented != start_frame
-                            {
-                                break;
-                            }
-                            native.execute_block(&mut self.machine);
-                        }
-                        if self.machine.gs.stats.frames_presented == start_frame {
-                            self.machine.run_frame();
-                        }
-                    }
-                }
-            }
-        }
-        self.refresh_framebuffer_image();
-        // Mix 1 NTSC frame of 48 kHz stereo SPU2 audio (48000 / 60 = 800 samples)
-        if self.machine.spu2.active_voice_count() > 0 && !self.audio_out.muted {
-            let pcm = self.machine.spu2.mix_samples(800);
-            self.audio_out.push_stereo(pcm);
-        }
-        self.frames_in_window += 1;
-        let dt = self.last_fps_sample.elapsed().as_secs_f32();
-        if dt >= 0.5 {
-            self.measured_fps = (self.frames_in_window as f32) / dt;
-            self.frames_in_window = 0;
-            self.last_fps_sample = Instant::now();
-        }
-    }
-
-    fn step_insns(&mut self, count: usize) {
-        self.running = false;
-        self.prev_gpr = self.machine.ee.gpr;
-        for _ in 0..count {
-            self.machine.step();
-        }
-        self.refresh_framebuffer_image();
-    }
-
-    fn reset_machine(&mut self) {
-        self.prev_gpr = [0; 32];
-        self.machine.reset();
-        self.jit_cache.clear();
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-        if let Some(native) = &mut self.native_jit {
-            native.clear();
-        }
-        self.machine.run_frame();
-        self.refresh_framebuffer_image();
-    }
-
-    fn quick_save_state(&mut self) {
-        let blob = self.machine.save_state_bytes();
-        let kib = (blob.len() as f64) / 1024.0;
-        let frame = self.machine.gs.stats.frames_presented;
-        let pc = self.machine.ee.pc;
-        self.quick_save_slot = Some(blob);
-        self.status_note =
-            format!("Quick Save [Slot 0] · {kib:.1} KiB · Frame {frame} · PC 0x{pc:08X}");
-    }
-
-    fn quick_load_state(&mut self) {
-        let Some(blob) = self.quick_save_slot.clone() else {
-            self.status_note = "Quick Load: Slot 0 empty (press F5 to save)".to_string();
-            return;
-        };
-        match self.machine.load_state_bytes(&blob) {
-            Ok(()) => {
-                self.invalidate_jit_caches();
-                self.prev_gpr = self.machine.ee.gpr;
-                self.refresh_framebuffer_image();
-                self.refresh_re_views();
-                self.status_note = format!(
-                    "Quick Load [Slot 0] restored · Frame {} · PC 0x{:08X}",
-                    self.machine.gs.stats.frames_presented, self.machine.ee.pc
-                );
-            }
-            Err(err) => {
-                self.status_note = format!("Quick Load error: {err}");
-            }
-        }
     }
 
     fn map_key_to_pad(key: &str) -> Option<u16> {
@@ -602,7 +275,7 @@ impl Ps2Studio {
     }
 
     fn format_pressed_buttons(&self) -> String {
-        let pressed = !self.machine.sio2.pad0.buttons;
+        let pressed = !self.state.telemetry.pad0_buttons;
         if pressed == 0 {
             return "IDLE".to_string();
         }
@@ -630,44 +303,40 @@ impl Ps2Studio {
 
     fn select_function(&mut self, idx: usize) {
         self.selected_fn_idx = idx;
-        if let Some(f) = self.report.functions.get(idx) {
+        if let Some(f) = self.state.report.functions.get(idx) {
             self.selected_insn_addr = f.start_addr;
         }
         self.decompiled_cache = self
+            .state
             .report
             .decompile_index(idx)
             .unwrap_or_else(|| "// Unable to decompile selection".to_string());
+        self.sync_inspect_request();
     }
 
-    fn primary_gpu_label(&self) -> String {
-        if self.use_vulkan_submit
-            && let Some(vk) = &self.vulkan_renderer
-        {
-            let mode = match (vk.stats.native_bgra, vk.stats.dmabuf_capable) {
-                (true, true) => "Vulkan BGRA · DMA-BUF",
-                (true, false) => "Vulkan BGRA",
-                (false, true) => "Vulkan · DMA-BUF",
-                (false, false) => "Vulkan (ash)",
-            };
-            format!(
-                "{mode} · {} ({} us · {} tex)",
-                vk.stats.device_name, vk.stats.last_submit_us, vk.stats.cached_textures
-            )
-        } else if let Some(dev) = self.vulkan_info.devices.first() {
-            format!("SW SIMD · GPU: {}", dev.name)
-        } else {
-            "GS Software SIMD".to_string()
-        }
+    fn status_line(&self) -> &str {
+        self.status_override
+            .as_deref()
+            .unwrap_or(&self.state.status_note)
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let savestate_controls = self.render_savestate_controls(cx);
         let theme = cx.theme();
-        let running = self.running;
-        let engine_label = match self.engine_mode {
+        let running = self.state.running;
+        let engine_mode = self.state.engine_mode;
+        let engine_label = match engine_mode {
             EngineMode::Interpreter => "Engine: Interpreter",
             EngineMode::MicroIrJit => "Engine: Micro-IR",
             EngineMode::NativeX86Jit => "Engine: x86_64 JIT",
+        };
+        let fps_badge = if self.state.emu_ms_avg > 0.0 {
+            format!(
+                "{:.1} FPS · {:.1} ms",
+                self.state.measured_fps, self.state.emu_ms_avg
+            )
+        } else {
+            format!("{:.1} FPS", self.state.measured_fps)
         };
 
         h_flex()
@@ -706,7 +375,7 @@ impl Ps2Studio {
                             })
                             .label(if running { "Pause" } else { "Run" })
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.running = !this.running;
+                                this.emu.send(EmuCommand::SetRunning(!this.state.running));
                                 cx.notify();
                             })),
                     )
@@ -716,7 +385,7 @@ impl Ps2Studio {
                             .icon(Icon::new(LucideIcon::StepForward))
                             .label("Step")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.step_insns(1);
+                                this.emu.send(EmuCommand::StepInsns(1));
                                 cx.notify();
                             })),
                     )
@@ -725,7 +394,7 @@ impl Ps2Studio {
                             .small()
                             .label("Step x100")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.step_insns(100);
+                                this.emu.send(EmuCommand::StepInsns(100));
                                 cx.notify();
                             })),
                     )
@@ -735,8 +404,7 @@ impl Ps2Studio {
                             .icon(Icon::new(LucideIcon::SkipForward))
                             .label("Frame +1")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.running = false;
-                                this.tick_frame();
+                                this.emu.send(EmuCommand::TickOneFrame);
                                 cx.notify();
                             })),
                     )
@@ -747,7 +415,7 @@ impl Ps2Studio {
                             .icon(Icon::new(LucideIcon::RotateCcw))
                             .label("Reset")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.reset_machine();
+                                this.emu.send(EmuCommand::Reset);
                                 cx.notify();
                             })),
                     )
@@ -758,11 +426,12 @@ impl Ps2Studio {
                             .icon(Icon::new(LucideIcon::Cpu))
                             .label(engine_label)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.engine_mode = match this.engine_mode {
+                                let next = match this.state.engine_mode {
                                     EngineMode::NativeX86Jit => EngineMode::MicroIrJit,
                                     EngineMode::MicroIrJit => EngineMode::Interpreter,
                                     EngineMode::Interpreter => EngineMode::NativeX86Jit,
                                 };
+                                this.emu.send(EmuCommand::SetEngine(next));
                                 cx.notify();
                             })),
                     )
@@ -771,14 +440,14 @@ impl Ps2Studio {
                             .small()
                             .ghost()
                             .icon(Icon::new(LucideIcon::Layers))
-                            .label(if self.use_vulkan_submit {
+                            .label(if self.state.use_vulkan_submit {
                                 "GS: Vulkan"
                             } else {
                                 "GS: SW SIMD"
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if this.vulkan_renderer.is_some() {
-                                    this.use_vulkan_submit = !this.use_vulkan_submit;
+                                if this.state.vulkan_available {
+                                    this.emu.send(EmuCommand::ToggleVulkan);
                                     cx.notify();
                                 }
                             })),
@@ -787,14 +456,30 @@ impl Ps2Studio {
                         Button::new("btn-audio")
                             .small()
                             .ghost()
-                            .tooltip(format!("SPU2 Host Audio ({})", self.audio_out.backend_name))
-                            .label(if self.audio_out.muted {
+                            .tooltip(format!("SPU2 Host Audio ({})", self.state.audio_backend))
+                            .label(if self.state.audio_muted {
                                 "Audio: Off"
                             } else {
                                 "Audio: 48kHz"
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.audio_out.muted = !this.audio_out.muted;
+                                this.emu.send(EmuCommand::ToggleAudio);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("btn-view-mode")
+                            .small()
+                            .ghost()
+                            .tooltip("Toggle full-window PS2 Console viewport vs RE Studio (F11)")
+                            .label(if self.console_mode {
+                                "View: Console"
+                            } else {
+                                "View: Studio"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.console_mode = !this.console_mode;
+                                this.sync_inspect_request();
                                 cx.notify();
                             })),
                     )
@@ -813,7 +498,7 @@ impl Ps2Studio {
                             .rounded_sm()
                             .bg(theme.secondary)
                             .text_color(theme.foreground)
-                            .child(format!("{:.1} FPS", self.measured_fps)),
+                            .child(fps_badge),
                     )
                     .child(
                         div()
@@ -829,7 +514,7 @@ impl Ps2Studio {
                             .py_0p5()
                             .rounded_sm()
                             .bg(theme.secondary)
-                            .child(self.primary_gpu_label()),
+                            .child(self.state.gpu_label.clone()),
                     ),
             )
     }
@@ -845,7 +530,8 @@ impl Ps2Studio {
                     .tooltip("Save State to Slot 0 (F5)")
                     .label("Save (F5)")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.quick_save_state();
+                        this.status_override = None;
+                        this.emu.send(EmuCommand::QuickSave);
                         cx.notify();
                     })),
             )
@@ -854,13 +540,14 @@ impl Ps2Studio {
                     .small()
                     .ghost()
                     .tooltip("Restore State from Slot 0 (F8)")
-                    .label(if self.quick_save_slot.is_some() {
+                    .label(if self.state.quick_save_present {
                         "Load (F8) ●"
                     } else {
                         "Load (F8)"
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.quick_load_state();
+                        this.status_override = None;
+                        this.emu.send(EmuCommand::QuickLoad);
                         cx.notify();
                     })),
             )
@@ -889,7 +576,7 @@ impl Ps2Studio {
                     .font_semibold()
                     .text_color(theme.foreground)
                     .child(Icon::new(LucideIcon::FileCode).xsmall())
-                    .child(format!("FUNCTIONS ({})", self.report.functions.len())),
+                    .child(format!("FUNCTIONS ({})", self.state.report.functions.len())),
             )
             .child(
                 div()
@@ -898,51 +585,58 @@ impl Ps2Studio {
                     .min_h_0()
                     .overflow_y_scroll()
                     .p_1()
-                    .children(self.report.functions.iter().enumerate().map(|(idx, f)| {
-                        let is_sel = idx == selected;
-                        let bg = if is_sel { theme.accent } else { theme.sidebar };
-                        let fg = if is_sel {
-                            theme.accent_foreground
-                        } else {
-                            theme.foreground
-                        };
-                        div()
-                            .id(("fn-item", idx))
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .bg(bg)
-                            .text_color(fg)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_function(idx);
-                                cx.notify();
-                            }))
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .text_xs()
-                                    .child(div().font_semibold().child(f.name.clone()))
+                    .children(
+                        self.state
+                            .report
+                            .functions
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, f)| {
+                                let is_sel = idx == selected;
+                                let bg = if is_sel { theme.accent } else { theme.sidebar };
+                                let fg = if is_sel {
+                                    theme.accent_foreground
+                                } else {
+                                    theme.foreground
+                                };
+                                div()
+                                    .id(("fn-item", idx))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .bg(bg)
+                                    .text_color(fg)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_function(idx);
+                                        cx.notify();
+                                    }))
                                     .child(
-                                        div()
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .text_xs()
+                                            .child(div().font_semibold().child(f.name.clone()))
+                                            .child(
+                                                div().text_color(theme.muted_foreground).child(
+                                                    format!("{}B", f.end_addr - f.start_addr),
+                                                ),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .text_xs()
                                             .text_color(theme.muted_foreground)
-                                            .child(format!("{}B", f.end_addr - f.start_addr)),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!("0x{:08X}", f.start_addr))
-                                    .child(format!(
-                                        "{} bb · {} xr",
-                                        f.blocks.len(),
-                                        f.callers.len()
-                                    )),
-                            )
-                    })),
+                                            .child(format!("0x{:08X}", f.start_addr))
+                                            .child(format!(
+                                                "{} bb · {} xr",
+                                                f.blocks.len(),
+                                                f.callers.len()
+                                            )),
+                                    )
+                            }),
+                    ),
             )
             .child(
                 v_flex()
@@ -957,22 +651,28 @@ impl Ps2Studio {
                             .text_color(theme.foreground)
                             .child(format!(
                                 "EE SYSCALLS ({})",
-                                self.machine.syscall_log().len()
+                                self.state.inspect.syscalls_total
                             )),
                     )
-                    .children(self.machine.syscall_log().iter().rev().take(6).map(|ev| {
-                        h_flex()
-                            .justify_between()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("{} (0x{:02X})", ev.name, ev.code))
-                            .child(format!("@{:06X}", ev.pc & 0xFF_FFFF))
-                    })),
+                    .children(
+                        self.state
+                            .inspect
+                            .recent_syscalls
+                            .iter()
+                            .map(|(name, code, pc)| {
+                                h_flex()
+                                    .justify_between()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("{name} (0x{code:02X})"))
+                                    .child(format!("@{:06X}", pc & 0xFF_FFFF))
+                            }),
+                    ),
             )
     }
 
     fn render_viewport(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let gs = &self.machine.gs;
+        let t = &self.state.telemetry;
 
         v_flex()
             .w_full()
@@ -998,13 +698,10 @@ impl Ps2Studio {
                         h_flex()
                             .gap_3()
                             .text_color(theme.muted_foreground)
-                            .child(format!("{}x{}", gs.fb_width, gs.fb_height))
-                            .child(format!("Frames: {}", gs.stats.frames_presented))
-                            .child(format!("Draws: {}", gs.stats.draw_calls))
-                            .child(format!(
-                                "DMA: {} ({} qw)",
-                                self.machine.dmac.total_transfers, self.machine.dmac.total_qwords
-                            )),
+                            .child(format!("{}x{}", t.fb_width, t.fb_height))
+                            .child(format!("Frames: {}", t.frames_presented))
+                            .child(format!("Draws: {}", t.draw_calls))
+                            .child(format!("DMA: {} ({} qw)", t.dma_transfers, t.dma_qwords)),
                     ),
             )
             .child(
@@ -1020,29 +717,11 @@ impl Ps2Studio {
                     .justify_center()
                     .overflow_hidden()
                     .map(|this| {
-                        if gs.stats.draw_calls == 0 && !self.machine.hw.ee_stdout.is_empty() {
-                            let bios_hdr = self
-                                .machine
-                                .loaded_bios
-                                .as_ref()
-                                .map(|b| {
-                                    format!(
-                                        "PS2 BIOS {} ({}) · {} ROMDIR modules · IOP POST2: {:?}",
-                                        b.version_str,
-                                        b.region,
-                                        b.modules.len(),
-                                        self.machine.iop.post_codes
-                                    )
-                                })
+                        if t.draw_calls == 0 && !t.ee_stdout_lines.is_empty() {
+                            let bios_hdr = t
+                                .bios_header
+                                .clone()
                                 .unwrap_or_else(|| "EE Serial Console (0x1000_F180)".to_string());
-                            let lines: Vec<String> = self
-                                .machine
-                                .hw
-                                .ee_stdout
-                                .lines()
-                                .map(|l| l.trim_end_matches('\r').to_string())
-                                .filter(|l| !l.is_empty())
-                                .collect();
                             this.items_start().justify_start().p_3().child(
                                 v_flex()
                                     .w_full()
@@ -1057,7 +736,7 @@ impl Ps2Studio {
                                             .child(bios_hdr),
                                     )
                                     .children(
-                                        lines.into_iter().take(15).map(|line| {
+                                        t.ee_stdout_lines.iter().take(15).cloned().map(|line| {
                                             div().text_color(rgb(0x86EFAC)).child(line)
                                         }),
                                     ),
@@ -1083,25 +762,18 @@ impl Ps2Studio {
 
     fn render_disasm_pane(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let cur_pc = self.machine.ee.pc;
+        let cur_pc = self.state.telemetry.ee_pc;
         let sel_addr = self.selected_insn_addr;
-        let sel_word = self.machine.mem.fetch_u32(sel_addr);
-        let sel_is_patched = self.live_patches.contains_key(&sel_addr);
-        let total_patches = self.live_patches.len();
+        let sel_word = self.state.inspect.selected_insn_word;
+        let sel_is_patched = self.state.live_patches.contains_key(&sel_addr);
+        let total_patches = self.state.live_patches.len();
 
-        let base_addr = self
-            .report
-            .functions
-            .get(self.selected_fn_idx)
-            .map(|f| f.start_addr)
-            .unwrap_or(cur_pc & !3);
-
-        let rows: Vec<_> = (0..40u32)
-            .map(|i| {
-                let pc = base_addr.wrapping_add(i * 4);
-                let word = self.machine.mem.fetch_u32(pc);
-                decode_insn(pc, word)
-            })
+        let rows: Vec<_> = self
+            .state
+            .inspect
+            .disasm_words
+            .iter()
+            .map(|&(pc, word, has_bp)| (decode_insn(pc, word), has_bp))
             .collect();
 
         v_flex()
@@ -1145,7 +817,11 @@ impl Ps2Studio {
                                     .label("NOP")
                                     .tooltip("Patch selected instruction to NOP (0x00000000)")
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.apply_live_patch(sel_addr, 0x0000_0000);
+                                        this.status_override = None;
+                                        this.emu.send(EmuCommand::ApplyPatch {
+                                            addr: sel_addr,
+                                            word: 0x0000_0000,
+                                        });
                                         cx.notify();
                                     })),
                             )
@@ -1156,7 +832,11 @@ impl Ps2Studio {
                                     .label("RET")
                                     .tooltip("Patch selected instruction to jr $ra (0x03E00008)")
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.apply_live_patch(sel_addr, 0x03E0_0008);
+                                        this.status_override = None;
+                                        this.emu.send(EmuCommand::ApplyPatch {
+                                            addr: sel_addr,
+                                            word: 0x03E0_0008,
+                                        });
                                         cx.notify();
                                     })),
                             )
@@ -1167,7 +847,11 @@ impl Ps2Studio {
                                     .label("Imm +1")
                                     .tooltip("Increment immediate / opcode word by +1")
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.apply_live_patch(sel_addr, sel_word.wrapping_add(1));
+                                        this.status_override = None;
+                                        this.emu.send(EmuCommand::ApplyPatch {
+                                            addr: sel_addr,
+                                            word: sel_word.wrapping_add(1),
+                                        });
                                         cx.notify();
                                     })),
                             )
@@ -1178,7 +862,8 @@ impl Ps2Studio {
                                         .ghost()
                                         .label("Revert")
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.revert_patch(sel_addr);
+                                            this.status_override = None;
+                                            this.emu.send(EmuCommand::RevertPatch(sel_addr));
                                             cx.notify();
                                         })),
                                 )
@@ -1190,7 +875,8 @@ impl Ps2Studio {
                                         .ghost()
                                         .label(format!("Revert All ({total_patches})"))
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.revert_all_patches();
+                                            this.status_override = None;
+                                            this.emu.send(EmuCommand::RevertAllPatches);
                                             cx.notify();
                                         })),
                                 )
@@ -1207,12 +893,11 @@ impl Ps2Studio {
                     .gap_0p5()
                     .font_family("monospace")
                     .text_xs()
-                    .children(rows.into_iter().map(|insn| {
+                    .children(rows.into_iter().map(|(insn, has_bp)| {
                         let is_pc = insn.pc == cur_pc;
                         let is_sel = insn.pc == sel_addr;
-                        let is_patched = self.live_patches.contains_key(&insn.pc);
-                        let has_bp = self.machine.breakpoints.contains(&insn.pc);
-                        let sym = self.report.symbol_map.get(&insn.pc).cloned();
+                        let is_patched = self.state.live_patches.contains_key(&insn.pc);
+                        let sym = self.state.report.symbol_map.get(&insn.pc).cloned();
 
                         let mn_color = match insn.category {
                             InsnCategory::Call | InsnCategory::Jump => rgb(0x38BDF8),
@@ -1258,6 +943,7 @@ impl Ps2Studio {
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.selected_insn_addr = addr;
+                                        this.sync_inspect_request();
                                         cx.notify();
                                     }))
                                     .child(
@@ -1266,8 +952,9 @@ impl Ps2Studio {
                                             .w(px(16.))
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.machine.toggle_breakpoint(addr);
+                                                this.emu.send(EmuCommand::ToggleBreakpoint(addr));
                                                 this.selected_insn_addr = addr;
+                                                this.sync_inspect_request();
                                                 cx.notify();
                                             }))
                                             .text_color(if has_bp {
@@ -1321,6 +1008,7 @@ impl Ps2Studio {
     fn render_decompiler_pane(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let fn_header = self
+            .state
             .report
             .functions
             .get(self.selected_fn_idx)
@@ -1402,18 +1090,8 @@ impl Ps2Studio {
 
     fn render_memory_pane(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let (base_addr, slice): (u32, &[u8]) = match self.mem_region {
-            MemViewRegion::EeCode => (
-                0x0010_0000,
-                self.machine.mem.read_slice(0x0010_0000, 512).unwrap_or(&[]),
-            ),
-            MemViewRegion::GifPacketBuf => (
-                0x0012_0000,
-                self.machine.mem.read_slice(0x0012_0000, 512).unwrap_or(&[]),
-            ),
-            MemViewRegion::Scratchpad => (0x7000_0000, &self.machine.mem.scratchpad()[..512]),
-            MemViewRegion::GsVram => (0x0000_0000, &self.machine.gs.vram()[..512]),
-        };
+        let base_addr = self.state.inspect.mem_base;
+        let slice = &self.state.inspect.mem_bytes;
 
         let mut rows = Vec::new();
         for (idx, chunk) in slice.chunks(16).enumerate() {
@@ -1462,6 +1140,7 @@ impl Ps2Studio {
                                 .label(r.label())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.mem_region = r;
+                                    this.sync_inspect_request();
                                     cx.notify();
                                 }))
                         }),
@@ -1494,66 +1173,160 @@ impl Ps2Studio {
 
     fn render_gs_draws_pane(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let draws = self.machine.gs.captured_draw_calls();
+        let t = &self.state.telemetry;
+        let draws = &self.state.inspect.gs_draws;
+        let draws_total = self.state.inspect.gs_draws_total;
+        let disp_str = t
+            .disp_base_bytes
+            .map(|d| format!("0x{d:X}"))
+            .unwrap_or_else(|| "None".to_string());
 
         v_flex()
-            .id("gs-draws-scroll")
             .size_full()
-            .overflow_y_scroll()
-            .p_2()
-            .gap_1()
-            .font_family("monospace")
-            .text_xs()
-            .children(draws.iter().map(|d| {
-                let c = d.vertices[0].rgba;
-                let swatch = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32);
+            .child(
                 h_flex()
+                    .flex_shrink_0()
                     .px_2()
                     .py_1()
                     .gap_3()
                     .items_center()
-                    .rounded_sm()
-                    .bg(theme.secondary)
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.sidebar)
+                    .font_family("monospace")
+                    .text_xs()
                     .child(
                         div()
-                            .w(px(12.))
-                            .h(px(12.))
-                            .rounded_xs()
-                            .bg(rgb(swatch))
-                            .border_1()
-                            .border_color(theme.border),
-                    )
-                    .child(
-                        div()
-                            .w(px(48.))
-                            .text_color(theme.muted_foreground)
-                            .child(format!("#{}", d.index)),
-                    )
-                    .child(
-                        div()
-                            .w(px(120.))
                             .font_semibold()
                             .text_color(rgb(0x38BDF8))
                             .child(format!(
-                                "{}{}",
-                                d.prim.label(),
-                                if d.gouraud { " [G]" } else { "" }
+                                "GS FRAME: {draws_total} draws (showing {}) · {}x{} · FBP=0x{:X} DISP={disp_str} · Blits={}",
+                                draws.len().min(MAX_INSPECT_DRAWS),
+                                t.fb_width,
+                                t.fb_height,
+                                t.fb_base_bytes,
+                                t.presentable_fb_blits,
                             )),
                     )
-                    .child(div().text_color(theme.foreground).child(format!(
-                        "v0=({},{}) v1=({},{}) · {} px",
-                        d.vertices[0].x,
-                        d.vertices[0].y,
-                        d.vertices[1].x,
-                        d.vertices[1].y,
-                        d.pixels_written
-                    )))
-            }))
+                    .child(div().text_color(theme.muted_foreground).child(format!(
+                        "Tex: {}u / {}c · GPU {} us",
+                        t.vk_uniq_tex, t.vk_cached_tex, t.vk_submit_us
+                    ))),
+            )
+            .child(
+                v_flex()
+                    .id("gs-draws-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .p_2()
+                    .gap_1()
+                    .font_family("monospace")
+                    .text_xs()
+                    .when(draws.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .p_2()
+                                .text_color(theme.muted_foreground)
+                                .child("No GS draw calls captured yet (waiting for GIF/VIF1 geometry)..."),
+                        )
+                    })
+                    .children(draws.iter().map(|d| {
+                        let c = if d.prim == ps2_gs::PrimKind::Sprite {
+                            d.vertices[1].rgba
+                        } else {
+                            d.vertices[0].rgba
+                        };
+                        let swatch =
+                            ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32);
+                        let tex_info = if d.textured {
+                            format!(
+                                "TEX(0x{:X} psm=0x{:02X} {}x{} tfx={} tcc={})",
+                                d.tex0.tbp0_bytes,
+                                d.tex0.psm,
+                                d.tex0.width,
+                                d.tex0.height,
+                                d.tex0.tfx,
+                                u8::from(d.tex0.tcc),
+                            )
+                        } else {
+                            "FLAT".to_string()
+                        };
+                        let blend_info = if d.alpha_blend {
+                            format!(
+                                "ABE({},{},{},{})",
+                                d.alpha_1.a, d.alpha_1.b, d.alpha_1.c, d.alpha_1.d
+                            )
+                        } else {
+                            "OPAQUE".to_string()
+                        };
+                        h_flex()
+                            .flex_shrink_0()
+                            .px_2()
+                            .py_1()
+                            .gap_2()
+                            .items_center()
+                            .rounded_sm()
+                            .bg(theme.secondary)
+                            .child(
+                                div()
+                                    .w(px(12.))
+                                    .h(px(12.))
+                                    .flex_shrink_0()
+                                    .rounded_xs()
+                                    .bg(rgb(swatch))
+                                    .border_1()
+                                    .border_color(theme.border),
+                            )
+                            .child(
+                                div()
+                                    .w(px(46.))
+                                    .flex_shrink_0()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("#{}", d.index)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(90.))
+                                    .flex_shrink_0()
+                                    .font_semibold()
+                                    .text_color(rgb(0x38BDF8))
+                                    .child(format!(
+                                        "{}{}",
+                                        d.prim.label(),
+                                        if d.gouraud { " [G]" } else { "" }
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(0x34D399))
+                                    .child(format!("fb=0x{:X}", d.fb_base_bytes)),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(0xF59E0B))
+                                    .child(format!("{tex_info} · {blend_info}")),
+                            )
+                            .child(div().text_color(theme.foreground).child(format!(
+                                "({},{})->({},{}) rgba={:02X}{:02X}{:02X}/{:02X}",
+                                d.vertices[0].x,
+                                d.vertices[0].y,
+                                d.vertices[1].x,
+                                d.vertices[1].y,
+                                c[0],
+                                c[1],
+                                c[2],
+                                c[3],
+                            )))
+                    })),
+            )
     }
 
     fn render_right_registers(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let ee = &self.machine.ee;
+        let t = &self.state.telemetry;
 
         v_flex()
             .w(px(276.))
@@ -1591,7 +1364,7 @@ impl Ps2Studio {
                                 div()
                                     .font_semibold()
                                     .text_color(rgb(0x38BDF8))
-                                    .child(format!("0x{:08X}", ee.pc)),
+                                    .child(format!("0x{:08X}", t.ee_pc)),
                             ),
                     )
                     .child(
@@ -1604,8 +1377,8 @@ impl Ps2Studio {
                             )
                             .child(div().text_color(theme.foreground).child(format!(
                                 "{:04X} / {:08X}",
-                                ee.cop0[cop0::PRID] & 0xFFFF,
-                                ee.cop0[cop0::STATUS]
+                                t.cop0_prid & 0xFFFF,
+                                t.cop0_status
                             ))),
                     )
                     .child(
@@ -1616,11 +1389,11 @@ impl Ps2Studio {
                                     .text_color(theme.muted_foreground)
                                     .child("Cycles / Insns"),
                             )
-                            .child(div().text_color(theme.foreground).child(format!(
-                                "{} / {}",
-                                self.machine.scheduler.cycle(),
-                                ee.insns_executed
-                            ))),
+                            .child(
+                                div()
+                                    .text_color(theme.foreground)
+                                    .child(format!("{} / {}", t.cycles, t.insns_executed)),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -1630,33 +1403,7 @@ impl Ps2Studio {
                                     .text_color(theme.muted_foreground)
                                     .child("JIT Code / Fused"),
                             )
-                            .child(div().text_color(rgb(0x34D399)).child({
-                                #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-                                if self.engine_mode == EngineMode::NativeX86Jit
-                                    && let Some(nj) = &self.native_jit
-                                {
-                                    format!(
-                                        "{}B · {} blk/{}c",
-                                        nj.stats.code_bytes_emitted,
-                                        nj.stats.blocks_compiled,
-                                        nj.stats.total_fused_consts
-                                    )
-                                } else {
-                                    format!(
-                                        "{} blk / {} const",
-                                        self.jit_cache.stats.blocks_compiled,
-                                        self.jit_cache.stats.total_fused_consts
-                                    )
-                                }
-                                #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
-                                {
-                                    format!(
-                                        "{} blk / {} const",
-                                        self.jit_cache.stats.blocks_compiled,
-                                        self.jit_cache.stats.total_fused_consts
-                                    )
-                                }
-                            })),
+                            .child(div().text_color(rgb(0x34D399)).child(t.jit_summary.clone())),
                     )
                     .child(
                         h_flex()
@@ -1668,10 +1415,9 @@ impl Ps2Studio {
                             )
                             .child(div().text_color(theme.foreground).child(format!(
                                 "{}t · {:04X} · {}w",
-                                ee.tlb.active_count(),
-                                self.machine.iop.pc & 0xFFFF,
-                                self.machine.hw.sif.ee_to_iop_words
-                                    + self.machine.hw.sif.iop_to_ee_words
+                                t.tlb_active,
+                                t.iop_pc & 0xFFFF,
+                                t.sif_words
                             ))),
                     )
                     .child(
@@ -1684,12 +1430,7 @@ impl Ps2Studio {
                             )
                             .child(div().text_color(rgb(0x38BDF8)).child(format!(
                                 "{}x · {}m · {}Δ",
-                                self.machine.vu1.xgkick_count,
-                                self.machine.vif1.mscal_launches,
-                                self.vulkan_renderer
-                                    .as_ref()
-                                    .map(|v| v.stats.gpu_triangles_drawn)
-                                    .unwrap_or(0)
+                                t.vu1_xgkick, t.vif1_mscal, t.gpu_triangles
                             ))),
                     )
                     .child(
@@ -1702,7 +1443,7 @@ impl Ps2Studio {
                             )
                             .child(div().text_color(theme.foreground).child(format!(
                                 "{}v · {}",
-                                self.machine.spu2.active_voice_count(),
+                                t.spu2_active_voices,
                                 self.format_pressed_buttons()
                             ))),
                     )
@@ -1716,14 +1457,14 @@ impl Ps2Studio {
                             )
                             .child(div().text_color(theme.foreground).child(format!(
                                 "{} · {:02}:{:02} · {}i",
-                                match self.machine.cdvd.disc_type {
+                                match t.cdvd_disc_type {
                                     CdvdDiscType::NoDisc => "NO",
                                     CdvdDiscType::Ps2Cd => "CD",
                                     CdvdDiscType::Ps2Dvd => "DVD",
                                 },
-                                self.machine.cdvd.rtc.hour,
-                                self.machine.cdvd.rtc.minute,
-                                self.machine.iop.irqs_delivered
+                                t.rtc_hour,
+                                t.rtc_minute,
+                                t.iop_irqs
                             ))),
                     ),
             )
@@ -1738,8 +1479,8 @@ impl Ps2Studio {
                     .font_family("monospace")
                     .text_xs()
                     .children((0..32usize).map(|idx| {
-                        let val = ee.gpr[idx];
-                        let changed = val != self.prev_gpr[idx];
+                        let val = t.ee_gpr[idx];
+                        let changed = val != t.prev_gpr[idx];
                         let lo64 = val as u64;
                         h_flex()
                             .px_1()
@@ -1771,46 +1512,148 @@ impl Ps2Studio {
 }
 
 impl Render for Ps2Studio {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = cx.theme().background;
         let fg = cx.theme().foreground;
         let muted_fg = cx.theme().muted_foreground;
         let active_tab_idx = self.active_tab as usize;
+        let t = &self.state.telemetry;
 
         let toolbar = self.render_toolbar(cx);
-        let left_sidebar = self.render_left_sidebar(cx);
-        let viewport = self.render_viewport(cx);
-        let active_pane = match self.active_tab {
-            ReTab::Disasm => self.render_disasm_pane(cx).into_any_element(),
-            ReTab::Decompiler => self.render_decompiler_pane(cx).into_any_element(),
-            ReTab::Memory => self.render_memory_pane(cx).into_any_element(),
-            ReTab::GsDraws => self.render_gs_draws_pane(cx).into_any_element(),
+        let main_body = if self.console_mode {
+            // Authentic PlayStation 2 4:3 CRT TV display aspect ratio (unsquishes
+            // 640x224 NTSC / 640x256 PAL interlaced field framebuffers vertically 2x).
+            let vp = window.viewport_size();
+            let avail_w = f32::from(vp.width).max(320.0);
+            let avail_h = (f32::from(vp.height) - 96.0).max(240.0);
+            let crt_w = (avail_h * (4.0 / 3.0)).min(avail_w);
+            let crt_h = crt_w * (3.0 / 4.0);
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .bg(rgb(0x000000))
+                .flex()
+                .items_center()
+                .justify_center()
+                .overflow_hidden()
+                .map(|this| {
+                    if let Some(frame) = &self.frame_image
+                        && t.draw_calls > 0
+                    {
+                        this.child(
+                            img(frame.clone())
+                                .w(px(crt_w))
+                                .h(px(crt_h))
+                                .object_fit(ObjectFit::Fill),
+                        )
+                    } else if !t.ee_stdout_lines.is_empty() {
+                        let tail: Vec<String> = t
+                            .ee_stdout_lines
+                            .iter()
+                            .rev()
+                            .take(18)
+                            .rev()
+                            .cloned()
+                            .collect();
+                        this.child(
+                            v_flex()
+                                .p_6()
+                                .gap_1()
+                                .font_family("monospace")
+                                .text_xs()
+                                .text_color(rgb(0x86EFAC))
+                                .child(div().font_semibold().text_color(rgb(0x38BDF8)).child(
+                                    format!("PlayStation 2 Powering On · {}", self.status_line()),
+                                ))
+                                .children(tail.into_iter().map(|l| div().child(l))),
+                        )
+                    } else {
+                        this.child(
+                            div()
+                                .text_sm()
+                                .text_color(muted_fg)
+                                .child("Powering on PlayStation 2..."),
+                        )
+                    }
+                })
+                .into_any_element()
+        } else {
+            let viewport = self.render_viewport(cx);
+            let left_sidebar = self.render_left_sidebar(cx);
+            let active_pane = match self.active_tab {
+                ReTab::Disasm => self.render_disasm_pane(cx).into_any_element(),
+                ReTab::Decompiler => self.render_decompiler_pane(cx).into_any_element(),
+                ReTab::Memory => self.render_memory_pane(cx).into_any_element(),
+                ReTab::GsDraws => self.render_gs_draws_pane(cx).into_any_element(),
+            };
+            let right_registers = self.render_right_registers(cx);
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(left_sidebar)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(viewport)
+                        .child(
+                            TabBar::new("re-tabs")
+                                .selected_index(active_tab_idx)
+                                .on_click(cx.listener(|this, idx: &usize, _, cx| {
+                                    this.active_tab = ReTab::from_index(*idx);
+                                    this.sync_inspect_request();
+                                    cx.notify();
+                                }))
+                                .child(Tab::new().label("Disassembler (R5900)"))
+                                .child(Tab::new().label("Decompiler (C-like)"))
+                                .child(Tab::new().label("Memory Hex"))
+                                .child(Tab::new().label("GS Draw Calls")),
+                        )
+                        .child(v_flex().flex_1().min_h_0().w_full().child(active_pane)),
+                )
+                .child(right_registers)
+                .into_any_element()
         };
-        let right_registers = self.render_right_registers(cx);
 
         v_flex()
             .id("ps2-studio-root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 let key = ev.keystroke.key.as_str();
+                if key.eq_ignore_ascii_case("f11") {
+                    this.console_mode = !this.console_mode;
+                    this.sync_inspect_request();
+                    cx.notify();
+                    return;
+                }
                 if key.eq_ignore_ascii_case("f5") {
-                    this.quick_save_state();
+                    this.status_override = None;
+                    this.emu.send(EmuCommand::QuickSave);
                     cx.notify();
                     return;
                 }
                 if key.eq_ignore_ascii_case("f8") {
-                    this.quick_load_state();
+                    this.status_override = None;
+                    this.emu.send(EmuCommand::QuickLoad);
                     cx.notify();
                     return;
                 }
                 if let Some(mask) = Self::map_key_to_pad(key) {
-                    this.machine.sio2.pad0.set_button(mask, true);
-                    cx.notify();
+                    this.emu.send(EmuCommand::SetButton {
+                        mask,
+                        pressed: true,
+                    });
                 }
             }))
             .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _, cx| {
                 if let Some(mask) = Self::map_key_to_pad(ev.keystroke.key.as_str()) {
-                    this.machine.sio2.pad0.set_button(mask, false);
+                    this.emu.send(EmuCommand::SetButton {
+                        mask,
+                        pressed: false,
+                    });
                     cx.notify();
                 }
             }))
@@ -1830,51 +1673,32 @@ impl Render for Ps2Studio {
                                 .gap_2()
                                 .items_center()
                                 .font_semibold()
-                                .child("PCSX2-RS · Bare-Metal PS2 Studio"),
+                                .child(if self.console_mode {
+                                    "PlayStation 2 · PCSX2-RS"
+                                } else {
+                                    "PCSX2-RS · Bare-Metal PS2 Studio"
+                                }),
                         )
-                        .child(div().text_color(muted_fg).child(self.status_note.clone())),
+                        .child(
+                            div()
+                                .text_color(muted_fg)
+                                .child(self.status_line().to_string()),
+                        ),
                 ),
             )
             .child(toolbar)
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(left_sidebar)
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(viewport)
-                            .child(
-                                TabBar::new("re-tabs")
-                                    .selected_index(active_tab_idx)
-                                    .on_click(cx.listener(|this, idx: &usize, _, cx| {
-                                        this.active_tab = ReTab::from_index(*idx);
-                                        cx.notify();
-                                    }))
-                                    .child(Tab::new().label("Disassembler (R5900)"))
-                                    .child(Tab::new().label("Decompiler (C-like)"))
-                                    .child(Tab::new().label("Memory Hex"))
-                                    .child(Tab::new().label("GS Draw Calls")),
-                            )
-                            .child(div().flex_1().min_h_0().w_full().child(active_pane)),
-                    )
-                    .child(right_registers),
-            )
+            .child(main_body)
             .child(
                 StatusBar::new()
                     .left(
                         div()
                             .text_xs()
-                            .text_color(if self.running {
+                            .text_color(if self.state.running {
                                 rgb(0x34D399)
                             } else {
                                 rgb(0xF59E0B)
                             })
-                            .child(if self.running {
+                            .child(if self.state.running {
                                 "● RUNNING"
                             } else {
                                 "❚❚ PAUSED"
@@ -1882,16 +1706,16 @@ impl Render for Ps2Studio {
                     )
                     .left(div().text_xs().text_color(muted_fg).child(format!(
                         "Breakpoints: {} · Patches: {} · MC0: {}R/{}W/{}E · ZTE:{} · Target: 2c / 4GB",
-                        self.machine.breakpoints.len(),
-                        self.live_patches.len(),
-                        self.machine.sio2.memcard0.reads,
-                        self.machine.sio2.memcard0.writes,
-                        self.machine.sio2.memcard0.erases,
-                        u8::from(self.machine.gs.test_1.zte),
+                        t.breakpoints_len,
+                        self.state.live_patches.len(),
+                        t.mc0_reads,
+                        t.mc0_writes,
+                        t.mc0_erases,
+                        u8::from(t.zte),
                     )))
                     .child(div().text_xs().text_color(muted_fg).child(format!(
                         "Pixels Rasterized: {}",
-                        self.machine.gs.stats.pixels_rasterized
+                        t.pixels_rasterized
                     ))),
             )
     }

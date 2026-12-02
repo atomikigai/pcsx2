@@ -341,6 +341,7 @@ impl VulkanGsRenderer {
                 &mem_props,
                 TEX_STAGING_BYTES,
                 vk::BufferUsageFlags::TRANSFER_SRC,
+                false,
             )?;
 
         let bindings = [vk::DescriptorSetLayoutBinding::default()
@@ -540,14 +541,18 @@ impl VulkanGsRenderer {
                 .depth_write_enable(false)
                 .depth_compare_op(vk::CompareOp::ALWAYS),
         ];
+        // Display scanout is always opaque (alpha cleared to 1.0); masking alpha writes
+        // prevents PS2 textures/sprites with texel.a == 0 from turning invisible in BGRA compositors.
+        let rgb_mask =
+            vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B;
         let blend_atts = [
             // 0: Opaque (ABE=0)
             [vk::PipelineColorBlendAttachmentState::default()
-                .color_write_mask(vk::ColorComponentFlags::RGBA)
+                .color_write_mask(rgb_mask)
                 .blend_enable(false)],
             // 1: Alpha blend (Cs*As + Cd*(1-As))
             [vk::PipelineColorBlendAttachmentState::default()
-                .color_write_mask(vk::ColorComponentFlags::RGBA)
+                .color_write_mask(rgb_mask)
                 .blend_enable(true)
                 .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
                 .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
@@ -557,7 +562,7 @@ impl VulkanGsRenderer {
                 .alpha_blend_op(vk::BlendOp::ADD)],
             // 2: Additive blend (Cs*As + Cd) for PS2 glow/orb/particle passes
             [vk::PipelineColorBlendAttachmentState::default()
-                .color_write_mask(vk::ColorComponentFlags::RGBA)
+                .color_write_mask(rgb_mask)
                 .blend_enable(true)
                 .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
                 .dst_color_blend_factor(vk::BlendFactor::ONE)
@@ -567,7 +572,7 @@ impl VulkanGsRenderer {
                 .alpha_blend_op(vk::BlendOp::ADD)],
             // 3: Reverse-subtract blend (Cd - Cs*As) for PS2 ALPHA_1 (a=2, b=0, d=1) letterbox/darkening
             [vk::PipelineColorBlendAttachmentState::default()
-                .color_write_mask(vk::ColorComponentFlags::RGBA)
+                .color_write_mask(rgb_mask)
                 .blend_enable(true)
                 .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
                 .dst_color_blend_factor(vk::BlendFactor::ONE)
@@ -634,12 +639,14 @@ impl VulkanGsRenderer {
             &mem_props,
             vbuf_bytes,
             vk::BufferUsageFlags::VERTEX_BUFFER,
+            false,
         )?;
         let (staging_buf, staging_mem, staging_mapped, staging_alloc_bytes) = create_host_buffer(
             &device,
             &mem_props,
             frame_bytes,
             vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+            true,
         )?;
 
         let cmd_pool = unsafe {
@@ -870,6 +877,7 @@ impl VulkanGsRenderer {
         if let Some(old_hash) = self.tex_slots[victim].hash.take() {
             self.tex_hash_map.remove(&old_hash);
         }
+        self.frame_tex_map.retain(|_, &mut s| s != victim);
         self.tex_slots[victim].hash = Some(hash);
         self.tex_slots[victim].last_used_frame = frame_id;
         self.tex_hash_map.insert(hash, victim);
@@ -1109,6 +1117,7 @@ impl VulkanGsRenderer {
                 &self.mem_props,
                 frame_bytes,
                 vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+                true,
             )?;
 
         unsafe {
@@ -1195,10 +1204,15 @@ impl VulkanGsRenderer {
         call_slots.resize(filtered.len(), 0);
         let mut pending = std::mem::take(&mut self.pending_uploads_scratch);
         pending.clear();
-        self.frame_tex_map.clear();
+        // Keep `frame_tex_map` across frames (its key includes `dc.vram_gen`), skipping
+        // redundant VRAM hashing when VRAM hasn't been written since the previous frame!
+        if self.frame_tex_map.len() > 256 {
+            self.frame_tex_map.clear();
+        }
 
         let mut staging_cursor = 0usize;
         let mut unique_tex_count = 0u32;
+        let mut frame_seen_slots = [false; MAX_TEX_SLOTS];
 
         for (i, dc) in filtered.iter().enumerate() {
             if !dc.textured {
@@ -1217,6 +1231,14 @@ impl VulkanGsRenderer {
                 dc.vram_gen,
             );
             if let Some(&slot_idx) = self.frame_tex_map.get(&key) {
+                if !frame_seen_slots[slot_idx] {
+                    frame_seen_slots[slot_idx] = true;
+                    unique_tex_count += 1;
+                    self.tex_slots[slot_idx].last_used_frame = frame_id;
+                    if slot_idx != 0 {
+                        self.stats.texture_cache_hits += 1;
+                    }
+                }
                 call_slots[i] = slot_idx;
                 continue;
             }
@@ -1225,6 +1247,7 @@ impl VulkanGsRenderer {
             let hash = gs.texture_content_hash(&dc.tex0);
             if let Some(&slot_idx) = self.tex_hash_map.get(&hash) {
                 self.tex_slots[slot_idx].last_used_frame = frame_id;
+                frame_seen_slots[slot_idx] = true;
                 self.stats.texture_cache_hits += 1;
                 self.frame_tex_map.insert(key, slot_idx);
                 call_slots[i] = slot_idx;
@@ -1280,6 +1303,7 @@ impl VulkanGsRenderer {
                 height: h,
             });
             staging_cursor = buf_offset + byte_len;
+            frame_seen_slots[slot_idx] = true;
             self.frame_tex_map.insert(key, slot_idx);
             call_slots[i] = slot_idx;
         }
@@ -1340,11 +1364,7 @@ impl VulkanGsRenderer {
                 255.0
             };
             GpuVertex {
-                pos_ndc: [
-                    (v.x as f32 / w) * 2.0 - 1.0,
-                    (v.y as f32 / h) * 2.0 - 1.0,
-                    layer_z,
-                ],
+                pos_ndc: [(v.fx / w) * 2.0 - 1.0, (v.fy / h) * 2.0 - 1.0, layer_z],
                 color: [
                     c[0] as f32 / rgb_div,
                     c[1] as f32 / rgb_div,
@@ -1487,6 +1507,8 @@ impl VulkanGsRenderer {
                     let tl = Vertex {
                         x: v0.x.min(v1.x),
                         y: v0.y.min(v1.y),
+                        fx: v0.fx.min(v1.fx),
+                        fy: v0.fy.min(v1.fy),
                         u: v0.u,
                         v: v0.v,
                         ..v1
@@ -1494,6 +1516,8 @@ impl VulkanGsRenderer {
                     let tr = Vertex {
                         x: v0.x.max(v1.x),
                         y: v0.y.min(v1.y),
+                        fx: v0.fx.max(v1.fx),
+                        fy: v0.fy.min(v1.fy),
                         u: v1.u,
                         v: v0.v,
                         ..v1
@@ -1501,6 +1525,8 @@ impl VulkanGsRenderer {
                     let bl = Vertex {
                         x: v0.x.min(v1.x),
                         y: v0.y.max(v1.y),
+                        fx: v0.fx.min(v1.fx),
+                        fy: v0.fy.max(v1.fy),
                         u: v0.u,
                         v: v1.v,
                         ..v1
@@ -1508,6 +1534,8 @@ impl VulkanGsRenderer {
                     let br = Vertex {
                         x: v0.x.max(v1.x),
                         y: v0.y.max(v1.y),
+                        fx: v0.fx.max(v1.fx),
+                        fy: v0.fy.max(v1.fy),
                         u: v1.u,
                         v: v1.v,
                         ..v1
@@ -1557,8 +1585,8 @@ impl VulkanGsRenderer {
                     let v0 = dc.vertices[0];
                     let v1 = dc.vertices[1];
                     let flat_color = if dc.gouraud { None } else { Some(v1.rgba) };
-                    let dx = (v1.x - v0.x) as f32;
-                    let dy = (v1.y - v0.y) as f32;
+                    let dx = v1.fx - v0.fx;
+                    let dy = v1.fy - v0.fy;
                     let len = (dx * dx + dy * dy).sqrt().max(1.0);
                     // Shift to Vulkan pixel centers (+0.5 px) and extrude ±0.5 px along normal
                     let cx = 1.0 / w;
@@ -2093,6 +2121,7 @@ fn create_host_buffer(
     mem_props: &vk::PhysicalDeviceMemoryProperties,
     size_bytes: usize,
     usage: vk::BufferUsageFlags,
+    prefer_cached: bool,
 ) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8, u64), String> {
     let buf = unsafe {
         device.create_buffer(
@@ -2105,11 +2134,24 @@ fn create_host_buffer(
     }
     .map_err(|e| format!("vkCreateBuffer: {e}"))?;
     let req = unsafe { device.get_buffer_memory_requirements(buf) };
-    let mem_type = find_memory_type(
-        mem_props,
-        req.memory_type_bits,
-        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-    )
+    let mem_type = if prefer_cached {
+        find_memory_type(
+            mem_props,
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT
+                | vk::MemoryPropertyFlags::HOST_CACHED,
+        )
+    } else {
+        None
+    }
+    .or_else(|| {
+        find_memory_type(
+            mem_props,
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )
+    })
     .ok_or_else(|| "no HOST_VISIBLE|HOST_COHERENT memory type".to_string())?;
     let mem = unsafe {
         device.allocate_memory(

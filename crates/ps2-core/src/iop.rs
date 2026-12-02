@@ -1173,18 +1173,36 @@ impl IopCpu {
         let to_spu = (ch.chcr & 1) != 0;
         let mut addr = ch.madr & 0x001F_FFFC;
 
-        if matches!(ch.chcr, 0x0100_0201 | 0x0100_0200) && words > 0 {
-            for _ in 0..words {
-                if to_spu {
-                    let w = Self::read_iop_ram_u32(mem, addr);
-                    spu2.write_dma_word(core_idx, w);
-                } else {
-                    let w = spu2.read_dma_word(core_idx);
-                    Self::write_iop_ram_u32(mem, addr, w);
+        let adma_active = to_spu && spu2.is_adma_enabled(core_idx);
+        if (ch.chcr & (1 << 24)) != 0 && words > 0 {
+            if adma_active {
+                let total_bytes = (words as usize) * 4;
+                let mut cur = addr as usize;
+                let mut rem = total_bytes;
+                let mut chunk = [0u8; 1024];
+                while rem >= 1024 {
+                    let ram = mem.iop_ram();
+                    for (i, dst) in chunk.iter_mut().enumerate() {
+                        *dst = ram[(cur + i) & (IOP_RAM_SIZE - 1)];
+                    }
+                    spu2.push_adma_chunk(core_idx, &chunk);
+                    cur = (cur + 1024) & (IOP_RAM_SIZE - 1);
+                    rem -= 1024;
                 }
-                addr = (addr + 4) & 0x001F_FFFC;
+                ch.madr = (addr.wrapping_add(total_bytes as u32)) & 0x001F_FFFC;
+            } else {
+                for _ in 0..words {
+                    if to_spu {
+                        let w = Self::read_iop_ram_u32(mem, addr);
+                        spu2.write_dma_word(core_idx, w);
+                    } else {
+                        let w = spu2.read_dma_word(core_idx);
+                        Self::write_iop_ram_u32(mem, addr, w);
+                    }
+                    addr = (addr + 4) & 0x001F_FFFC;
+                }
+                ch.madr = addr;
             }
-            ch.madr = addr;
         }
         self.dma_transfers += 1;
         // Schedule DMA4/DMA7 completion IRQ at realistic hardware timing:

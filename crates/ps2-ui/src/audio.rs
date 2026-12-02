@@ -41,8 +41,8 @@ impl HostAudioOut {
             };
         };
 
-        // Bounded to 4 frames (~66 ms) to keep audio latency tight & prevent unbounded buffering.
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(4);
+        // Bounded to 8 frames (~133 ms) so PipeWire never starves on brief jitter while keeping latency low.
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
         let worker = thread::Builder::new()
             .name("ps2-spu2-audio".to_string())
             .spawn(move || {
@@ -107,7 +107,7 @@ fn spawn_audio_sink() -> (&'static str, Option<Child>) {
             "--format=s16le",
             "--rate=48000",
             "--channels=2",
-            "--latency-msec=30",
+            "--latency-msec=60",
             "--client-name=PCSX2-RS",
             "--stream-name=SPU2 48kHz",
         ])
