@@ -12,8 +12,8 @@ use crate::swizzle::{
 /// PS2 GS VRAM size: 4 MiB.
 pub const GS_VRAM_SIZE: usize = 4 * 1024 * 1024;
 
-/// Maximum draw calls retained per frame for live RE inspection.
-pub const MAX_CAPTURED_DRAW_CALLS: usize = 512;
+/// Maximum draw calls retained per frame for live RE inspection and Vulkan GPU batching.
+pub const MAX_CAPTURED_DRAW_CALLS: usize = 4096;
 
 /// GS internal register addresses (used by `A+D` and `REGLIST` GIF transfers).
 pub mod reg {

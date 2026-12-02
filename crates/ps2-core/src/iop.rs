@@ -176,6 +176,7 @@ pub struct IopCpu {
     pub dma_sio2_out: IopDmaChannel,
     pub(crate) sif1_rem_words: u32,
     pub(crate) sif1_end: bool,
+    spu_dma_irq_delay: [u32; 2],
 
     pub enabled: bool,
     pub halted: bool,
@@ -230,6 +231,7 @@ impl IopCpu {
             dma_sio2_out: IopDmaChannel::default(),
             sif1_rem_words: 0,
             sif1_end: false,
+            spu_dma_irq_delay: [0; 2],
             enabled: false,
             halted: false,
             insns_executed: 0,
@@ -263,6 +265,7 @@ impl IopCpu {
         self.dmacen = 1;
         self.sif1_rem_words = 0;
         self.sif1_end = false;
+        self.spu_dma_irq_delay = [0; 2];
         self.timers = [
             IopTimer::new(false),
             IopTimer::new(false),
@@ -361,6 +364,22 @@ impl IopCpu {
         for (idx, timer) in self.timers.iter_mut().enumerate() {
             if timer.tick(iop_cycles, idx) {
                 self.i_stat |= TIMER_IRQS[idx];
+            }
+        }
+        // Complete scheduled SPU2 Core 0 (ch4) / Core 1 (ch7) DMA transfers with realistic latency
+        // so LIBSD ADMA callbacks return via RFE cleanly instead of re-entering DMACMAN infinitely.
+        if self.spu_dma_irq_delay[0] > 0 {
+            self.spu_dma_irq_delay[0] = self.spu_dma_irq_delay[0].saturating_sub(iop_cycles);
+            if self.spu_dma_irq_delay[0] == 0 {
+                self.dma_spu0.chcr &= !(1 << 24);
+                self.raise_dma_irq(4);
+            }
+        }
+        if self.spu_dma_irq_delay[1] > 0 {
+            self.spu_dma_irq_delay[1] = self.spu_dma_irq_delay[1].saturating_sub(iop_cycles);
+            if self.spu_dma_irq_delay[1] == 0 {
+                self.dma_spu1.chcr &= !(1 << 24);
+                self.raise_dma_irq2(0);
             }
         }
     }
@@ -958,6 +977,9 @@ impl IopCpu {
             }
         } else if (0x1F80_8200..=0x1F80_8283).contains(&paddr) {
             sio2.write32(paddr - 0x1F80_8200, val);
+            if (self.dma_sio2_out.chcr & (1 << 24)) != 0 && sio2.has_output() {
+                self.exec_sio2_out_dma(mem, sio2);
+            }
             if sio2.take_irq_pending() {
                 self.raise_irq(iop_irq::SIO2);
             }
@@ -1045,7 +1067,7 @@ impl IopCpu {
                 0x1F80_1554 => self.dma_sio2_out.bcr = val,
                 0x1F80_1558 => {
                     self.dma_sio2_out.chcr = val;
-                    if (val & (1 << 24)) != 0 {
+                    if (val & (1 << 24)) != 0 && sio2.has_output() {
                         self.exec_sio2_out_dma(mem, sio2);
                     }
                 }
@@ -1155,29 +1177,37 @@ impl IopCpu {
             }
             ch.madr = addr;
         }
-        ch.chcr &= !(1 << 24);
         self.dma_transfers += 1;
-        if core_idx == 0 {
-            self.raise_dma_irq(4);
-        } else {
-            self.raise_dma_irq2(0);
-        }
+        // Schedule DMA4/DMA7 completion IRQ after realistic SPU2 transfer latency so ADMA
+        // callbacks cannot starve the IOP inside DMACMAN's IRQ dispatch loop.
+        let delay = words.saturating_mul(4).clamp(1024, 16_384);
+        self.spu_dma_irq_delay[core_idx] = delay;
     }
 
     /// Executes IOP DMA ch11 (`SIO2in`: IOP RAM → SIO2 FIFO_IN).
-    fn exec_sio2_in_dma(&mut self, mem: &MemoryMap, sio2: &mut Sio2) {
+    fn exec_sio2_in_dma(&mut self, mem: &mut MemoryMap, sio2: &mut Sio2) {
         let bs = self.dma_sio2_in.bcr & 0xFFFF;
         let ba = (self.dma_sio2_in.bcr >> 16) & 0xFFFF;
         let bytes = bs.saturating_mul(ba).saturating_mul(4);
         let mut addr = self.dma_sio2_in.madr & 0x001F_FFFF;
 
-        if self.dma_sio2_in.chcr == 0x0100_0201 && bytes > 0 {
+        if (self.dma_sio2_in.chcr & 1) != 0 && bytes > 0 {
+            sio2.dma_block_size = (bs as usize) * 4;
             for _ in 0..bytes {
                 let b = mem.iop_ram()[(addr as usize) & (IOP_RAM_SIZE - 1)];
                 sio2.write8(0x60, b);
                 addr = addr.wrapping_add(1) & 0x001F_FFFF;
             }
             self.dma_sio2_in.madr = addr;
+            if (sio2.ctrl & 0x01) != 0 {
+                sio2.execute_transfer();
+                if (self.dma_sio2_out.chcr & (1 << 24)) != 0 && sio2.has_output() {
+                    self.exec_sio2_out_dma(mem, sio2);
+                }
+                if sio2.take_irq_pending() {
+                    self.raise_irq(iop_irq::SIO2);
+                }
+            }
         }
         self.dma_sio2_in.chcr &= !(1 << 24);
         self.dma_transfers += 1;
@@ -1191,7 +1221,7 @@ impl IopCpu {
         let bytes = bs.saturating_mul(ba).saturating_mul(4);
         let mut addr = self.dma_sio2_out.madr & 0x001F_FFFF;
 
-        if self.dma_sio2_out.chcr == 0x4100_0200 && bytes > 0 {
+        if (self.dma_sio2_out.chcr & 1) == 0 && bytes > 0 {
             for _ in 0..bytes {
                 let b = sio2.read8(0x64);
                 mem.iop_ram_mut()[(addr as usize) & (IOP_RAM_SIZE - 1)] = b;

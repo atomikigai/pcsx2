@@ -2976,3 +2976,233 @@ fn streaming_iso_file_read_dvd_2064_dma_and_eeload_fast_boot_patch() {
 
     let _ = std::fs::remove_file(&tmp_path);
 }
+
+#[test]
+fn sio2_dma_dualshock2_pressure_ipu_to_from_dma_and_vulkan_dynamic_resize() {
+    use ps2_core::{Ps2Machine, sio2::button};
+    use ps2_gs::{GsState, VulkanGsRenderer};
+
+    let mut m = Ps2Machine::new();
+
+    // 1. SIO2 DMA11 (SIO2in) + DMA12 (SIO2out) + CTRL=0x3BD (SIO2MAN_RESET | START_TRANSFER)
+    // Enable DualShock 2 0x79 pressure mode (0x4F), then poll 0x42 with CROSS held!
+    let pkt_4f: [u8; 9] = [0x01, 0x4F, 0x00, 0xFF, 0xFF, 0x03, 0x00, 0x00, 0x00];
+    let pkt_42: [u8; 21] = {
+        let mut p = [0u8; 21];
+        p[0] = 0x01;
+        p[1] = 0x42;
+        p
+    };
+    m.sio2.pad0.set_button(button::CROSS, true);
+    let reply_4f = m.sio2.pad0.process_packet(&pkt_4f);
+    assert_eq!(reply_4f[2], 0x5A);
+    assert_eq!(reply_4f[8], 0x5A);
+    assert!(m.sio2.pad0.pressure_mode);
+
+    // Put pkt_42 in IOP RAM at 0x10000 and arm DMA11 (bs=8 words=32B, ba=1) + DMA12 -> 0x10100
+    m.mem.iop_ram_mut()[0x10000..0x10000 + 21].copy_from_slice(&pkt_42);
+    // SEND3[0]: port=0, in_len=21 (bits 8..16), out_len=21 (bits 18..26)
+    let send3_0 = (21u32 << 8) | (21u32 << 18);
+    m.iop.write32(
+        0x1F80_8200,
+        send3_0,
+        &mut m.mem,
+        &mut m.hw.sif,
+        &mut m.spu2,
+        &mut m.sio2,
+        &mut m.cdvd,
+    );
+    // Arm DMA12 (SIO2out) BEFORE CTRL=0x3BD
+    m.iop.write32(
+        0x1F80_1550,
+        0x10100,
+        &mut m.mem,
+        &mut m.hw.sif,
+        &mut m.spu2,
+        &mut m.sio2,
+        &mut m.cdvd,
+    );
+    m.iop.write32(
+        0x1F80_1554,
+        (1 << 16) | 8,
+        &mut m.mem,
+        &mut m.hw.sif,
+        &mut m.spu2,
+        &mut m.sio2,
+        &mut m.cdvd,
+    );
+    m.iop.write32(
+        0x1F80_1558,
+        0x4100_0200,
+        &mut m.mem,
+        &mut m.hw.sif,
+        &mut m.spu2,
+        &mut m.sio2,
+        &mut m.cdvd,
+    );
+    // Run DMA11 (SIO2in)
+    m.iop.write32(
+        0x1F80_1540,
+        0x10000,
+        &mut m.mem,
+        &mut m.hw.sif,
+        &mut m.spu2,
+        &mut m.sio2,
+        &mut m.cdvd,
+    );
+    m.iop.write32(
+        0x1F80_1544,
+        (1 << 16) | 8,
+        &mut m.mem,
+        &mut m.hw.sif,
+        &mut m.spu2,
+        &mut m.sio2,
+        &mut m.cdvd,
+    );
+    m.iop.write32(
+        0x1F80_1548,
+        0x4100_0201,
+        &mut m.mem,
+        &mut m.hw.sif,
+        &mut m.spu2,
+        &mut m.sio2,
+        &mut m.cdvd,
+    );
+    // Trigger SIO2_CTRL = 0x3BD (must NOT clear fifo_in before executing!)
+    m.iop.write32(
+        0x1F80_8268,
+        0x03BD,
+        &mut m.mem,
+        &mut m.hw.sif,
+        &mut m.spu2,
+        &mut m.sio2,
+        &mut m.cdvd,
+    );
+    assert_eq!(m.sio2.recv1, 0x0000_1100);
+    assert_eq!(m.mem.iop_ram()[0x10101], 0x79, "DualShock2 0x79 mode ID");
+    assert_eq!(m.mem.iop_ram()[0x10102], 0x5A);
+    let btn_word = u16::from_le_bytes([m.mem.iop_ram()[0x10103], m.mem.iop_ram()[0x10104]]);
+    assert_eq!(
+        btn_word & button::CROSS,
+        0,
+        "CROSS must be active-low pressed"
+    );
+    assert_eq!(
+        m.mem.iop_ram()[0x10109 + 6],
+        0xFF,
+        "CROSS pressure byte must be 0xFF"
+    );
+    assert_eq!(
+        m.mem.iop_ram()[0x10109 + 5],
+        0x00,
+        "CIRCLE pressure byte must be 0x00"
+    );
+
+    // 2. IPU MPEG-2 FDEC BUSY flow control + toIPU DMA ch4 (0x1000_B400)
+    m.hw.write32(0x2000, 0x4000_0000); // FDEC(0) on empty FIFO -> BUSY=1!
+    assert_ne!(
+        m.hw.read32(0x2010) & (1 << 31),
+        0,
+        "IPU_CTRL.BUSY must stall when FIFO empty"
+    );
+    // Place MPEG-2 sequence header start code 0x0000_01B3 in EE RAM at 0x0015_0000 and DMA via toIPU
+    let mpeg_hdr: [u8; 16] = [
+        0x00, 0x00, 0x01, 0xB3, 0x28, 0x01, 0xE0, 0x14, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    m.mem.ram_mut()[0x0015_0000..0x0015_0010].copy_from_slice(&mpeg_hdr);
+    m.dmac.write32_with_ipu(
+        0xB410,
+        0x0015_0000,
+        &mut m.mem,
+        &mut m.gs,
+        &mut m.hw.sif,
+        Some(&mut m.hw.ipu),
+        &mut m.vif0,
+        &mut m.vif1,
+        &mut m.vu0,
+        &mut m.vu1,
+    );
+    m.dmac.write32_with_ipu(
+        0xB420,
+        1,
+        &mut m.mem,
+        &mut m.gs,
+        &mut m.hw.sif,
+        Some(&mut m.hw.ipu),
+        &mut m.vif0,
+        &mut m.vif1,
+        &mut m.vu0,
+        &mut m.vu1,
+    );
+    m.dmac.write32_with_ipu(
+        0xB400,
+        0x0101,
+        &mut m.mem,
+        &mut m.gs,
+        &mut m.hw.sif,
+        Some(&mut m.hw.ipu),
+        &mut m.vif0,
+        &mut m.vif1,
+        &mut m.vu0,
+        &mut m.vu1,
+    );
+    assert_eq!(
+        m.hw.read32(0x2010) & (1 << 31),
+        0,
+        "toIPU refill must resolve pending FDEC"
+    );
+    assert_eq!(
+        m.hw.read32(0x2000),
+        0x0000_01B3,
+        "FDEC must latch MPEG-2 start code 0x000001B3"
+    );
+    assert_ne!(
+        m.hw.read32(0x2010) & (1 << 15),
+        0,
+        "IPU_CTRL.SCD must detect 0x000001 start code"
+    );
+
+    // 3. Vulkan Dynamic Resolution Resize (320x224 -> 640x256 -> 512x512)
+    if let Ok(mut vk) = VulkanGsRenderer::new(320, 224) {
+        let mut gs = GsState::new();
+        gs.fb_width = 640;
+        gs.fb_height = 256;
+        gs.write_internal_reg(0x40, (639u64 << 16) | (255u64 << 48));
+        gs.write_internal_reg(0x00, 0x0006); // Sprite
+        gs.write_internal_reg(0x01, 0x80FF_8020);
+        gs.write_internal_reg(0x05, 0);
+        gs.write_internal_reg(
+            0x05,
+            ((640u64 << 4) & 0xFFFF) | (((256u64 << 4) & 0xFFFF) << 16),
+        );
+        let mut rgba = Vec::new();
+        let tris = vk
+            .render_scene(&gs, Some(&mut rgba))
+            .expect("Vulkan dynamic resize 640x256");
+        assert_eq!(tris, 2);
+        assert_eq!(vk.stats.width, 640);
+        assert_eq!(vk.stats.height, 256);
+        assert_eq!(rgba.len(), 640 * 256 * 4);
+        let center = (128 * 640 + 320) * 4;
+        assert_eq!(&rgba[center..center + 3], &[0x20, 0x80, 0xFF]);
+
+        // Resize again to Yakuza's 512x512 PAL resolution
+        gs.clear_frame_capture();
+        gs.fb_width = 512;
+        gs.fb_height = 512;
+        gs.write_internal_reg(0x40, (511u64 << 16) | (511u64 << 48));
+        gs.write_internal_reg(0x01, 0x8020_FF40);
+        gs.write_internal_reg(0x05, 0);
+        gs.write_internal_reg(
+            0x05,
+            ((512u64 << 4) & 0xFFFF) | (((512u64 << 4) & 0xFFFF) << 16),
+        );
+        vk.render_scene(&gs, Some(&mut rgba))
+            .expect("Vulkan dynamic resize 512x512");
+        assert_eq!(vk.stats.width, 512);
+        assert_eq!(vk.stats.height, 512);
+        assert_eq!(rgba.len(), 512 * 512 * 4);
+        let c2 = (256 * 512 + 256) * 4;
+        assert_eq!(&rgba[c2..c2 + 3], &[0x40, 0xFF, 0x20]);
+    }
+}

@@ -112,6 +112,9 @@ enum Command {
         /// Skip OSDSYS intro via authentic BIOS EELOAD FastBoot into the mounted ISO's BOOT2 ELF.
         #[arg(long, default_value_t = false)]
         fast_boot: bool,
+        /// Optional EE cycle at which to press DualShock 2 Cross (✕) for 50M cycles (for automated menu testing).
+        #[arg(long)]
+        press_cross_at: Option<u64>,
     },
 }
 
@@ -519,6 +522,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             dump_ppm,
             iso,
             fast_boot,
+            press_cross_at,
         } => {
             let (mut machine, report) = load_machine_and_report(file.as_ref())?;
             if let Some(iso_path) = &iso {
@@ -548,6 +552,13 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 let mut ran = 0u64;
                 let mut cleared_last = false;
                 while ran < cycles && !machine.ee.halted {
+                    if let Some(at) = press_cross_at {
+                        let held = ran >= at && ran < at + 50_000_000;
+                        machine
+                            .sio2
+                            .pad0
+                            .set_button(ps2_core::sio2::button::CROSS, held);
+                    }
                     if !cleared_last && cycles > 5_000_000 && ran >= cycles - 5_000_000 {
                         machine.gs.clear_frame_capture();
                         cleared_last = true;
@@ -698,7 +709,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 );
             }
             println!(
-                "GS: fb={}x{} fbp=0x{:X} disp={:?} pmode=0x{:X} dispfb1=0x{:X} dispfb2=0x{:X} scissor={:?} xyoff={:?} draws={} pixels={} gif_qwords={} vu1_mscal={} vu1_xgkicks={} vu1_insns={} frames={} · CDVD s_cmds={:02X?}",
+                "GS: fb={}x{} fbp=0x{:X} disp={:?} pmode=0x{:X} dispfb1=0x{:X} dispfb2=0x{:X} scissor={:?} xyoff={:?} draws={} pixels={} gif_qwords={} vu1_mscal={} vu1_xgkicks={} vu1_insns={} frames={} · SIO2 pkts={} pad_polls={} · CDVD sectors={} n_cmds={:02X?} s_cmds={:02X?}",
                 machine.gs.fb_width,
                 machine.gs.fb_height,
                 machine.gs.fb_base_bytes,
@@ -715,6 +726,10 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 machine.vu1.xgkick_count,
                 machine.vu1.insns_executed,
                 machine.gs.stats.frames_presented,
+                machine.sio2.packets_processed,
+                machine.sio2.pad0.poll_count,
+                machine.cdvd.sectors_read,
+                machine.cdvd.last_n_cmds,
                 machine.cdvd.last_s_cmds,
             );
             println!("Recent DMA:");

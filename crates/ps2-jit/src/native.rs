@@ -810,7 +810,7 @@ fn emit_ir_op(
             offset,
         } => {
             let b = rc.read_gpr(em, base);
-            em.mov_rr64(Reg64::Rax, b);
+            em.mov_rr32(Reg64::Rax, b);
             if offset != 0 {
                 em.add_ri32(Reg64::Rax, offset as i32);
             }
@@ -835,7 +835,7 @@ fn emit_ir_op(
             offset,
         } => {
             let b = rc.read_gpr(em, base);
-            em.mov_rr64(Reg64::Rax, b);
+            em.mov_rr32(Reg64::Rax, b);
             if offset != 0 {
                 em.add_ri32(Reg64::Rax, offset as i32);
             }
@@ -858,7 +858,7 @@ fn emit_ir_op(
             offset,
         } => {
             let b = rc.read_gpr(em, base);
-            em.mov_rr64(Reg64::Rax, b);
+            em.mov_rr32(Reg64::Rax, b);
             if offset != 0 {
                 em.add_ri32(Reg64::Rax, offset as i32);
             }
@@ -883,7 +883,7 @@ fn emit_ir_op(
             offset,
         } => {
             let b = rc.read_gpr(em, base);
-            em.mov_rr64(Reg64::Rax, b);
+            em.mov_rr32(Reg64::Rax, b);
             if offset != 0 {
                 em.add_ri32(Reg64::Rax, offset as i32);
             }
@@ -1044,7 +1044,7 @@ fn emit_ir_op(
             offset,
         } => {
             let b = rc.read_gpr(em, base);
-            em.mov_rr64(Reg64::Rax, b);
+            em.mov_rr32(Reg64::Rax, b);
             if offset != 0 {
                 em.add_ri32(Reg64::Rax, offset as i32);
             }
@@ -1068,7 +1068,7 @@ fn emit_ir_op(
             offset,
         } => {
             let b = rc.read_gpr(em, base);
-            em.mov_rr64(Reg64::Rax, b);
+            em.mov_rr32(Reg64::Rax, b);
             if offset != 0 {
                 em.add_ri32(Reg64::Rax, offset as i32);
             }

@@ -1722,7 +1722,15 @@ impl EeCpu {
         let resolved = self.translate_vaddr(addr, false);
         match resolved.region {
             MemRegion::GsPriv => gs.read_priv(resolved.offset as u32),
-            MemRegion::EeIo => self.bus_read32(addr, mem, dmac, hw, gs) as u64,
+            MemRegion::EeIo => {
+                let lo = self.bus_read32(addr, mem, dmac, hw, gs) as u64;
+                if matches!(resolved.offset, 0x2000 | 0x2030) {
+                    let hi = self.bus_read32(addr.wrapping_add(4), mem, dmac, hw, gs) as u64;
+                    lo | (hi << 32)
+                } else {
+                    lo
+                }
+            }
             _ => mem.read_u64_raw(resolved),
         }
     }
@@ -1787,12 +1795,13 @@ impl EeCpu {
         match resolved.region {
             MemRegion::EeIo => {
                 if (0x8000..=0xE070).contains(&resolved.offset) {
-                    dmac.write32(
+                    dmac.write32_with_ipu(
                         resolved.offset,
                         val,
                         mem,
                         gs,
                         &mut hw.sif,
+                        Some(&mut hw.ipu),
                         vif0,
                         vif1,
                         vu0,
@@ -1838,7 +1847,7 @@ impl EeCpu {
         val: u128,
         mem: &mut MemoryMap,
         _dmac: &mut Dmac,
-        _hw: &mut EeHw,
+        hw: &mut EeHw,
         gs: &mut GsState,
         vif0: &mut VifUnit,
         vif1: &mut VifUnit,
@@ -1857,6 +1866,10 @@ impl EeCpu {
             }
             if (0x6000..0x7000).contains(&resolved.offset) {
                 gs.push_gif_qword(val);
+                return;
+            }
+            if (0x7010..0x7020).contains(&resolved.offset) {
+                hw.ipu.push_in_qword(val);
                 return;
             }
         }

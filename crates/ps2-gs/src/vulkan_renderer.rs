@@ -19,7 +19,7 @@ use crate::software::{DrawCallRecord, GsState, PrimKind, Vertex};
 
 const VERT_SPV: &[u8] = include_bytes!("../shaders/gs_prim.vert.spv");
 const FRAG_SPV: &[u8] = include_bytes!("../shaders/gs_prim.frag.spv");
-const MAX_GPU_VERTICES: usize = 65_536;
+const MAX_GPU_VERTICES: usize = 131_072;
 const TEX_SLOT_DIM: u32 = 256;
 
 /// Linux DRM FourCC for `R8G8B8A8` (`DRM_FORMAT_ABGR8888`, `'A','B','2','4'`).
@@ -102,6 +102,7 @@ pub struct VulkanGsRenderer {
     fence: vk::Fence,
 
     // Color & Depth attachments + optional DMA-BUF zero-copy exporter
+    mem_props: vk::PhysicalDeviceMemoryProperties,
     color_format: ColorTargetFormat,
     color_alloc_size: u64,
     #[cfg(unix)]
@@ -511,7 +512,7 @@ impl VulkanGsRenderer {
         let color_blending =
             vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
 
-        let dynamic_states = [vk::DynamicState::SCISSOR];
+        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
         let dynamic_state =
             vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
@@ -589,6 +590,7 @@ impl VulkanGsRenderer {
             cmd_pool,
             cmd_buf,
             fence,
+            mem_props,
             color_format,
             color_alloc_size: color_bytes,
             #[cfg(unix)]
@@ -812,13 +814,113 @@ impl VulkanGsRenderer {
         Ok(())
     }
 
-    /// Renders an entire `GsState` scene: checks FNV-1a VRAM/CLUT texture hash cache
-    /// (skipping redundant GPU uploads on cache hit!) and rasterizes via `vkCmdDraw`.
+    /// Dynamically resizes the Vulkan color/depth render targets, framebuffer, and readback
+    /// staging buffer to match PS2 GS resolution switches (e.g. `320×224` -> `640×256` -> `512×512`)
+    /// without rebuilding the graphics pipeline or shader modules.
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
+        let width = width.clamp(1, 2048);
+        let height = height.clamp(1, 2048);
+        if width == self.stats.width && height == self.stats.height {
+            return Ok(());
+        }
+        unsafe {
+            let _ = self.device.device_wait_idle();
+        }
+        let vk_color_fmt = self.color_format.vk_format();
+        let frame_bytes = (width as usize) * (height as usize) * 4;
+        let export_dmabuf = self.stats.dmabuf_capable;
+
+        let (new_image, new_image_mem, new_color_bytes) = create_device_image(
+            &self.device,
+            &self.mem_props,
+            width,
+            height,
+            vk_color_fmt,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST,
+            export_dmabuf,
+        )?;
+        let new_image_view = create_image_view(
+            &self.device,
+            new_image,
+            vk_color_fmt,
+            vk::ImageAspectFlags::COLOR,
+        )?;
+        let (new_depth_image, new_depth_mem, _new_depth_bytes) = create_device_image(
+            &self.device,
+            &self.mem_props,
+            width,
+            height,
+            vk::Format::D32_SFLOAT,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            false,
+        )?;
+        let new_depth_view = create_image_view(
+            &self.device,
+            new_depth_image,
+            vk::Format::D32_SFLOAT,
+            vk::ImageAspectFlags::DEPTH,
+        )?;
+        let fb_attachments = [new_image_view, new_depth_view];
+        let new_framebuffer = unsafe {
+            self.device.create_framebuffer(
+                &vk::FramebufferCreateInfo::default()
+                    .render_pass(self.render_pass)
+                    .attachments(&fb_attachments)
+                    .width(width)
+                    .height(height)
+                    .layers(1),
+                None,
+            )
+        }
+        .map_err(|e| format!("vkCreateFramebuffer(resize): {e}"))?;
+        let (new_staging_buf, new_staging_mem, new_staging_mapped, _new_stg_bytes) =
+            create_host_buffer(
+                &self.device,
+                &self.mem_props,
+                frame_bytes,
+                vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+            )?;
+
+        unsafe {
+            self.device.destroy_framebuffer(self.framebuffer, None);
+            self.device.destroy_image_view(self.image_view, None);
+            self.device.destroy_image(self.image, None);
+            self.device.free_memory(self.image_mem, None);
+            self.device.destroy_image_view(self.depth_view, None);
+            self.device.destroy_image(self.depth_image, None);
+            self.device.free_memory(self.depth_mem, None);
+            self.device.unmap_memory(self.staging_mem);
+            self.device.destroy_buffer(self.staging_buf, None);
+            self.device.free_memory(self.staging_mem, None);
+        }
+
+        self.image = new_image;
+        self.image_mem = new_image_mem;
+        self.image_view = new_image_view;
+        self.color_alloc_size = new_color_bytes;
+        self.depth_image = new_depth_image;
+        self.depth_mem = new_depth_mem;
+        self.depth_view = new_depth_view;
+        self.framebuffer = new_framebuffer;
+        self.staging_buf = new_staging_buf;
+        self.staging_mem = new_staging_mem;
+        self.staging_mapped = new_staging_mapped;
+        self.staging_size = frame_bytes;
+        self.stats.width = width;
+        self.stats.height = height;
+        Ok(())
+    }
+
+    /// Renders an entire `GsState` scene: dynamically adapts to resolution changes, checks FNV-1a
+    /// VRAM/CLUT texture hash cache, and rasterizes via `vkCmdDraw`.
     pub fn render_scene(
         &mut self,
         gs: &GsState,
         out_rgba: Option<&mut Vec<u8>>,
     ) -> Result<u32, String> {
+        self.resize(gs.fb_width.max(1), gs.fb_height.max(1))?;
         let calls = gs.captured_draw_calls();
         if let Some(tex_dc) = calls.iter().find(|d| d.textured) {
             let hash = gs.texture_content_hash(&tex_dc.tex0);
@@ -1107,6 +1209,15 @@ impl VulkanGsRenderer {
                     vk::PipelineBindPoint::GRAPHICS,
                     self.pipeline,
                 );
+                let dyn_viewport = [vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: self.stats.width as f32,
+                    height: self.stats.height as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }];
+                self.device.cmd_set_viewport(self.cmd_buf, 0, &dyn_viewport);
                 self.device.cmd_bind_descriptor_sets(
                     self.cmd_buf,
                     vk::PipelineBindPoint::GRAPHICS,
