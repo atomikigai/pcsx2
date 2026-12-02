@@ -811,9 +811,9 @@ fn vulkan_textured_psmt8_clut_and_alpha_blending_renders_on_rtx_gpu() {
     gs.write_internal_reg(gs_reg::XYZ2, 0);
     gs.write_internal_reg(gs_reg::XYZ2, (320 * 16) | ((224 * 16) << 16));
 
-    // Draw 2: Textured PSMT8+CLUT sprite (40..140, 40..140) with white modulation (#FFFFFF)
+    // Draw 2: Textured PSMT8+CLUT sprite (40..140, 40..140) with PS2 neutral modulation (0x80 == 1.0)
     gs.write_internal_reg(gs_reg::PRIM, 6 | (1 << 4)); // SPRITE | TME
-    gs.write_internal_reg(gs_reg::RGBAQ, 0x80FF_FFFF);
+    gs.write_internal_reg(gs_reg::RGBAQ, 0x8080_8080);
     gs.write_internal_reg(gs_reg::UV, 0);
     gs.write_internal_reg(gs_reg::XYZ2, (40 * 16) | ((40 * 16) << 16));
     gs.write_internal_reg(gs_reg::UV, (8 * 16) | ((8 * 16) << 16));
@@ -3205,4 +3205,338 @@ fn sio2_dma_dualshock2_pressure_ipu_to_from_dma_and_vulkan_dynamic_resize() {
         let c2 = (256 * 512 + 256) * 4;
         assert_eq!(&rgba[c2..c2 + 3], &[0x40, 0xFF, 0x20]);
     }
+}
+
+#[test]
+fn vulkan_multi_texture_lru_cache_reverse_subtract_and_lines_on_gpu() {
+    use ps2_gs::{GsState, VulkanGsRenderer, probe_vulkan, software::reg as gs_reg};
+
+    if !probe_vulkan().available {
+        return;
+    }
+
+    let mut gs = GsState::new();
+    gs.write_priv(0x0070, 0); // DISPFB1 -> fbp = 0x0 (enables VBlank double-buffer presentation)
+
+    // Texture A: 8x8 PSMT8 + CLUT A (CLD=1, emerald #10E880, PS2 opaque alpha 0x80)
+    let tbp_a = 2048u64; // 0x80000
+    let cbp_a = 2112u64; // 0x84000
+    let clut_a = ps2_gs::swizzle::addr_clut32_csm1(cbp_a as usize, 1, false);
+    gs.vram_mut()[clut_a..clut_a + 4].copy_from_slice(&[0x10, 0xE8, 0x80, 0x80]);
+    for y in 0..8 {
+        for x in 0..8 {
+            let off = ps2_gs::swizzle::addr_psmt8_blk(tbp_a as usize, 1, x, y);
+            gs.vram_mut()[off] = 1;
+        }
+    }
+
+    // Texture B: 8x8 PSMT8 + CLUT B (CLD=1, coral #F04060, different CBP!)
+    let tbp_b = 2176u64; // 0x88000
+    let cbp_b = 2240u64; // 0x8C000
+    let clut_b = ps2_gs::swizzle::addr_clut32_csm1(cbp_b as usize, 2, false);
+    gs.vram_mut()[clut_b..clut_b + 4].copy_from_slice(&[0xF0, 0x40, 0x60, 0x80]);
+    for y in 0..8 {
+        for x in 0..8 {
+            let off = ps2_gs::swizzle::addr_psmt8_blk(tbp_b as usize, 1, x, y);
+            gs.vram_mut()[off] = 2;
+        }
+    }
+
+    // Texture C: 512x256 PSMCT32 (> 256x256!) cyan #20C0F0 at tbp_c = 4096 (0x100000)
+    let tbp_c = 4096u64;
+    for y in 0..256 {
+        for x in 0..512 {
+            let off = ps2_gs::swizzle::addr_psmct32_blk(tbp_c as usize, 8, x, y);
+            gs.vram_mut()[off..off + 4].copy_from_slice(&[0x20, 0xC0, 0xF0, 0x80]);
+        }
+    }
+
+    let xyz = |x: u64, y: u64| -> u64 { ((x << 4) & 0xFFFF) | (((y << 4) & 0xFFFF) << 16) };
+
+    // 1. Bright blue backdrop (320x224)
+    gs.write_internal_reg(gs_reg::PRIM, 6);
+    gs.write_internal_reg(gs_reg::RGBAQ, 0x80D0_4020);
+    gs.write_internal_reg(gs_reg::XYZ2, xyz(0, 0));
+    gs.write_internal_reg(gs_reg::XYZ2, xyz(320, 224));
+
+    // 2. Left sprite: Texture A (MODULATE TFX=0, TCC=1, CLD=1, neutral 0x80)
+    let tex0_a = tbp_a
+        | (1u64 << 14)
+        | (0x13u64 << 20)
+        | (3u64 << 26)
+        | (3u64 << 30)
+        | (1u64 << 34)
+        | (cbp_a << 37)
+        | (1u64 << 61);
+    gs.write_internal_reg(gs_reg::TEX0_1, tex0_a);
+    gs.write_internal_reg(gs_reg::PRIM, 6 | (1 << 4));
+    gs.write_internal_reg(gs_reg::RGBAQ, 0x8080_8080);
+    gs.write_internal_reg(gs_reg::UV, 0);
+    gs.write_internal_reg(gs_reg::XYZ2, xyz(10, 40));
+    gs.write_internal_reg(gs_reg::UV, (8 * 16) | ((8 * 16) << 16));
+    gs.write_internal_reg(gs_reg::XYZ2, xyz(90, 120));
+
+    // 3. Center sprite: Texture B (separate CLUT loaded after Texture A!)
+    let tex0_b = tbp_b
+        | (1u64 << 14)
+        | (0x13u64 << 20)
+        | (3u64 << 26)
+        | (3u64 << 30)
+        | (1u64 << 34)
+        | (cbp_b << 37)
+        | (1u64 << 61);
+    gs.write_internal_reg(gs_reg::TEX0_1, tex0_b);
+    gs.write_internal_reg(gs_reg::UV, 0);
+    gs.write_internal_reg(gs_reg::XYZ2, xyz(110, 40));
+    gs.write_internal_reg(gs_reg::UV, (8 * 16) | ((8 * 16) << 16));
+    gs.write_internal_reg(gs_reg::XYZ2, xyz(190, 120));
+
+    // 4. Right sprite: 512x256 PSMCT32 Texture C (DECAL TFX=1, TCC=1)
+    let tex0_c = tbp_c
+        | (8u64 << 14)
+        | (9u64 << 26) // TW=9 -> 512
+        | (8u64 << 30) // TH=8 -> 256
+        | (1u64 << 34) // TCC=1
+        | (1u64 << 35); // TFX=1 DECAL
+    gs.write_internal_reg(gs_reg::TEX0_1, tex0_c);
+    gs.write_internal_reg(gs_reg::UV, 0);
+    gs.write_internal_reg(gs_reg::XYZ2, xyz(210, 40));
+    gs.write_internal_reg(gs_reg::UV, (512 * 16) | ((256 * 16) << 16));
+    gs.write_internal_reg(gs_reg::XYZ2, xyz(290, 120));
+
+    // 5. Hardware LineStrip across y=160 in bright yellow (#FFE020)
+    gs.write_internal_reg(gs_reg::PRIM, 2); // LINE_STRIP
+    gs.write_internal_reg(gs_reg::RGBAQ, 0x8020_E0FF);
+    gs.write_internal_reg(gs_reg::XYZ2, xyz(40, 160));
+    gs.write_internal_reg(gs_reg::XYZ2, xyz(280, 160));
+
+    // 6. Reverse-subtract top letterbox bar (y=0..24): ALPHA_1 (a=2, b=0, c=2, d=1, fix=128)
+    //    subtracts white (255,255,255) from blue backdrop -> pure black (0,0,0), matching OSDSYS!
+    gs.write_internal_reg(gs_reg::ALPHA_1, 2 | (2 << 4) | (1 << 6) | (128u64 << 32));
+    gs.write_internal_reg(gs_reg::PRIM, 6 | (1 << 6)); // SPRITE | ABE
+    gs.write_internal_reg(gs_reg::RGBAQ, 0x80FF_FFFF);
+    gs.write_internal_reg(gs_reg::XYZ2, xyz(0, 0));
+    gs.write_internal_reg(gs_reg::XYZ2, xyz(320, 24));
+
+    // 7. Offscreen RTT draw to fbp = 0x1A4000 (must NOT leak onto main display fbp = 0x0!)
+    gs.write_internal_reg(gs_reg::FRAME_1, (0x1A4000 / 8192) | (5u64 << 16));
+    gs.write_internal_reg(gs_reg::PRIM, 6);
+    gs.write_internal_reg(gs_reg::RGBAQ, 0x8000_00FF);
+    gs.write_internal_reg(gs_reg::XYZ2, xyz(0, 0));
+    gs.write_internal_reg(gs_reg::XYZ2, xyz(320, 224));
+
+    // Rotate completed frame at VBlank
+    gs.begin_vblank();
+
+    let mut vk = VulkanGsRenderer::new(320, 224).expect("Vulkan multi-texture init");
+    let mut rgba = Vec::new();
+    vk.render_scene(&gs, Some(&mut rgba))
+        .expect("Vulkan multi-texture frame 1");
+
+    assert_eq!(vk.stats.frame_unique_textures, 3);
+    assert!(vk.stats.cached_textures >= 3);
+    let uploads_after_f1 = vk.stats.texture_uploads;
+
+    let px = |x: usize, y: usize| -> [u8; 3] {
+        let i = (y * 320 + x) * 4;
+        [rgba[i], rgba[i + 1], rgba[i + 2]]
+    };
+    assert_eq!(px(50, 80), [0x10, 0xE8, 0x80], "Texture A (PSMT8 CLUT A)");
+    assert_eq!(px(150, 80), [0xF0, 0x40, 0x60], "Texture B (PSMT8 CLUT B)");
+    assert_eq!(px(250, 80), [0x20, 0xC0, 0xF0], "Texture C (512x256 DECAL)");
+    assert_eq!(
+        px(160, 12),
+        [0, 0, 0],
+        "ALPHA_1 reverse-subtract bar must clear to pure black"
+    );
+    let line_px = px(160, 160);
+    assert!(
+        line_px[0] > 220 && line_px[1] > 200 && line_px[2] < 50,
+        "LineStrip must render yellow line on GPU, got {line_px:?}"
+    );
+
+    // Frame 2: all 3 textures must hit the LRU GPU cache with 0 re-uploads!
+    vk.render_scene(&gs, None)
+        .expect("Vulkan multi-texture frame 2");
+    assert_eq!(
+        vk.stats.texture_uploads, uploads_after_f1,
+        "LRU cache must avoid re-uploading identical multi-texture frame"
+    );
+    assert!(
+        vk.stats.texture_cache_hits >= 3,
+        "all 3 textures must register LRU cache hits on frame 2"
+    );
+}
+
+#[test]
+fn ipu_mpeg2_bclr_fdec_vdec_csc_and_from_ipu_dma_end_to_end() {
+    let mut m = Ps2Machine::new();
+
+    // 1. Test BCLR -> toIPU DMA ch4 -> FDEC (SCD) + VDEC (MBAI VLC)
+    let src_hdr = 0x0012_0000u32;
+    // Stream: 0x0000_01B3 (sequence header start code) followed by MBAI=1 (bit '1' = 0x8000_0000)
+    let mut hdr_qw = [0u8; 16];
+    hdr_qw[0..4].copy_from_slice(&0x0000_01B3u32.to_be_bytes());
+    hdr_qw[4..8].copy_from_slice(&0x8000_0000u32.to_be_bytes());
+    m.mem.ram_mut()[src_hdr as usize..src_hdr as usize + 16].copy_from_slice(&hdr_qw);
+
+    m.hw.write32(0x2000, 0x0000_0000); // BCLR(bp=0)
+    // DMAC ch4 (toIPU): MADR=src_hdr, QWC=1, CHCR=0x0101 (Normal, DIR=from mem, STR=1)
+    m.dmac.write32_with_ipu(
+        0xB410,
+        src_hdr,
+        &mut m.mem,
+        &mut m.gs,
+        &mut m.hw.sif,
+        Some(&mut m.hw.ipu),
+        &mut m.vif0,
+        &mut m.vif1,
+        &mut m.vu0,
+        &mut m.vu1,
+    );
+    m.dmac.write32_with_ipu(
+        0xB420,
+        1,
+        &mut m.mem,
+        &mut m.gs,
+        &mut m.hw.sif,
+        Some(&mut m.hw.ipu),
+        &mut m.vif0,
+        &mut m.vif1,
+        &mut m.vu0,
+        &mut m.vu1,
+    );
+    m.dmac.write32_with_ipu(
+        0xB400,
+        0x0101,
+        &mut m.mem,
+        &mut m.gs,
+        &mut m.hw.sif,
+        Some(&mut m.hw.ipu),
+        &mut m.vif0,
+        &mut m.vif1,
+        &mut m.vu0,
+        &mut m.vu1,
+    );
+
+    m.hw.write32(0x2000, 0x4000_0000); // FDEC(fb=0)
+    assert_eq!(m.hw.read32(0x2000), 0x0000_01B3);
+    assert_ne!(m.hw.read32(0x2010) & (1 << 15), 0, "SCD must be set");
+
+    // VDEC(tbl=0 MBAI, fb=32): skips 32-bit start code, decodes single '1' bit -> MBAI=1
+    m.hw.write32(0x2000, 0x3000_0020);
+    let mbai_res = m.hw.read32(0x2000);
+    assert_eq!(mbai_res & 0xFFFF, 1, "VDEC MBAI('1') must decode to 1");
+    assert_eq!(m.hw.read32(0x2010) & (1 << 14), 0, "ECD must remain clear");
+
+    // 2. Test CSC (YCbCr 4:2:0 384B -> RGBA32 1024B = 64 qw) via toIPU ch4 + fromIPU ch3 DMA
+    let src_ycbcr = 0x0013_0000usize;
+    let dst_rgba = 0x0014_0000usize;
+    // Neutral full-range bright white macroblock: Y=255 (256 B), Cb=128 (64 B), Cr=128 (64 B)
+    m.mem.ram_mut()[src_ycbcr..src_ycbcr + 256].fill(255);
+    m.mem.ram_mut()[src_ycbcr + 256..src_ycbcr + 320].fill(128);
+    m.mem.ram_mut()[src_ycbcr + 320..src_ycbcr + 384].fill(128);
+
+    m.hw.write32(0x2000, 0x0000_0000); // BCLR(0)
+    // Start toIPU ch4 (24 qwords = 384 bytes)
+    m.dmac.write32_with_ipu(
+        0xB410,
+        src_ycbcr as u32,
+        &mut m.mem,
+        &mut m.gs,
+        &mut m.hw.sif,
+        Some(&mut m.hw.ipu),
+        &mut m.vif0,
+        &mut m.vif1,
+        &mut m.vu0,
+        &mut m.vu1,
+    );
+    m.dmac.write32_with_ipu(
+        0xB420,
+        24,
+        &mut m.mem,
+        &mut m.gs,
+        &mut m.hw.sif,
+        Some(&mut m.hw.ipu),
+        &mut m.vif0,
+        &mut m.vif1,
+        &mut m.vu0,
+        &mut m.vu1,
+    );
+    m.dmac.write32_with_ipu(
+        0xB400,
+        0x0101,
+        &mut m.mem,
+        &mut m.gs,
+        &mut m.hw.sif,
+        Some(&mut m.hw.ipu),
+        &mut m.vif0,
+        &mut m.vif1,
+        &mut m.vu0,
+        &mut m.vu1,
+    );
+
+    // Issue CSC command (op=7, mbc=1, RGBA32) and pump fromIPU ch3 (64 qwords = 1024 bytes)
+    m.hw.write32(0x2000, 0x7000_0001);
+    // Refill remaining qwords from toIPU if CSC needs more than initial FIFO capacity (128 B)
+    for _ in 0..8 {
+        if m.hw.ipu.pending_cmd.is_none() {
+            break;
+        }
+        m.dmac.pump_to_ipu_dma(&m.mem, Some(&mut m.hw.ipu));
+    }
+    assert_eq!(
+        m.hw.ipu.out_qwords.len(),
+        64,
+        "CSC(mbc=1, RGBA32) must emit 64 qwords (16x16 RGBA32 pixels)"
+    );
+
+    m.dmac.write32_with_ipu(
+        0xB010,
+        dst_rgba as u32,
+        &mut m.mem,
+        &mut m.gs,
+        &mut m.hw.sif,
+        Some(&mut m.hw.ipu),
+        &mut m.vif0,
+        &mut m.vif1,
+        &mut m.vu0,
+        &mut m.vu1,
+    );
+    m.dmac.write32_with_ipu(
+        0xB020,
+        64,
+        &mut m.mem,
+        &mut m.gs,
+        &mut m.hw.sif,
+        Some(&mut m.hw.ipu),
+        &mut m.vif0,
+        &mut m.vif1,
+        &mut m.vu0,
+        &mut m.vu1,
+    );
+    m.dmac.write32_with_ipu(
+        0xB000,
+        0x0100, // fromIPU: DIR=to mem (0), STR=1
+        &mut m.mem,
+        &mut m.gs,
+        &mut m.hw.sif,
+        Some(&mut m.hw.ipu),
+        &mut m.vif0,
+        &mut m.vif1,
+        &mut m.vu0,
+        &mut m.vu1,
+    );
+
+    // Every pixel in the 16x16 RGBA32 output must be bright white (~255, 255, 255)
+    let px0 = &m.mem.ram()[dst_rgba..dst_rgba + 4];
+    let px_last = &m.mem.ram()[dst_rgba + 1020..dst_rgba + 1024];
+    assert!(
+        px0[0] >= 250 && px0[1] >= 250 && px0[2] >= 250,
+        "CSC Y=235 Cb=128 Cr=128 first pixel must be white, got {px0:?}"
+    );
+    assert!(
+        px_last[0] >= 250 && px_last[1] >= 250 && px_last[2] >= 250,
+        "CSC Y=235 Cb=128 Cr=128 last pixel must be white, got {px_last:?}"
+    );
 }

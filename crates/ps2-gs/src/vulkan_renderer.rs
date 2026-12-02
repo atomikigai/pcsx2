@@ -7,20 +7,60 @@
 
 #![allow(unsafe_code)]
 
+use std::collections::HashMap;
 use std::ffi::CStr;
 #[cfg(unix)]
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::ptr;
+use std::sync::Mutex;
 use std::time::Instant;
 
 use ash::vk;
 
-use crate::software::{DrawCallRecord, GsState, PrimKind, Vertex};
+use crate::software::{DrawCallRecord, GsState, MAX_TEX_DIM, PrimKind, Vertex};
+
+/// Serializes one-time Vulkan instance/device/pipeline setup across threads so multi-threaded
+/// callers (e.g. parallel integration tests) do not hit NVIDIA ICD pipeline-compiler deadlocks.
+static VK_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 const VERT_SPV: &[u8] = include_bytes!("../shaders/gs_prim.vert.spv");
 const FRAG_SPV: &[u8] = include_bytes!("../shaders/gs_prim.frag.spv");
 const MAX_GPU_VERTICES: usize = 131_072;
-const TEX_SLOT_DIM: u32 = 256;
+/// Maximum simultaneous GPU texture slots (slot 0 = default/manual; slots 1..128 = LRU VRAM cache).
+const MAX_TEX_SLOTS: usize = 128;
+/// 8 hardware sampler combinations: `(NEAREST|LINEAR) × (CLAMP_U|REPEAT_U) × (CLAMP_V|REPEAT_V)`.
+const SAMPLER_VARIANTS: usize = 8;
+/// 12 hardware pipelines: `(DepthRW|DepthRO|NoDepth) × (Opaque|Alpha|Additive|ReverseSubtract)`.
+const PIPELINE_VARIANTS: usize = 12;
+/// Persistently mapped texture upload staging ring buffer (8 MiB = 2× 1024×1024 or 32× 256×256 per submit).
+const TEX_STAGING_BYTES: usize = 8 * 1024 * 1024;
+
+type FrameTexKey = (usize, usize, u8, u8, u8, u8, u32, u32, u32, u64);
+
+struct TexSlotImage {
+    width: u32,
+    height: u32,
+    image: vk::Image,
+    mem: vk::DeviceMemory,
+    view: vk::ImageView,
+    alloc_bytes: u64,
+    initialized: bool,
+}
+
+struct TexSlot {
+    hash: Option<u64>,
+    last_used_frame: u64,
+    gpu: Option<TexSlotImage>,
+    desc_sets: [vk::DescriptorSet; SAMPLER_VARIANTS],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingTexUpload {
+    slot_idx: usize,
+    buf_offset: u64,
+    width: u32,
+    height: u32,
+}
 
 /// Linux DRM FourCC for `R8G8B8A8` (`DRM_FORMAT_ABGR8888`, `'A','B','2','4'`).
 pub const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
@@ -86,12 +126,15 @@ pub struct VulkanRendererStats {
     pub gpu_triangles_drawn: u64,
     pub texture_uploads: u64,
     pub texture_cache_hits: u64,
+    pub cached_textures: u32,
+    pub frame_unique_textures: u32,
     pub last_submit_us: u64,
     pub vram_bytes_allocated: u64,
 }
 
 /// Native Vulkan (`ash`) Hardware GS Renderer backed by real GPU graphics pipelines,
-/// Z-buffer, hardware alpha blending, sampled VRAM texture slot, and optional DMA-BUF export.
+/// Z-buffer, hardware alpha/additive blending, 128-slot LRU multi-texture VRAM cache,
+/// 8 hardware filter/wrap samplers, and optional DMA-BUF export.
 pub struct VulkanGsRenderer {
     _entry: ash::Entry,
     instance: ash::Instance,
@@ -114,27 +157,27 @@ pub struct VulkanGsRenderer {
     depth_mem: vk::DeviceMemory,
     depth_view: vk::ImageView,
 
-    // Hardware sampled texture slot (256x256 RGBA8888, uploaded from GS VRAM/CLUT)
-    tex_image: vk::Image,
-    tex_mem: vk::DeviceMemory,
-    tex_view: vk::ImageView,
-    tex_sampler: vk::Sampler,
-    tex_sampler_linear: vk::Sampler,
+    // Multi-texture LRU GPU cache (up to 128 exact-size VkImages up to 1024×1024)
+    tex_slots: Vec<TexSlot>,
+    tex_hash_map: HashMap<u64, usize>,
+    tex_samplers: [vk::Sampler; SAMPLER_VARIANTS],
     tex_staging_buf: vk::Buffer,
     tex_staging_mem: vk::DeviceMemory,
     tex_staging_mapped: *mut u8,
-    tex_initialized: bool,
-    last_tex_hash: Option<u64>,
+    tex_decode_scratch: Vec<u8>,
+    frame_tex_map: HashMap<FrameTexKey, usize>,
+    call_slot_scratch: Vec<usize>,
+    filtered_calls_scratch: Vec<DrawCallRecord>,
+    pending_uploads_scratch: Vec<PendingTexUpload>,
+    frame_counter: u64,
 
-    // Descriptors & Graphics Pipeline
+    // Descriptors & Graphics Pipelines
     desc_set_layout: vk::DescriptorSetLayout,
     desc_pool: vk::DescriptorPool,
-    desc_set: vk::DescriptorSet,
-    desc_set_linear: vk::DescriptorSet,
     render_pass: vk::RenderPass,
     framebuffer: vk::Framebuffer,
     pipeline_layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
+    pipelines: [vk::Pipeline; PIPELINE_VARIANTS],
 
     // Persistently mapped Vertex & Readback/Staging buffers
     vbuf: vk::Buffer,
@@ -169,10 +212,10 @@ impl VulkanGsRenderer {
         height: u32,
         color_format: ColorTargetFormat,
     ) -> Result<Self, String> {
+        let _init_guard = VK_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let width = width.max(64);
         let height = height.max(64);
         let frame_bytes = (width as usize) * (height as usize) * 4;
-        let tex_bytes = (TEX_SLOT_DIM as usize) * (TEX_SLOT_DIM as usize) * 4;
         let vbuf_bytes = MAX_GPU_VERTICES * std::mem::size_of::<GpuVertex>();
         let vk_color_fmt = color_format.vk_format();
 
@@ -265,43 +308,38 @@ impl VulkanGsRenderer {
             vk::ImageAspectFlags::DEPTH,
         )?;
 
-        // 2. Sampled GPU texture image (256x256 RGBA8888) + Sampler + DescriptorSet
-        let (tex_image, tex_mem, tex_alloc_bytes) = create_device_image(
-            &device,
-            &mem_props,
-            TEX_SLOT_DIM,
-            TEX_SLOT_DIM,
-            vk::Format::R8G8B8A8_UNORM,
-            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
-            false,
-        )?;
-        let tex_view = create_image_view(
-            &device,
-            tex_image,
-            vk::Format::R8G8B8A8_UNORM,
-            vk::ImageAspectFlags::COLOR,
-        )?;
-        let sampler_info = vk::SamplerCreateInfo::default()
-            .mag_filter(vk::Filter::NEAREST)
-            .min_filter(vk::Filter::NEAREST)
-            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
-        let tex_sampler = unsafe { device.create_sampler(&sampler_info, None) }
-            .map_err(|e| format!("vkCreateSampler(nearest): {e}"))?;
-        let linear_sampler_info = vk::SamplerCreateInfo::default()
-            .mag_filter(vk::Filter::LINEAR)
-            .min_filter(vk::Filter::LINEAR)
-            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
-        let tex_sampler_linear = unsafe { device.create_sampler(&linear_sampler_info, None) }
-            .map_err(|e| format!("vkCreateSampler(linear): {e}"))?;
+        // 2. Multi-texture LRU pool: 8 hardware samplers + 128×8 descriptor sets + 8 MiB staging ring
+        let mut tex_samplers = [vk::Sampler::null(); SAMPLER_VARIANTS];
+        for (idx, slot) in tex_samplers.iter_mut().enumerate() {
+            let filter = if (idx & 1) != 0 {
+                vk::Filter::LINEAR
+            } else {
+                vk::Filter::NEAREST
+            };
+            let mode_u = if (idx & 2) != 0 {
+                vk::SamplerAddressMode::REPEAT
+            } else {
+                vk::SamplerAddressMode::CLAMP_TO_EDGE
+            };
+            let mode_v = if (idx & 4) != 0 {
+                vk::SamplerAddressMode::REPEAT
+            } else {
+                vk::SamplerAddressMode::CLAMP_TO_EDGE
+            };
+            let s_info = vk::SamplerCreateInfo::default()
+                .mag_filter(filter)
+                .min_filter(filter)
+                .address_mode_u(mode_u)
+                .address_mode_v(mode_v)
+                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
+            *slot = unsafe { device.create_sampler(&s_info, None) }
+                .map_err(|e| format!("vkCreateSampler({idx}): {e}"))?;
+        }
         let (tex_staging_buf, tex_staging_mem, tex_staging_mapped, tex_stg_bytes) =
             create_host_buffer(
                 &device,
                 &mem_props,
-                tex_bytes,
+                TEX_STAGING_BYTES,
                 vk::BufferUsageFlags::TRANSFER_SRC,
             )?;
 
@@ -317,22 +355,23 @@ impl VulkanGsRenderer {
             )
         }
         .map_err(|e| format!("vkCreateDescriptorSetLayout: {e}"))?;
+        let total_desc_sets = (MAX_TEX_SLOTS * SAMPLER_VARIANTS) as u32;
         let pool_sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: 2,
+            descriptor_count: total_desc_sets,
         }];
         let desc_pool = unsafe {
             device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(2)
+                    .max_sets(total_desc_sets)
                     .pool_sizes(&pool_sizes),
                 None,
             )
         }
         .map_err(|e| format!("vkCreateDescriptorPool: {e}"))?;
         let layouts = [desc_set_layout];
-        let alloc_layouts = [desc_set_layout, desc_set_layout];
-        let desc_sets = unsafe {
+        let alloc_layouts = vec![desc_set_layout; total_desc_sets as usize];
+        let all_desc_sets = unsafe {
             device.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(desc_pool)
@@ -340,30 +379,18 @@ impl VulkanGsRenderer {
             )
         }
         .map_err(|e| format!("vkAllocateDescriptorSets: {e}"))?;
-        let desc_set = desc_sets[0];
-        let desc_set_linear = desc_sets[1];
-        let img_desc_nearest = [vk::DescriptorImageInfo::default()
-            .sampler(tex_sampler)
-            .image_view(tex_view)
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        let img_desc_linear = [vk::DescriptorImageInfo::default()
-            .sampler(tex_sampler_linear)
-            .image_view(tex_view)
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        let write_desc = [
-            vk::WriteDescriptorSet::default()
-                .dst_set(desc_set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&img_desc_nearest),
-            vk::WriteDescriptorSet::default()
-                .dst_set(desc_set_linear)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&img_desc_linear),
-        ];
-        unsafe {
-            device.update_descriptor_sets(&write_desc, &[]);
+
+        let mut tex_slots = Vec::with_capacity(MAX_TEX_SLOTS);
+        for slot_idx in 0..MAX_TEX_SLOTS {
+            let base = slot_idx * SAMPLER_VARIANTS;
+            let mut desc_sets = [vk::DescriptorSet::null(); SAMPLER_VARIANTS];
+            desc_sets.copy_from_slice(&all_desc_sets[base..base + SAMPLER_VARIANTS]);
+            tex_slots.push(TexSlot {
+                hash: None,
+                last_used_frame: 0,
+                gpu: None,
+                desc_sets,
+            });
         }
 
         // 3. RenderPass + Framebuffer
@@ -496,21 +523,65 @@ impl VulkanGsRenderer {
             .line_width(1.0);
         let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
-            .depth_test_enable(true)
-            .depth_write_enable(true)
-            .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
-        let blend_att = [vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(vk::ColorComponentFlags::RGBA)
-            .blend_enable(true)
-            .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
-            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-            .color_blend_op(vk::BlendOp::ADD)
-            .src_alpha_blend_factor(vk::BlendFactor::ONE)
-            .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
-            .alpha_blend_op(vk::BlendOp::ADD)];
-        let color_blending =
-            vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
+        let depth_states = [
+            // 0: DepthRW (3D opaque / standard Z-buffer)
+            vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(true)
+                .depth_write_enable(true)
+                .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL),
+            // 1: DepthRO (3D translucent / ZMSK=1)
+            vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(true)
+                .depth_write_enable(false)
+                .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL),
+            // 2: NoDepth (2D HUD / painter's order / ZTST=ALWAYS)
+            vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(false)
+                .depth_write_enable(false)
+                .depth_compare_op(vk::CompareOp::ALWAYS),
+        ];
+        let blend_atts = [
+            // 0: Opaque (ABE=0)
+            [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(vk::ColorComponentFlags::RGBA)
+                .blend_enable(false)],
+            // 1: Alpha blend (Cs*As + Cd*(1-As))
+            [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(vk::ColorComponentFlags::RGBA)
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .alpha_blend_op(vk::BlendOp::ADD)],
+            // 2: Additive blend (Cs*As + Cd) for PS2 glow/orb/particle passes
+            [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(vk::ColorComponentFlags::RGBA)
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+                .alpha_blend_op(vk::BlendOp::ADD)],
+            // 3: Reverse-subtract blend (Cd - Cs*As) for PS2 ALPHA_1 (a=2, b=0, d=1) letterbox/darkening
+            [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(vk::ColorComponentFlags::RGBA)
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE)
+                .color_blend_op(vk::BlendOp::REVERSE_SUBTRACT)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .alpha_blend_op(vk::BlendOp::ADD)],
+        ];
+        let color_blend_states = [
+            vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_atts[0]),
+            vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_atts[1]),
+            vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_atts[2]),
+            vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_atts[3]),
+        ];
 
         let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
         let dynamic_state =
@@ -523,25 +594,35 @@ impl VulkanGsRenderer {
             )
         }
         .map_err(|e| format!("vkCreatePipelineLayout: {e}"))?;
-        let pipe_info = [vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
-            .vertex_input_state(&vertex_input)
-            .input_assembly_state(&input_assembly)
-            .viewport_state(&viewport_state)
-            .rasterization_state(&rasterizer)
-            .multisample_state(&multisampling)
-            .depth_stencil_state(&depth_stencil)
-            .color_blend_state(&color_blending)
-            .dynamic_state(&dynamic_state)
-            .layout(pipeline_layout)
-            .render_pass(render_pass)
-            .subpass(0)];
 
-        let pipeline = unsafe {
+        let mut pipe_infos = Vec::with_capacity(PIPELINE_VARIANTS);
+        for d_state in &depth_states {
+            for b_state in &color_blend_states {
+                pipe_infos.push(
+                    vk::GraphicsPipelineCreateInfo::default()
+                        .stages(&stages)
+                        .vertex_input_state(&vertex_input)
+                        .input_assembly_state(&input_assembly)
+                        .viewport_state(&viewport_state)
+                        .rasterization_state(&rasterizer)
+                        .multisample_state(&multisampling)
+                        .depth_stencil_state(d_state)
+                        .color_blend_state(b_state)
+                        .dynamic_state(&dynamic_state)
+                        .layout(pipeline_layout)
+                        .render_pass(render_pass)
+                        .subpass(0),
+                );
+            }
+        }
+
+        let created_pipes = unsafe {
             device
-                .create_graphics_pipelines(vk::PipelineCache::null(), &pipe_info, None)
-                .map_err(|(_, e)| format!("vkCreateGraphicsPipelines: {e}"))?[0]
+                .create_graphics_pipelines(vk::PipelineCache::null(), &pipe_infos, None)
+                .map_err(|(_, e)| format!("vkCreateGraphicsPipelines: {e}"))?
         };
+        let mut pipelines = [vk::Pipeline::null(); PIPELINE_VARIANTS];
+        pipelines.copy_from_slice(&created_pipes);
         unsafe {
             device.destroy_shader_module(vert_mod, None);
             device.destroy_shader_module(frag_mod, None);
@@ -601,24 +682,24 @@ impl VulkanGsRenderer {
             depth_image,
             depth_mem,
             depth_view,
-            tex_image,
-            tex_mem,
-            tex_view,
-            tex_sampler,
-            tex_sampler_linear,
+            tex_slots,
+            tex_hash_map: HashMap::with_capacity(MAX_TEX_SLOTS),
+            tex_samplers,
             tex_staging_buf,
             tex_staging_mem,
             tex_staging_mapped,
-            tex_initialized: false,
-            last_tex_hash: None,
+            tex_decode_scratch: Vec::with_capacity(256 * 256 * 4),
+            frame_tex_map: HashMap::with_capacity(64),
+            call_slot_scratch: Vec::with_capacity(1024),
+            filtered_calls_scratch: Vec::with_capacity(1024),
+            pending_uploads_scratch: Vec::with_capacity(32),
+            frame_counter: 0,
             desc_set_layout,
             desc_pool,
-            desc_set,
-            desc_set_linear,
             render_pass,
             framebuffer,
             pipeline_layout,
-            pipeline,
+            pipelines,
             vbuf,
             vbuf_mem,
             vbuf_mapped: vbuf_ptr.cast::<GpuVertex>(),
@@ -636,17 +717,18 @@ impl VulkanGsRenderer {
                 gpu_triangles_drawn: 0,
                 texture_uploads: 0,
                 texture_cache_hits: 0,
+                cached_textures: 0,
+                frame_unique_textures: 0,
                 last_submit_us: 0,
                 vram_bytes_allocated: color_bytes
                     + depth_bytes
-                    + tex_alloc_bytes
                     + tex_stg_bytes
                     + vbuf_alloc_bytes
                     + staging_alloc_bytes,
             },
         };
 
-        // Transition texture slot to SHADER_READ_ONLY_OPTIMAL with default white texels once.
+        // Initialize slot 0 to SHADER_READ_ONLY_OPTIMAL with default 4×4 white texels once.
         let white = vec![0xFFu8; 4 * 4 * 4];
         renderer.upload_texture_rgba(4, 4, &white)?;
         Ok(renderer)
@@ -685,33 +767,122 @@ impl VulkanGsRenderer {
         self.color_format
     }
 
-    /// Uploads a decoded RGBA8888 texture (up to 256×256) into the GPU `VkImage` texture slot.
-    pub fn upload_texture_rgba(
+    /// Ensures texture slot `slot_idx` owns a `VkImage` + `VkImageView` of exact dimensions
+    /// `(width, height)` and that all 8 sampler descriptor sets point to it.
+    fn ensure_slot_image(
         &mut self,
-        src_w: u32,
-        src_h: u32,
-        rgba: &[u8],
+        slot_idx: usize,
+        width: u32,
+        height: u32,
     ) -> Result<(), String> {
-        let w = src_w.clamp(1, TEX_SLOT_DIM) as usize;
-        let h = src_h.clamp(1, TEX_SLOT_DIM) as usize;
-        let slot_stride = (TEX_SLOT_DIM as usize) * 4;
-
-        // Pack into top-left of 256×256 staging buffer (scaling UV cleanly in `render_draw_calls`)
-        for y in 0..h {
-            let src_off = y * w * 4;
-            let dst_off = y * slot_stride;
-            if src_off + w * 4 <= rgba.len() {
-                // SAFETY: `tex_staging_mapped` holds `256*256*4` bytes and no GPU work is in flight.
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        rgba.as_ptr().add(src_off),
-                        self.tex_staging_mapped.add(dst_off),
-                        w * 4,
-                    );
-                }
-            }
+        let w = width.clamp(1, MAX_TEX_DIM);
+        let h = height.clamp(1, MAX_TEX_DIM);
+        if let Some(gpu) = &self.tex_slots[slot_idx].gpu
+            && gpu.width == w
+            && gpu.height == h
+        {
+            return Ok(());
         }
 
+        // Destroy previous image if dimensions changed (caller guarantees GPU is idle).
+        if let Some(old) = self.tex_slots[slot_idx].gpu.take() {
+            unsafe {
+                self.device.destroy_image_view(old.view, None);
+                self.device.destroy_image(old.image, None);
+                self.device.free_memory(old.mem, None);
+            }
+            self.stats.vram_bytes_allocated = self
+                .stats
+                .vram_bytes_allocated
+                .saturating_sub(old.alloc_bytes);
+        }
+
+        let (image, mem, alloc_bytes) = create_device_image(
+            &self.device,
+            &self.mem_props,
+            w,
+            h,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
+            false,
+        )?;
+        let view = create_image_view(
+            &self.device,
+            image,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageAspectFlags::COLOR,
+        )?;
+
+        let mut img_infos = [vk::DescriptorImageInfo::default(); SAMPLER_VARIANTS];
+        for (i, info) in img_infos.iter_mut().enumerate() {
+            *info = vk::DescriptorImageInfo::default()
+                .sampler(self.tex_samplers[i])
+                .image_view(view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        }
+        let writes: [vk::WriteDescriptorSet<'_>; SAMPLER_VARIANTS] = std::array::from_fn(|i| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.tex_slots[slot_idx].desc_sets[i])
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(std::slice::from_ref(&img_infos[i]))
+        });
+        unsafe {
+            self.device.update_descriptor_sets(&writes, &[]);
+        }
+
+        self.tex_slots[slot_idx].gpu = Some(TexSlotImage {
+            width: w,
+            height: h,
+            image,
+            mem,
+            view,
+            alloc_bytes,
+            initialized: false,
+        });
+        self.stats.vram_bytes_allocated += alloc_bytes;
+        Ok(())
+    }
+
+    /// Allocates or LRU-evicts a dynamic GPU texture slot (`1..MAX_TEX_SLOTS`) for `frame_id`.
+    /// Never evicts a slot already referenced in `frame_id`; falls back to slot 0 if all
+    /// 127 dynamic slots are simultaneously used in a single frame.
+    fn acquire_lru_slot(&mut self, hash: u64, frame_id: u64) -> Option<usize> {
+        // 1. Prefer an unused slot first
+        for idx in 1..MAX_TEX_SLOTS {
+            if self.tex_slots[idx].hash.is_none() {
+                self.tex_slots[idx].hash = Some(hash);
+                self.tex_slots[idx].last_used_frame = frame_id;
+                self.tex_hash_map.insert(hash, idx);
+                self.stats.cached_textures = self.tex_hash_map.len() as u32;
+                return Some(idx);
+            }
+        }
+        // 2. Evict least-recently-used slot from a prior frame
+        let mut best: Option<(u64, usize)> = None;
+        for (idx, slot) in self.tex_slots.iter().enumerate().skip(1) {
+            let used = slot.last_used_frame;
+            if used < frame_id && best.is_none_or(|(b_used, _)| used < b_used) {
+                best = Some((used, idx));
+            }
+        }
+        let (_, victim) = best?;
+        if let Some(old_hash) = self.tex_slots[victim].hash.take() {
+            self.tex_hash_map.remove(&old_hash);
+        }
+        self.tex_slots[victim].hash = Some(hash);
+        self.tex_slots[victim].last_used_frame = frame_id;
+        self.tex_hash_map.insert(hash, victim);
+        self.stats.cached_textures = self.tex_hash_map.len() as u32;
+        Some(victim)
+    }
+
+    /// Records `TRANSFER_DST` barriers, `vkCmdCopyBufferToImage`, and `SHADER_READ_ONLY` barriers
+    /// for all queued texture uploads into the currently recording command buffer.
+    fn record_pending_uploads(&mut self, uploads: &[PendingTexUpload]) {
+        if uploads.is_empty() {
+            return;
+        }
         let range = vk::ImageSubresourceRange {
             aspect_mask: vk::ImageAspectFlags::COLOR,
             base_mip_level: 0,
@@ -719,24 +890,95 @@ impl VulkanGsRenderer {
             base_array_layer: 0,
             layer_count: 1,
         };
-        let region = [vk::BufferImageCopy {
-            buffer_offset: 0,
-            buffer_row_length: TEX_SLOT_DIM,
-            buffer_image_height: TEX_SLOT_DIM,
-            image_subresource: vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                mip_level: 0,
-                base_array_layer: 0,
-                layer_count: 1,
-            },
-            image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
-            image_extent: vk::Extent3D {
-                width: TEX_SLOT_DIM,
-                height: TEX_SLOT_DIM,
-                depth: 1,
-            },
-        }];
+        let mut to_dst_barriers = Vec::with_capacity(uploads.len());
+        let mut to_read_barriers = Vec::with_capacity(uploads.len());
+        for up in uploads {
+            let Some(gpu) = self.tex_slots[up.slot_idx].gpu.as_ref() else {
+                continue;
+            };
+            let old_layout = if gpu.initialized {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            } else {
+                vk::ImageLayout::UNDEFINED
+            };
+            to_dst_barriers.push(
+                vk::ImageMemoryBarrier::default()
+                    .old_layout(old_layout)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .image(gpu.image)
+                    .subresource_range(range),
+            );
+            to_read_barriers.push(
+                vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                    .image(gpu.image)
+                    .subresource_range(range),
+            );
+        }
 
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::TOP_OF_PIPE | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &to_dst_barriers,
+            );
+            for up in uploads {
+                let Some(gpu) = self.tex_slots[up.slot_idx].gpu.as_mut() else {
+                    continue;
+                };
+                let region = [vk::BufferImageCopy {
+                    buffer_offset: up.buf_offset,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                    image_extent: vk::Extent3D {
+                        width: up.width,
+                        height: up.height,
+                        depth: 1,
+                    },
+                }];
+                self.device.cmd_copy_buffer_to_image(
+                    self.cmd_buf,
+                    self.tex_staging_buf,
+                    gpu.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &region,
+                );
+                gpu.initialized = true;
+            }
+            self.device.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &to_read_barriers,
+            );
+        }
+        self.stats.texture_uploads += uploads.len() as u64;
+    }
+
+    /// Submits and waits on a standalone batch of texture uploads (used by `upload_texture_rgba`
+    /// or when a single frame exceeds the 8 MiB staging ring buffer).
+    fn flush_uploads_now(&mut self, uploads: &[PendingTexUpload]) -> Result<(), String> {
+        if uploads.is_empty() {
+            return Ok(());
+        }
         unsafe {
             self.device
                 .reset_command_buffer(self.cmd_buf, vk::CommandBufferResetFlags::empty())
@@ -748,70 +990,56 @@ impl VulkanGsRenderer {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|e| format!("begin_command_buffer: {e}"))?;
-
-            let old_layout = if self.tex_initialized {
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-            } else {
-                vk::ImageLayout::UNDEFINED
-            };
-            let to_dst = [vk::ImageMemoryBarrier::default()
-                .old_layout(old_layout)
-                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .image(self.tex_image)
-                .subresource_range(range)];
-            self.device.cmd_pipeline_barrier(
-                self.cmd_buf,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &to_dst,
-            );
-            self.device.cmd_copy_buffer_to_image(
-                self.cmd_buf,
-                self.tex_staging_buf,
-                self.tex_image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &region,
-            );
-            let to_read = [vk::ImageMemoryBarrier::default()
-                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ)
-                .image(self.tex_image)
-                .subresource_range(range)];
-            self.device.cmd_pipeline_barrier(
-                self.cmd_buf,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::FRAGMENT_SHADER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &to_read,
-            );
+        }
+        self.record_pending_uploads(uploads);
+        unsafe {
             self.device
                 .end_command_buffer(self.cmd_buf)
                 .map_err(|e| format!("end_command_buffer: {e}"))?;
-
             let cbs = [self.cmd_buf];
             let submits = [vk::SubmitInfo::default().command_buffers(&cbs)];
             self.device
                 .queue_submit(self.queue, &submits, self.fence)
-                .map_err(|e| format!("vkQueueSubmit: {e}"))?;
+                .map_err(|e| format!("vkQueueSubmit(tex): {e}"))?;
             self.device
                 .wait_for_fences(&[self.fence], true, u64::MAX)
-                .map_err(|e| format!("vkWaitForFences: {e}"))?;
+                .map_err(|e| format!("vkWaitForFences(tex): {e}"))?;
             self.device
                 .reset_fences(&[self.fence])
-                .map_err(|e| format!("vkResetFences: {e}"))?;
+                .map_err(|e| format!("vkResetFences(tex): {e}"))?;
         }
-
-        self.tex_initialized = true;
-        self.stats.texture_uploads += 1;
         Ok(())
+    }
+
+    /// Uploads a decoded RGBA8888 texture (up to `1024×1024`) into the default GPU texture slot (slot 0).
+    pub fn upload_texture_rgba(
+        &mut self,
+        src_w: u32,
+        src_h: u32,
+        rgba: &[u8],
+    ) -> Result<(), String> {
+        let w = src_w.clamp(1, MAX_TEX_DIM);
+        let h = src_h.clamp(1, MAX_TEX_DIM);
+        self.ensure_slot_image(0, w, h)?;
+        let byte_len = (w as usize) * (h as usize) * 4;
+        let copy_len = byte_len.min(rgba.len()).min(TEX_STAGING_BYTES);
+        // SAFETY: `tex_staging_mapped` is `TEX_STAGING_BYTES` bytes and no GPU work is in flight.
+        unsafe {
+            ptr::copy_nonoverlapping(rgba.as_ptr(), self.tex_staging_mapped, copy_len);
+            if copy_len < byte_len {
+                ptr::write_bytes(
+                    self.tex_staging_mapped.add(copy_len),
+                    0xFF,
+                    byte_len - copy_len,
+                );
+            }
+        }
+        self.flush_uploads_now(&[PendingTexUpload {
+            slot_idx: 0,
+            buf_offset: 0,
+            width: w,
+            height: h,
+        }])
     }
 
     /// Dynamically resizes the Vulkan color/depth render targets, framebuffer, and readback
@@ -913,33 +1141,173 @@ impl VulkanGsRenderer {
         Ok(())
     }
 
-    /// Renders an entire `GsState` scene: dynamically adapts to resolution changes, checks FNV-1a
-    /// VRAM/CLUT texture hash cache, and rasterizes via `vkCmdDraw`.
+    /// Renders an entire `GsState` scene: dynamically adapts to resolution changes, filters active
+    /// framebuffer target draws, resolves every textured draw call through the 128-slot LRU VRAM
+    /// texture cache, batches all new texture uploads + rasterization into ONE `vkQueueSubmit`.
     pub fn render_scene(
         &mut self,
         gs: &GsState,
         out_rgba: Option<&mut Vec<u8>>,
     ) -> Result<u32, String> {
         self.resize(gs.fb_width.max(1), gs.fb_height.max(1))?;
-        let calls = gs.captured_draw_calls();
-        if let Some(tex_dc) = calls.iter().find(|d| d.textured) {
-            let hash = gs.texture_content_hash(&tex_dc.tex0);
-            if self.last_tex_hash == Some(hash) {
-                self.stats.texture_cache_hits += 1;
-            } else {
-                let decoded = gs.decode_texture_rgba(&tex_dc.tex0);
-                self.upload_texture_rgba(tex_dc.tex0.width, tex_dc.tex0.height, &decoded)?;
-                self.last_tex_hash = Some(hash);
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+        let frame_id = self.frame_counter;
+
+        let raw_calls = gs.presentable_draw_calls();
+
+        // Filter to active display/frame buffer when double-buffering or offscreen RTT is active.
+        // Pick whichever of `disp_base_bytes` or `fb_base_bytes` received the full frame's draws
+        // (avoids picking a partially-flushed buffer across VBlank page flips).
+        let disp_cnt = gs
+            .disp_base_bytes
+            .map(|d| raw_calls.iter().filter(|dc| dc.fb_base_bytes == d).count())
+            .unwrap_or(0);
+        let fb_cnt = raw_calls
+            .iter()
+            .filter(|dc| dc.fb_base_bytes == gs.fb_base_bytes)
+            .count();
+        let target_fb = if disp_cnt > fb_cnt && disp_cnt > 0 {
+            gs.disp_base_bytes
+        } else if fb_cnt > 0 {
+            Some(gs.fb_base_bytes)
+        } else {
+            None
+        };
+
+        let mut filtered = std::mem::take(&mut self.filtered_calls_scratch);
+        filtered.clear();
+        match target_fb {
+            Some(fb) => {
+                filtered.extend(
+                    raw_calls
+                        .iter()
+                        .copied()
+                        .filter(|dc| dc.fb_base_bytes == fb),
+                );
+            }
+            None => {
+                filtered.extend_from_slice(raw_calls);
             }
         }
-        self.render_draw_calls(calls, out_rgba)
+
+        let mut call_slots = std::mem::take(&mut self.call_slot_scratch);
+        call_slots.clear();
+        call_slots.resize(filtered.len(), 0);
+        let mut pending = std::mem::take(&mut self.pending_uploads_scratch);
+        pending.clear();
+        self.frame_tex_map.clear();
+
+        let mut staging_cursor = 0usize;
+        let mut unique_tex_count = 0u32;
+
+        for (i, dc) in filtered.iter().enumerate() {
+            if !dc.textured {
+                continue;
+            }
+            let key: FrameTexKey = (
+                dc.tex0.tbp0_bytes,
+                dc.tex0.cbp_bytes,
+                dc.tex0.psm,
+                dc.tex0.cpsm,
+                dc.tex0.csa,
+                dc.tex0.cld,
+                dc.tex0.tbw_px,
+                dc.tex0.width,
+                dc.tex0.height,
+                dc.vram_gen,
+            );
+            if let Some(&slot_idx) = self.frame_tex_map.get(&key) {
+                call_slots[i] = slot_idx;
+                continue;
+            }
+
+            unique_tex_count += 1;
+            let hash = gs.texture_content_hash(&dc.tex0);
+            if let Some(&slot_idx) = self.tex_hash_map.get(&hash) {
+                self.tex_slots[slot_idx].last_used_frame = frame_id;
+                self.stats.texture_cache_hits += 1;
+                self.frame_tex_map.insert(key, slot_idx);
+                call_slots[i] = slot_idx;
+                continue;
+            }
+
+            let Some(slot_idx) = self.acquire_lru_slot(hash, frame_id) else {
+                // >127 unique textures in a single frame: fall back safely to slot 0
+                self.frame_tex_map.insert(key, 0);
+                call_slots[i] = 0;
+                continue;
+            };
+
+            let w = dc.tex0.width.clamp(1, MAX_TEX_DIM);
+            let h = dc.tex0.height.clamp(1, MAX_TEX_DIM);
+            let byte_len = (w as usize) * (h as usize) * 4;
+            let aligned_cursor = (staging_cursor + 15) & !15;
+            if aligned_cursor + byte_len > TEX_STAGING_BYTES {
+                // Flush pending staging batch so this texture fits cleanly at offset 0
+                if let Err(e) = self.flush_uploads_now(&pending) {
+                    self.filtered_calls_scratch = filtered;
+                    self.call_slot_scratch = call_slots;
+                    self.pending_uploads_scratch = pending;
+                    return Err(e);
+                }
+                pending.clear();
+                staging_cursor = 0;
+            }
+            let buf_offset = (staging_cursor + 15) & !15;
+            if let Err(e) = self.ensure_slot_image(slot_idx, w, h) {
+                self.filtered_calls_scratch = filtered;
+                self.call_slot_scratch = call_slots;
+                self.pending_uploads_scratch = pending;
+                return Err(e);
+            }
+
+            let mut decode_buf = std::mem::take(&mut self.tex_decode_scratch);
+            gs.decode_texture_rgba_into(&dc.tex0, &mut decode_buf);
+            // SAFETY: `buf_offset + byte_len <= TEX_STAGING_BYTES` and GPU is idle.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    decode_buf.as_ptr(),
+                    self.tex_staging_mapped.add(buf_offset),
+                    byte_len.min(decode_buf.len()),
+                );
+            }
+            self.tex_decode_scratch = decode_buf;
+
+            pending.push(PendingTexUpload {
+                slot_idx,
+                buf_offset: buf_offset as u64,
+                width: w,
+                height: h,
+            });
+            staging_cursor = buf_offset + byte_len;
+            self.frame_tex_map.insert(key, slot_idx);
+            call_slots[i] = slot_idx;
+        }
+
+        self.stats.frame_unique_textures = unique_tex_count;
+        let result =
+            self.render_draw_calls_internal(&filtered, Some(&call_slots), &pending, out_rgba);
+        self.filtered_calls_scratch = filtered;
+        self.call_slot_scratch = call_slots;
+        self.pending_uploads_scratch = pending;
+        result
     }
 
     /// Rasterizes captured PS2 GS primitives directly on the Vulkan GPU with `D32_SFLOAT`
-    /// depth testing, texture sampling (`u_tex`), and hardware alpha blending.
+    /// depth testing, texture sampling (`u_tex`), and hardware alpha/additive blending.
     pub fn render_draw_calls(
         &mut self,
         draw_calls: &[DrawCallRecord],
+        out_rgba: Option<&mut Vec<u8>>,
+    ) -> Result<u32, String> {
+        self.render_draw_calls_internal(draw_calls, None, &[], out_rgba)
+    }
+
+    fn render_draw_calls_internal(
+        &mut self,
+        draw_calls: &[DrawCallRecord],
+        call_slots: Option<&[usize]>,
+        pending_uploads: &[PendingTexUpload],
         out_rgba: Option<&mut Vec<u8>>,
     ) -> Result<u32, String> {
         let t0 = Instant::now();
@@ -949,16 +1317,27 @@ impl VulkanGsRenderer {
         let to_gpu_vert = |v: Vertex,
                            override_rgba: Option<[u8; 4]>,
                            layer_z: f32,
-                           textured: bool,
+                           tex_mode: f32,
                            alpha_blend: bool,
-                           uv_scale: (f32, f32)|
+                           fix_alpha_opt: Option<u8>|
          -> GpuVertex {
             let c = override_rgba.unwrap_or(v.rgba);
-            // PS2 GS alpha range is 0x00..=0x80 (0x80 == 1.0 opaque!).
+            // PS2 GS alpha range is 0x00..=0x80 (0x80 == 1.0 opaque!); ALPHA_1.C==2 uses FIX.
+            let raw_a = if alpha_blend {
+                fix_alpha_opt.unwrap_or(c[3])
+            } else {
+                0x80
+            };
             let alpha = if alpha_blend {
-                ((c[3] as f32) / 128.0).clamp(0.0, 1.0)
+                ((raw_a as f32) / 128.0).clamp(0.0, 1.0)
             } else {
                 1.0
+            };
+            // PS2 GS MODULATE/HIGHLIGHT multiplies (Ct * Cf) >> 7, so 0x80 == 1.0 brightness.
+            let rgb_div = if tex_mode >= 0.5 && !(2.5..4.5).contains(&tex_mode) {
+                128.0
+            } else {
+                255.0
             };
             GpuVertex {
                 pos_ndc: [
@@ -967,13 +1346,13 @@ impl VulkanGsRenderer {
                     layer_z,
                 ],
                 color: [
-                    c[0] as f32 / 255.0,
-                    c[1] as f32 / 255.0,
-                    c[2] as f32 / 255.0,
+                    c[0] as f32 / rgb_div,
+                    c[1] as f32 / rgb_div,
+                    c[2] as f32 / rgb_div,
                     alpha,
                 ],
-                uv: [v.u * uv_scale.0, v.v * uv_scale.1],
-                tex_enable: if textured { 1.0 } else { 0.0 },
+                uv: [v.u, v.v],
+                tex_enable: tex_mode,
             }
         };
 
@@ -990,13 +1369,15 @@ impl VulkanGsRenderer {
             }
         };
 
-        struct ScissorBatch {
+        struct DrawBatch {
             scissor: vk::Rect2D,
-            linear_filter: bool,
+            slot_idx: usize,
+            sampler_idx: usize,
+            pipe_idx: usize,
             first_vertex: u32,
             vertex_count: u32,
         }
-        let mut batches: Vec<ScissorBatch> = Vec::with_capacity(16);
+        let mut batches: Vec<DrawBatch> = Vec::with_capacity(32);
         let fb_w = self.stats.width;
         let fb_h = self.stats.height;
         let to_scissor_rect = |s: (i32, i32, i32, i32)| -> vk::Rect2D {
@@ -1015,11 +1396,15 @@ impl VulkanGsRenderer {
 
         let total = draw_calls.len().max(1) as f32;
         for (idx, dc) in draw_calls.iter().enumerate() {
+            // Skip color-masked Z/alpha-only clear passes (FBMSK masks all RGB channels)
+            if (dc.fb_mask & 0x00FF_FFFF) == 0x00FF_FFFF {
+                continue;
+            }
             // Honour TEST_1 ZTST=NEVER and flat alpha test rejection
             if dc.test_1.zte && dc.test_1.ztst == 0 {
                 continue;
             }
-            if dc.test_1.ate && dc.test_1.afail == 0 && !dc.gouraud {
+            if dc.test_1.ate && dc.test_1.afail == 0 && !dc.gouraud && !dc.textured {
                 let sample_v = if dc.prim == PrimKind::Sprite {
                     dc.vertices[1]
                 } else {
@@ -1033,8 +1418,9 @@ impl VulkanGsRenderer {
             let batch_start = vert_count as u32;
             let painter_z = 0.99 - ((idx as f32) / total) * 0.9;
             // PS2 GS Reverse-Z (larger Z = closer) maps cleanly onto Vulkan LESS_OR_EQUAL [0..1]
+            let z_active = dc.test_1.zte && dc.test_1.ztst >= 2;
             let map_z = |vz: u32| -> f32 {
-                if dc.test_1.zte && dc.test_1.ztst >= 2 {
+                if z_active {
                     let norm = if vz <= 0x00FF_FFFF {
                         (vz as f32) / 16_777_215.0
                     } else {
@@ -1045,10 +1431,53 @@ impl VulkanGsRenderer {
                     painter_z
                 }
             };
-            let uv_scale = (
-                (dc.tex0.width.clamp(1, TEX_SLOT_DIM) as f32) / (TEX_SLOT_DIM as f32),
-                (dc.tex0.height.clamp(1, TEX_SLOT_DIM) as f32) / (TEX_SLOT_DIM as f32),
-            );
+            let tex_mode = if !dc.textured {
+                0.0
+            } else {
+                match (dc.tex0.tfx, dc.tex0.tcc) {
+                    (0, true) => 1.0,
+                    (0, false) => 2.0,
+                    (1, true) => 3.0,
+                    (1, false) => 4.0,
+                    (_, true) => 5.0,
+                    (_, false) => 6.0,
+                }
+            };
+
+            // Select hardware depth + blend pipeline variant
+            let depth_mode = if !z_active {
+                2 // NoDepth (2D HUD / painter's order)
+            } else if dc.zbuf_1.zmsk {
+                1 // DepthRO
+            } else {
+                0 // DepthRW
+            };
+            let cutout_alpha = !dc.alpha_blend
+                && dc.textured
+                && dc.tex0.tcc
+                && dc.test_1.ate
+                && dc.test_1.afail == 0
+                && matches!(dc.test_1.atst, 5..=7);
+            let blend_mode = if dc.alpha_blend {
+                if dc.alpha_1.a == 2 && dc.alpha_1.b == 0 && dc.alpha_1.d == 1 {
+                    3 // Reverse subtract (Cd - Cs*As)
+                } else if dc.alpha_1.a == 0 && dc.alpha_1.b == 2 && dc.alpha_1.d == 1 {
+                    2 // Additive (Cs*As + Cd)
+                } else {
+                    1 // Standard alpha blend
+                }
+            } else if cutout_alpha {
+                1 // Alpha-cutout transparent sprites/fonts
+            } else {
+                0 // Opaque
+            };
+            let fix_alpha_opt = if dc.alpha_blend && dc.alpha_1.c == 2 {
+                Some(dc.alpha_1.fix)
+            } else {
+                None
+            };
+            let pipe_idx = depth_mode * 4 + blend_mode;
+
             match dc.prim {
                 PrimKind::Sprite => {
                     let v0 = dc.vertices[0];
@@ -1083,10 +1512,10 @@ impl VulkanGsRenderer {
                         v: v1.v,
                         ..v1
                     };
-                    let g_tl = to_gpu_vert(tl, color, z, dc.textured, dc.alpha_blend, uv_scale);
-                    let g_tr = to_gpu_vert(tr, color, z, dc.textured, dc.alpha_blend, uv_scale);
-                    let g_bl = to_gpu_vert(bl, color, z, dc.textured, dc.alpha_blend, uv_scale);
-                    let g_br = to_gpu_vert(br, color, z, dc.textured, dc.alpha_blend, uv_scale);
+                    let g_tl = to_gpu_vert(tl, color, z, tex_mode, dc.alpha_blend, fix_alpha_opt);
+                    let g_tr = to_gpu_vert(tr, color, z, tex_mode, dc.alpha_blend, fix_alpha_opt);
+                    let g_bl = to_gpu_vert(bl, color, z, tex_mode, dc.alpha_blend, fix_alpha_opt);
+                    let g_br = to_gpu_vert(br, color, z, tex_mode, dc.alpha_blend, fix_alpha_opt);
                     push_tri(&mut vert_count, g_tl, g_tr, g_br);
                     push_tri(&mut vert_count, g_tl, g_br, g_bl);
                 }
@@ -1102,43 +1531,124 @@ impl VulkanGsRenderer {
                             dc.vertices[0],
                             flat_color,
                             map_z(dc.vertices[0].z),
-                            dc.textured,
+                            tex_mode,
                             dc.alpha_blend,
-                            uv_scale,
+                            fix_alpha_opt,
                         ),
                         to_gpu_vert(
                             dc.vertices[1],
                             flat_color,
                             map_z(dc.vertices[1].z),
-                            dc.textured,
+                            tex_mode,
                             dc.alpha_blend,
-                            uv_scale,
+                            fix_alpha_opt,
                         ),
                         to_gpu_vert(
                             dc.vertices[2],
                             flat_color,
                             map_z(dc.vertices[2].z),
-                            dc.textured,
+                            tex_mode,
                             dc.alpha_blend,
-                            uv_scale,
+                            fix_alpha_opt,
                         ),
                     );
+                }
+                PrimKind::Line | PrimKind::LineStrip => {
+                    let v0 = dc.vertices[0];
+                    let v1 = dc.vertices[1];
+                    let flat_color = if dc.gouraud { None } else { Some(v1.rgba) };
+                    let dx = (v1.x - v0.x) as f32;
+                    let dy = (v1.y - v0.y) as f32;
+                    let len = (dx * dx + dy * dy).sqrt().max(1.0);
+                    // Shift to Vulkan pixel centers (+0.5 px) and extrude ±0.5 px along normal
+                    let cx = 1.0 / w;
+                    let cy = 1.0 / h;
+                    let nx = (-dy / len) * cx;
+                    let ny = (dx / len) * cy;
+                    let mut g0 = to_gpu_vert(
+                        v0,
+                        flat_color,
+                        map_z(v0.z),
+                        tex_mode,
+                        dc.alpha_blend,
+                        fix_alpha_opt,
+                    );
+                    g0.pos_ndc[0] += cx;
+                    g0.pos_ndc[1] += cy;
+                    let mut g1 = g0;
+                    let mut g2 = to_gpu_vert(
+                        v1,
+                        flat_color,
+                        map_z(v1.z),
+                        tex_mode,
+                        dc.alpha_blend,
+                        fix_alpha_opt,
+                    );
+                    g2.pos_ndc[0] += cx;
+                    g2.pos_ndc[1] += cy;
+                    let mut g3 = g2;
+                    g0.pos_ndc[0] -= nx;
+                    g0.pos_ndc[1] -= ny;
+                    g1.pos_ndc[0] += nx;
+                    g1.pos_ndc[1] += ny;
+                    g2.pos_ndc[0] -= nx;
+                    g2.pos_ndc[1] -= ny;
+                    g3.pos_ndc[0] += nx;
+                    g3.pos_ndc[1] += ny;
+                    push_tri(&mut vert_count, g0, g1, g3);
+                    push_tri(&mut vert_count, g0, g3, g2);
+                }
+                PrimKind::Point => {
+                    let v0 = dc.vertices[0];
+                    let z = map_z(v0.z);
+                    let px_w = 2.0 / w;
+                    let px_h = 2.0 / h;
+                    let tl = to_gpu_vert(
+                        v0,
+                        Some(v0.rgba),
+                        z,
+                        tex_mode,
+                        dc.alpha_blend,
+                        fix_alpha_opt,
+                    );
+                    let mut tr = tl;
+                    tr.pos_ndc[0] += px_w;
+                    let mut bl = tl;
+                    bl.pos_ndc[1] += px_h;
+                    let mut br = tl;
+                    br.pos_ndc[0] += px_w;
+                    br.pos_ndc[1] += px_h;
+                    push_tri(&mut vert_count, tl, tr, br);
+                    push_tri(&mut vert_count, tl, br, bl);
                 }
                 _ => {}
             }
             let emitted = (vert_count as u32) - batch_start;
             if emitted > 0 {
                 let sc = to_scissor_rect(dc.scissor);
+                let slot_idx = if dc.textured {
+                    call_slots.and_then(|s| s.get(idx).copied()).unwrap_or(0)
+                } else {
+                    0
+                };
                 let linear = dc.textured && dc.tex1.mmag_linear;
+                let repeat_u = dc.textured && dc.clamp_1.wms == 0;
+                let repeat_v = dc.textured && dc.clamp_1.wmt == 0;
+                let sampler_idx =
+                    (linear as usize) | ((repeat_u as usize) << 1) | ((repeat_v as usize) << 2);
                 if let Some(last) = batches.last_mut()
                     && last.scissor == sc
-                    && last.linear_filter == linear
+                    && last.slot_idx == slot_idx
+                    && last.sampler_idx == sampler_idx
+                    && last.pipe_idx == pipe_idx
                 {
                     last.vertex_count += emitted;
                 } else {
-                    batches.push(ScissorBatch {
+                    batches.push(DrawBatch {
                         scissor: sc,
-                        linear_filter: linear,
+                        slot_idx,
+                        sampler_idx,
+                        pipe_idx,
                         first_vertex: batch_start,
                         vertex_count: emitted,
                     });
@@ -1188,7 +1698,12 @@ impl VulkanGsRenderer {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|e| format!("begin_command_buffer: {e}"))?;
+        }
 
+        // Record all new texture uploads for this frame BEFORE entering the RenderPass!
+        self.record_pending_uploads(pending_uploads);
+
+        unsafe {
             let rp_begin = vk::RenderPassBeginInfo::default()
                 .render_pass(self.render_pass)
                 .framebuffer(self.framebuffer)
@@ -1204,11 +1719,6 @@ impl VulkanGsRenderer {
             self.device
                 .cmd_begin_render_pass(self.cmd_buf, &rp_begin, vk::SubpassContents::INLINE);
             if vert_count > 0 {
-                self.device.cmd_bind_pipeline(
-                    self.cmd_buf,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.pipeline,
-                );
                 let dyn_viewport = [vk::Viewport {
                     x: 0.0,
                     y: 0.0,
@@ -1218,32 +1728,40 @@ impl VulkanGsRenderer {
                     max_depth: 1.0,
                 }];
                 self.device.cmd_set_viewport(self.cmd_buf, 0, &dyn_viewport);
-                self.device.cmd_bind_descriptor_sets(
-                    self.cmd_buf,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.pipeline_layout,
-                    0,
-                    &[self.desc_set],
-                    &[],
-                );
                 self.device
                     .cmd_bind_vertex_buffers(self.cmd_buf, 0, &[self.vbuf], &[0]);
+
+                let mut bound_pipe: Option<usize> = None;
+                let mut bound_ds: Option<(usize, usize)> = None;
+                let mut bound_scissor: Option<vk::Rect2D> = None;
+
                 for batch in &batches {
-                    let ds = if batch.linear_filter {
-                        self.desc_set_linear
-                    } else {
-                        self.desc_set
-                    };
-                    self.device.cmd_bind_descriptor_sets(
-                        self.cmd_buf,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        self.pipeline_layout,
-                        0,
-                        &[ds],
-                        &[],
-                    );
-                    self.device
-                        .cmd_set_scissor(self.cmd_buf, 0, &[batch.scissor]);
+                    if bound_pipe != Some(batch.pipe_idx) {
+                        self.device.cmd_bind_pipeline(
+                            self.cmd_buf,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.pipelines[batch.pipe_idx],
+                        );
+                        bound_pipe = Some(batch.pipe_idx);
+                    }
+                    let ds_key = (batch.slot_idx, batch.sampler_idx);
+                    if bound_ds != Some(ds_key) {
+                        let ds = self.tex_slots[batch.slot_idx].desc_sets[batch.sampler_idx];
+                        self.device.cmd_bind_descriptor_sets(
+                            self.cmd_buf,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.pipeline_layout,
+                            0,
+                            &[ds],
+                            &[],
+                        );
+                        bound_ds = Some(ds_key);
+                    }
+                    if bound_scissor != Some(batch.scissor) {
+                        self.device
+                            .cmd_set_scissor(self.cmd_buf, 0, &[batch.scissor]);
+                        bound_scissor = Some(batch.scissor);
+                    }
                     self.device.cmd_draw(
                         self.cmd_buf,
                         batch.vertex_count,
@@ -1427,11 +1945,14 @@ impl VulkanGsRenderer {
 
 impl Drop for VulkanGsRenderer {
     fn drop(&mut self) {
+        let _init_guard = VK_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let _ = self.device.device_wait_idle();
             self.device.destroy_fence(self.fence, None);
             self.device.destroy_command_pool(self.cmd_pool, None);
-            self.device.destroy_pipeline(self.pipeline, None);
+            for &pipe in &self.pipelines {
+                self.device.destroy_pipeline(pipe, None);
+            }
             self.device
                 .destroy_pipeline_layout(self.pipeline_layout, None);
             self.device.destroy_descriptor_pool(self.desc_pool, None);
@@ -1442,11 +1963,16 @@ impl Drop for VulkanGsRenderer {
             self.device.unmap_memory(self.tex_staging_mem);
             self.device.destroy_buffer(self.tex_staging_buf, None);
             self.device.free_memory(self.tex_staging_mem, None);
-            self.device.destroy_sampler(self.tex_sampler_linear, None);
-            self.device.destroy_sampler(self.tex_sampler, None);
-            self.device.destroy_image_view(self.tex_view, None);
-            self.device.destroy_image(self.tex_image, None);
-            self.device.free_memory(self.tex_mem, None);
+            for &sampler in &self.tex_samplers {
+                self.device.destroy_sampler(sampler, None);
+            }
+            for slot in &mut self.tex_slots {
+                if let Some(gpu) = slot.gpu.take() {
+                    self.device.destroy_image_view(gpu.view, None);
+                    self.device.destroy_image(gpu.image, None);
+                    self.device.free_memory(gpu.mem, None);
+                }
+            }
             self.device.unmap_memory(self.vbuf_mem);
             self.device.destroy_buffer(self.vbuf, None);
             self.device.free_memory(self.vbuf_mem, None);

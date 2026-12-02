@@ -435,12 +435,14 @@ impl Ps2Studio {
             bgra_buf.reserve(expected_len - bgra_buf.len());
         }
 
-        // Native GPU `B8G8R8A8_UNORM` rasterization for ELF scenes; real BIOS uses full-VRAM GS scanout
-        // (supports dynamic resolution changes like 640x256 interlaced OSDSYS & Context 2 double buffering).
+        // Native GPU `B8G8R8A8_UNORM` rasterization with 128-slot multi-texture LRU cache,
+        // dynamic resolution switches (640x256 interlaced OSDSYS / 512x512 PAL), and Context 2
+        // double-buffer filtering. Falls back cleanly to full-VRAM GS scanout when a frame has
+        // no captured draw calls or performs direct Host->VRAM framebuffer BITBLTs (e.g. FMVs).
         let used_gpu_raster = self.use_vulkan_submit
-            && self.machine.loaded_bios.is_none()
+            && self.machine.gs.presentable_fb_blits() == 0
             && self.vulkan_renderer.as_mut().is_some_and(|vk| {
-                !self.machine.gs.captured_draw_calls().is_empty()
+                !self.machine.gs.presentable_draw_calls().is_empty()
                     && vk
                         .render_scene(&self.machine.gs, Some(&mut bgra_buf))
                         .is_ok()
@@ -460,6 +462,8 @@ impl Ps2Studio {
 
     fn tick_frame(&mut self) {
         self.prev_gpr = self.machine.ee.gpr;
+        self.machine.gs.skip_main_fb_sw_raster =
+            self.use_vulkan_submit && self.vulkan_renderer.is_some();
         match self.engine_mode {
             EngineMode::Interpreter => {
                 self.machine.run_frame();
@@ -483,8 +487,8 @@ impl Ps2Studio {
                 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
                 if let Some(native) = &mut self.native_jit {
                     if self.machine.loaded_bios.is_some() {
-                        // Run 1 real-time PS2 frame (~4.9M EE cycles @ 295 MHz / 60 Hz) per UI tick
-                        self.machine.gs.clear_frame_capture();
+                        // Run 1 real-time PS2 frame (~4.9M EE cycles @ 295 MHz / 60 Hz) per UI tick.
+                        // `GsState::begin_vblank()` automatically double-buffers draw calls at VBlank.
                         let mut ran = 0u64;
                         while ran < 4_915_200 && !self.machine.ee.halted {
                             let step = native.execute_budget(&mut self.machine, 65_536) as u64;
@@ -646,8 +650,8 @@ impl Ps2Studio {
                 (false, false) => "Vulkan (ash)",
             };
             format!(
-                "{mode} · {} ({} us)",
-                vk.stats.device_name, vk.stats.last_submit_us
+                "{mode} · {} ({} us · {} tex)",
+                vk.stats.device_name, vk.stats.last_submit_us, vk.stats.cached_textures
             )
         } else if let Some(dev) = self.vulkan_info.devices.first() {
             format!("SW SIMD · GPU: {}", dev.name)

@@ -106,6 +106,9 @@ enum Command {
         /// Optional path to dump the final GS framebuffer as a PPM image.
         #[arg(long)]
         dump_ppm: Option<PathBuf>,
+        /// Optional path to render the final captured frame through VulkanGsRenderer and dump as PPM.
+        #[arg(long)]
+        dump_vulkan_ppm: Option<PathBuf>,
         /// Optional PS2 ISO9660 disc image to mount in the CDVD drive (for BIOS + DVD boot).
         #[arg(long)]
         iso: Option<PathBuf>,
@@ -529,6 +532,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             cycles,
             interp,
             dump_ppm,
+            dump_vulkan_ppm,
             iso,
             fast_boot,
             press_cross_at,
@@ -609,6 +613,9 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     seq_events.push((cyc, hold, mask));
                 }
             }
+            if dump_vulkan_ppm.is_some() && dump_ppm.is_none() {
+                machine.gs.skip_main_fb_sw_raster = true;
+            }
             let t0 = Instant::now();
             #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
             let jit_report = if interp {
@@ -617,7 +624,6 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             } else {
                 let mut jit = NativeJit::new(16 * 1024 * 1024)?;
                 let mut ran = 0u64;
-                let mut cleared_last = false;
                 while ran < cycles && !machine.ee.halted {
                     if !seq_events.is_empty() {
                         let mut active_mask = 0u16;
@@ -632,10 +638,6 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                                 .pad0
                                 .set_button(mask, (active_mask & mask) != 0);
                         }
-                    }
-                    if !cleared_last && cycles > 5_000_000 && ran >= cycles - 5_000_000 {
-                        machine.gs.clear_frame_capture();
-                        cleared_last = true;
                     }
                     let step = jit.execute_budget(&mut machine, 65_536) as u64;
                     if step == 0 {
@@ -847,10 +849,55 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 write_ppm(&ppm_path, machine.gs.fb_width, machine.gs.fb_height, &rgba)
                     .map_err(|e| format!("failed to write PPM {}: {e}", ppm_path.display()))?;
                 println!(
-                    "Saved {}x{} framebuffer to {}",
+                    "Saved {}x{} SW framebuffer to {}",
                     machine.gs.fb_width,
                     machine.gs.fb_height,
                     ppm_path.display()
+                );
+            }
+            if let Some(vk_ppm_path) = dump_vulkan_ppm {
+                let mut vk =
+                    VulkanGsRenderer::new(machine.gs.fb_width.max(1), machine.gs.fb_height.max(1))?;
+                let mut vk_rgba = Vec::new();
+                let tris = vk.render_scene(&machine.gs, Some(&mut vk_rgba))?;
+                write_ppm(&vk_ppm_path, vk.stats.width, vk.stats.height, &vk_rgba).map_err(
+                    |e| format!("failed to write Vulkan PPM {}: {e}", vk_ppm_path.display()),
+                )?;
+                let mut fb_counts = std::collections::BTreeMap::<usize, usize>::new();
+                let mut prim_counts = std::collections::BTreeMap::<&'static str, usize>::new();
+                let mut masked_cnt = 0usize;
+                let pres = machine.gs.presentable_draw_calls();
+                for dc in pres {
+                    *fb_counts.entry(dc.fb_base_bytes).or_default() += 1;
+                    let pname = match dc.prim {
+                        ps2_gs::software::PrimKind::Point => "Point",
+                        ps2_gs::software::PrimKind::Line => "Line",
+                        ps2_gs::software::PrimKind::LineStrip => "LineStrip",
+                        ps2_gs::software::PrimKind::Triangle => "Tri",
+                        ps2_gs::software::PrimKind::TriStrip => "TriStrip",
+                        ps2_gs::software::PrimKind::TriFan => "TriFan",
+                        ps2_gs::software::PrimKind::Sprite => "Sprite",
+                        ps2_gs::software::PrimKind::Reserved => "Rsv",
+                    };
+                    *prim_counts.entry(pname).or_default() += 1;
+                    if (dc.fb_mask & 0x00FF_FFFF) == 0x00FF_FFFF {
+                        masked_cnt += 1;
+                    }
+                }
+                println!(
+                    "Saved {}x{} Vulkan GPU framebuffer to {} ({tris} tris · presentable={} · fb_blits={} · unique_tex={} · cached_tex={} · uploads={} · submit={} us · fb_targets={:X?} · prims={:?} · fbmsk_skip={})",
+                    vk.stats.width,
+                    vk.stats.height,
+                    vk_ppm_path.display(),
+                    pres.len(),
+                    machine.gs.presentable_fb_blits(),
+                    vk.stats.frame_unique_textures,
+                    vk.stats.cached_textures,
+                    vk.stats.texture_uploads,
+                    vk.stats.last_submit_us,
+                    fb_counts,
+                    prim_counts,
+                    masked_cnt,
                 );
             }
         }
