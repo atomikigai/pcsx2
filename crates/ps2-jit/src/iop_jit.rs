@@ -46,13 +46,22 @@ extern "C" fn iop_interpret_one(machine: *mut Ps2Machine, pc: u32) {
     // SAFETY: `machine` is a live `&mut Ps2Machine` owned synchronously by `IopNativeJit`.
     let m = unsafe { &mut *machine };
     m.iop.pc = pc;
-    m.iop.step(
+    m.iop.step_no_irq(
         &mut m.mem,
         &mut m.hw.sif,
         &mut m.spu2,
         &mut m.sio2,
         &mut m.cdvd,
     );
+    if m.iop.delay_slot_target.is_some() {
+        m.iop.step_no_irq(
+            &mut m.mem,
+            &mut m.hw.sif,
+            &mut m.spu2,
+            &mut m.sio2,
+            &mut m.cdvd,
+        );
+    }
 }
 
 /// Telemetry counters for the IOP R3000A Native x86_64 Dynarec.
@@ -107,13 +116,35 @@ impl IopNativeJit {
         self.stats.code_bytes_emitted = 0;
     }
 
+    /// Synchronizes IOP execution for `ee_cycles` EE clock cycles using batched native x86_64 IOP JIT.
+    pub fn sync_ee_cycles(&mut self, machine: &mut Ps2Machine, ee_cycles: u64) {
+        if !machine.iop.enabled || machine.iop.halted {
+            return;
+        }
+        let mut rem = machine.iop.take_iop_budget_batched(ee_cycles, 64);
+        while rem > 0 && !machine.iop.halted {
+            let ran = self.execute_block(machine, rem);
+            if ran == 0 {
+                break;
+            }
+            rem = rem.saturating_sub(ran);
+        }
+    }
+
     /// Executes one compiled native x86_64 IOP basic block (or chained self-loop up to `budget`).
     pub fn execute_block(&mut self, machine: &mut Ps2Machine, budget: u32) -> u32 {
         if !machine.iop.enabled || machine.iop.halted {
             return 0;
         }
-        // Deliver pending hardware IRQs or delay-slot resumes cleanly via reference step.
-        if machine.iop.irq_ready() || machine.iop.delay_slot_target.is_some() {
+        if machine.iop.ram_code_dirty {
+            machine.iop.ram_code_dirty = false;
+            self.clear();
+        }
+        // Deliver pending hardware IRQs, cache-isolated ops, or delay-slot resumes via reference step.
+        if machine.iop.irq_ready()
+            || machine.iop.delay_slot_target.is_some()
+            || (machine.iop.cop0[12] & (1 << 16)) != 0
+        {
             machine.iop.step(
                 &mut machine.mem,
                 &mut machine.hw.sif,
@@ -333,10 +364,10 @@ impl IopNativeJit {
                 break;
             }
 
-            // Slow control flow (SYSCALL, BREAK, COP0 RFE, REGIMM link)
+            // Slow control flow (SYSCALL, BREAK, COP0 RFE/MTC0, REGIMM link)
             let is_slow_cf = op == 0x01
                 || (op == 0x00 && matches!(funct, 0x0C | 0x0D))
-                || (op == 0x10 && rs == 0x10 && funct == 0x10);
+                || (op == 0x10 && (rs == 0x04 || (rs == 0x10 && funct == 0x10)));
             if is_slow_cf {
                 ends_with_slow_cf = true;
                 emit_iop_slow_call(&mut em, pc);

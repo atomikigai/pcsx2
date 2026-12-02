@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use ps2_core::{MAIN_RAM_SIZE, Ps2Machine};
 
 use crate::code_buffer::ExecCodeCache;
+use crate::iop_jit::IopNativeJit;
 use crate::ir::{BlockExit, BranchCond, IrOp, compile_block};
 use crate::x86_emitter::{Jcc, Reg64, X86Emitter};
 
@@ -259,6 +260,7 @@ pub struct NativeJit {
     code_cache: ExecCodeCache,
     l1_lut: Box<[Option<NativeBlockEntry>; L1_CACHE_SLOTS]>,
     blocks: HashMap<u32, NativeBlockEntry>,
+    pub iop_jit: IopNativeJit,
     pub stats: NativeJitStats,
     max_block_insns: usize,
 }
@@ -270,6 +272,7 @@ impl NativeJit {
             code_cache: ExecCodeCache::new(code_cache_bytes)?,
             l1_lut: Box::new([None; L1_CACHE_SLOTS]),
             blocks: HashMap::with_capacity(1024),
+            iop_jit: IopNativeJit::new(2 * 1024 * 1024)?,
             stats: NativeJitStats::default(),
             max_block_insns: 64,
         })
@@ -279,6 +282,7 @@ impl NativeJit {
         self.blocks.clear();
         self.l1_lut.fill(None);
         self.code_cache.reset();
+        self.iop_jit.clear();
         self.stats = NativeJitStats::default();
     }
 
@@ -347,11 +351,12 @@ impl NativeJit {
 
         // Check pending EE INTC / DMAC hardware interrupts cleanly at block boundary.
         machine.ee.check_interrupts(&machine.dmac, &machine.hw);
+        machine.maybe_apply_eeload_fast_boot();
 
         let start_pc = machine.ee.pc & !3;
         let entry = self.lookup_or_compile(machine, start_pc);
 
-        let fastmem_limit = if machine.ee.tlb.active_count() == 0 {
+        let fastmem_limit = if machine.ee.tlb.is_identity_main_ram() {
             (MAIN_RAM_SIZE - 16) as u32
         } else {
             0
@@ -389,14 +394,7 @@ impl NativeJit {
             machine.ee.insns_executed += native_insns;
             machine.ee.cop0[9] = machine.ee.cop0[9].wrapping_add(native_insns as u32);
             machine.hw.tick_timers(native_insns as u32);
-            machine.iop.sync_ee_cycles(
-                native_insns,
-                &mut machine.mem,
-                &mut machine.hw.sif,
-                &mut machine.spu2,
-                &mut machine.sio2,
-                &mut machine.cdvd,
-            );
+            self.iop_jit.sync_ee_cycles(machine, native_insns);
             machine.scheduler.advance(native_insns);
             machine.pump_events();
         }

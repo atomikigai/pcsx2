@@ -106,6 +106,12 @@ enum Command {
         /// Optional path to dump the final GS framebuffer as a PPM image.
         #[arg(long)]
         dump_ppm: Option<PathBuf>,
+        /// Optional PS2 ISO9660 disc image to mount in the CDVD drive (for BIOS + DVD boot).
+        #[arg(long)]
+        iso: Option<PathBuf>,
+        /// Skip OSDSYS intro via authentic BIOS EELOAD FastBoot into the mounted ISO's BOOT2 ELF.
+        #[arg(long, default_value_t = false)]
+        fast_boot: bool,
     },
 }
 
@@ -121,6 +127,17 @@ fn load_machine_and_report(file: Option<&PathBuf>) -> Result<(Ps2Machine, Analys
             Ok((machine, report))
         }
         Some(path) => {
+            let meta = std::fs::metadata(path)
+                .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+            // Stream ISO9660 images directly from disk (avoid loading multi-GB DVDs into RAM).
+            if meta.len() > 17 * 2048 && ps2_core::Iso9660Disc::parse_file(path).is_ok() {
+                machine
+                    .load_iso_file(path)
+                    .map_err(|e| format!("ISO9660 parse error: {e}"))?;
+                let elf = machine.loaded_elf.clone().expect("ISO BOOT2 ELF loaded");
+                let report = AnalysisReport::analyze_elf(&elf, &machine.mem);
+                return Ok((machine, report));
+            }
             let bytes = std::fs::read(path)
                 .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
             if bytes.starts_with(&[0x7F, b'E', b'L', b'F']) {
@@ -128,17 +145,6 @@ fn load_machine_and_report(file: Option<&PathBuf>) -> Result<(Ps2Machine, Analys
                     .load_elf_bytes(&bytes)
                     .map_err(|e| format!("ELF parse error: {e}"))?;
                 let elf = machine.loaded_elf.clone().expect("ELF loaded");
-                let report = AnalysisReport::analyze_elf(&elf, &machine.mem);
-                Ok((machine, report))
-            } else if bytes.len() > 17 * 2048
-                && (bytes[16 * 2048 + 1..16 * 2048 + 6] == *b"CD001"
-                    || (bytes.len() > 17 * 2352
-                        && bytes[16 * 2352 + 25..16 * 2352 + 30] == *b"CD001"))
-            {
-                machine
-                    .load_iso_bytes(&bytes)
-                    .map_err(|e| format!("ISO9660 parse error: {e}"))?;
-                let elf = machine.loaded_elf.clone().expect("ISO BOOT2 ELF loaded");
                 let report = AnalysisReport::analyze_elf(&elf, &machine.mem);
                 Ok((machine, report))
             } else {
@@ -511,8 +517,27 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             cycles,
             interp,
             dump_ppm,
+            iso,
+            fast_boot,
         } => {
             let (mut machine, report) = load_machine_and_report(file.as_ref())?;
+            if let Some(iso_path) = &iso {
+                let disc = machine
+                    .mount_iso_file(iso_path)
+                    .map_err(|e| format!("failed to mount ISO {}: {e}", iso_path.display()))?;
+                println!(
+                    "Mounted streaming ISO {:?} · sector={} B · BOOT2={}",
+                    disc.volume_id,
+                    disc.sector_size,
+                    disc.system_cnf
+                        .as_ref()
+                        .map(|c| c.boot2_path.as_str())
+                        .unwrap_or("<none>")
+                );
+                if fast_boot && let Some(target) = machine.enable_fast_boot() {
+                    println!("BIOS EELOAD FastBoot enabled -> {target}");
+                }
+            }
             let t0 = Instant::now();
             #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
             let jit_report = if interp {
@@ -521,7 +546,12 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             } else {
                 let mut jit = NativeJit::new(16 * 1024 * 1024)?;
                 let mut ran = 0u64;
+                let mut cleared_last = false;
                 while ran < cycles && !machine.ee.halted {
+                    if !cleared_last && cycles > 5_000_000 && ran >= cycles - 5_000_000 {
+                        machine.gs.clear_frame_capture();
+                        cleared_last = true;
+                    }
                     let step = jit.execute_budget(&mut machine, 65_536) as u64;
                     if step == 0 {
                         break;

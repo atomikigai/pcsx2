@@ -5,12 +5,79 @@
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
+use std::fs::File;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+use std::sync::Arc;
 
 use crate::error::{CoreError, CoreResult};
 
 const SECTOR_ISO: usize = 2048;
 const SECTOR_RAW: usize = 2352;
 const RAW_DATA_OFFSET: usize = 24;
+
+#[derive(Debug, Clone)]
+enum DiscBacking {
+    Empty,
+    Memory(Arc<Vec<u8>>),
+    File { file: Arc<File>, len: u64 },
+}
+
+impl DiscBacking {
+    fn read_sector(&self, sector_size: usize, lba: u32, out: &mut [u8; SECTOR_ISO]) -> bool {
+        let Some(base) = (lba as u64).checked_mul(sector_size as u64) else {
+            return false;
+        };
+        let start = if sector_size == SECTOR_RAW {
+            base.saturating_add(RAW_DATA_OFFSET as u64)
+        } else {
+            base
+        };
+        match self {
+            Self::Empty => false,
+            Self::Memory(data) => {
+                let start = start as usize;
+                if let Some(slice) = data.get(start..start + SECTOR_ISO) {
+                    out.copy_from_slice(slice);
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::File { file, len } => {
+                if start.saturating_add(SECTOR_ISO as u64) > *len {
+                    return false;
+                }
+                read_exact_at(file, out, start).is_ok()
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        let n = file.read_at(buf, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "short disc read",
+            ));
+        }
+        offset += n as u64;
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = file.try_clone()?;
+    f.seek(SeekFrom::Start(offset))?;
+    f.read_exact(buf)
+}
 
 /// PS2 CDVD disc type reported by register `0x1F40_200F`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,16 +178,20 @@ pub struct CdvdController {
     config_block_idx: u8,
     config_open: bool,
 
-    disc_bytes: Vec<u8>,
+    disc_backing: DiscBacking,
     disc_sector_size: usize,
     pub current_lba: u32,
     pub read_buffer: VecDeque<u8>,
 
     pub irq_pending: bool,
+    pub key: [u8; 16],
+    pub key_xor: u8,
+    pub disc_serial: String,
     pub n_commands_exec: u64,
     pub s_commands_exec: u64,
     pub sectors_read: u64,
     pub last_s_cmds: Vec<u8>,
+    pub last_n_cmds: Vec<u8>,
 }
 
 impl Default for CdvdController {
@@ -149,15 +220,19 @@ impl CdvdController {
             config_num_blocks: 0,
             config_block_idx: 0,
             config_open: false,
-            disc_bytes: Vec::new(),
+            disc_backing: DiscBacking::Empty,
             disc_sector_size: SECTOR_ISO,
             current_lba: 0,
             read_buffer: VecDeque::new(),
             irq_pending: false,
+            key: [0u8; 16],
+            key_xor: 0,
+            disc_serial: String::new(),
             n_commands_exec: 0,
             s_commands_exec: 0,
             sectors_read: 0,
             last_s_cmds: Vec::new(),
+            last_n_cmds: Vec::new(),
         };
         ctrl.init_default_nvram();
         ctrl
@@ -165,12 +240,15 @@ impl CdvdController {
 
     fn init_default_nvram(&mut self) {
         self.nvram.fill(0);
-        // Standard PS2 NVRAM config1 (0x300..0x320): English, 4:3, OSD initialized (bit 7 of byte 0x312)
-        self.nvram[0x300] = 0x00;
-        self.nvram[0x301] = 0x01; // English
-        self.nvram[0x312] = 0x80; // Initialized flag (skip first-time setup wizard into 3D intro)
-        self.nvram[0x3C0] = 0x00;
-        self.nvram[0x3C1] = 0x01;
+        // Standard initialized PS2 NVRAM config1 block 1 (0x310..0x320): English, 4:3, valid checksum
+        // Matches initialized retail PS2 NVM so OSDSYS boots cleanly into 3D intro -> 7 orbs + Main Menu.
+        const DEFAULT_OSD_CONFIG1_B1: [u8; 16] = [
+            0x30, 0x21, 0x00, 0x00, 0x00, 0x70, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x41,
+        ];
+        self.nvram[0x310..0x320].copy_from_slice(&DEFAULT_OSD_CONFIG1_B1);
+        // Also populate config0 (0x280..0x2C0) initialized marker for Slim v2.00+ OSDSYS
+        self.nvram[0x290..0x2A0].copy_from_slice(&DEFAULT_OSD_CONFIG1_B1);
     }
 
     pub fn reset(&mut self) {
@@ -192,9 +270,10 @@ impl CdvdController {
         self.config_block_idx = 0;
         self.config_open = false;
         self.last_s_cmds.clear();
+        self.last_n_cmds.clear();
     }
 
-    /// Mounts a raw ISO9660 disc image for IOP CDVD N-command sector reads (`ReadCD`/`ReadDVD`).
+    /// Mounts a raw ISO9660 disc image from memory for IOP CDVD N-command sector reads (`ReadCD`/`ReadDVD`).
     pub fn mount_disc_bytes(&mut self, data: Vec<u8>, sector_size: usize) {
         self.disc_sector_size = if sector_size == SECTOR_RAW {
             SECTOR_RAW
@@ -206,9 +285,42 @@ impl CdvdController {
         } else {
             CdvdDiscType::Ps2Cd
         };
-        self.disc_bytes = data;
+        self.disc_backing = DiscBacking::Memory(Arc::new(data));
         self.status = 0x02; // Ready/Pause
         self.sticky_status = 0x02;
+    }
+
+    /// Mounts an ISO9660 disc image directly from a streaming `File` (zero full-disc RAM copy).
+    pub fn mount_disc_file(
+        &mut self,
+        path: impl AsRef<Path>,
+        sector_size: usize,
+    ) -> CoreResult<u64> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        self.disc_sector_size = if sector_size == SECTOR_RAW {
+            SECTOR_RAW
+        } else {
+            SECTOR_ISO
+        };
+        self.disc_type = if len > 700 * 1024 * 1024 {
+            CdvdDiscType::Ps2Dvd
+        } else {
+            CdvdDiscType::Ps2Cd
+        };
+        self.disc_backing = DiscBacking::File {
+            file: Arc::new(file),
+            len,
+        };
+        self.status = 0x02; // Ready/Pause
+        self.sticky_status = 0x02;
+        Ok(len)
+    }
+
+    /// Reads one 2048-byte user data sector from the mounted disc image (streaming or memory).
+    pub fn read_mounted_sector(&self, lba: u32, out: &mut [u8; SECTOR_ISO]) -> bool {
+        self.disc_backing
+            .read_sector(self.disc_sector_size, lba, out)
     }
 
     /// Pops one 32-bit little-endian word from the CDVD sector read buffer (used by IOP DMA ch3).
@@ -223,9 +335,9 @@ impl CdvdController {
         Some(u32::from_le_bytes([b0, b1, b2, b3]))
     }
 
-    /// Reads an 8-bit CDVD register at offset `0x00..=0x1F` (base `0x1F40_2000`).
+    /// Reads an 8-bit CDVD register at offset `0x00..=0x3F` (base `0x1F40_2000`).
     pub fn read8(&mut self, offset: u32) -> u8 {
-        match offset & 0x1F {
+        match offset & 0x3F {
             0x04 => self.n_cmd,
             // N_READY: bit 6 = Ready (0x40), bit 7 = Busy (0 when ready)
             0x05 => 0x40,
@@ -248,14 +360,19 @@ impl CdvdController {
                 }
             }
             0x18 => self.s_result.pop_front().unwrap_or(0),
+            0x20..=0x24 => self.key[(offset & 0x3F) as usize - 0x20],
+            0x28..=0x2C => self.key[(offset & 0x3F) as usize - 0x28 + 5],
+            0x30..=0x34 => self.key[(offset & 0x3F) as usize - 0x30 + 10],
+            0x38 => self.key[15],
+            0x39 => self.key_xor,
             _ => 0,
         }
     }
 
-    /// Writes an 8-bit CDVD register at offset `0x00..=0x1F` (base `0x1F40_2000`).
+    /// Writes an 8-bit CDVD register at offset `0x00..=0x3F` (base `0x1F40_2000`).
     /// Returns `true` if a CDVD interrupt (IOP INTC bit 2) should be raised.
     pub fn write8(&mut self, offset: u32, val: u8) -> bool {
-        match offset & 0x1F {
+        match offset & 0x3F {
             0x04 => {
                 self.n_cmd = val;
                 self.execute_n_cmd(val)
@@ -297,6 +414,9 @@ impl CdvdController {
 
     fn execute_n_cmd(&mut self, cmd: u8) -> bool {
         self.n_commands_exec += 1;
+        if self.last_n_cmds.len() < 64 {
+            self.last_n_cmds.push(cmd);
+        }
         self.error = 0;
         let params: Vec<u8> = self.n_params.drain(..).collect();
 
@@ -322,26 +442,50 @@ impl CdvdController {
                 true
             }
             0x06 | 0x08 => {
-                // ReadCD (0x06) / ReadDVD (0x08):
-                // params[0..4] = LBA (u32 LE), params[4..8] = sector count (u32 LE)
+                // ReadCD (0x06, 2048 B/sector) / ReadDVD (0x08, 2064 B/sector raw DVD layout)
                 let lba = if params.len() >= 4 {
                     u32::from_le_bytes([params[0], params[1], params[2], params[3]])
                 } else {
                     self.current_lba
                 };
                 let count = if params.len() >= 8 {
-                    u32::from_le_bytes([params[4], params[5], params[6], params[7]]).clamp(1, 256)
+                    u32::from_le_bytes([params[4], params[5], params[6], params[7]]).clamp(1, 2048)
                 } else {
                     1
                 };
+                let is_dvd = cmd == 0x08;
                 self.read_buffer.clear();
+                let mut sec_buf = [0u8; SECTOR_ISO];
                 for i in 0..count {
                     let cur = lba.wrapping_add(i);
-                    if let Some(sec) = read_sector(&self.disc_bytes, self.disc_sector_size, cur) {
-                        self.read_buffer.extend(sec);
+                    let ok =
+                        self.disc_backing
+                            .read_sector(self.disc_sector_size, cur, &mut sec_buf);
+                    if !ok {
+                        sec_buf.fill(0);
+                    }
+                    if is_dvd {
+                        // Raw 2064-byte PS2 DVD sector: 12-byte header + 2048-byte user data + 4-byte EDC
+                        let lsn = cur.wrapping_add(0x30000);
+                        let hdr: [u8; 12] = [
+                            0x20,
+                            ((lsn >> 16) & 0xFF) as u8,
+                            ((lsn >> 8) & 0xFF) as u8,
+                            (lsn & 0xFF) as u8,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ];
+                        self.read_buffer.extend(hdr);
+                        self.read_buffer.extend(sec_buf);
+                        self.read_buffer.extend([0u8; 4]);
                     } else {
-                        self.read_buffer
-                            .extend(std::iter::repeat_n(0u8, SECTOR_ISO));
+                        self.read_buffer.extend(sec_buf);
                     }
                     self.sectors_read += 1;
                 }
@@ -352,11 +496,75 @@ impl CdvdController {
                 self.irq_pending = true;
                 true
             }
+            0x09 => {
+                // CdGetToc: 2064-byte single-layer PS2 DVD TOC
+                self.read_buffer.clear();
+                let mut toc = [0u8; 2064];
+                toc[0] = 0x04;
+                toc[1] = 0x02;
+                toc[2] = 0xF2;
+                toc[4] = 0x86;
+                toc[5] = 0x72;
+                toc[16] = 0x00;
+                toc[17] = 0x03; // Start sector 0x030000
+                toc[20] = 0x00;
+                toc[21] = 0x26; // End sector ~2.2M (4.7 GB single-layer DVD)
+                self.read_buffer.extend(toc);
+                self.status = 0x02;
+                self.sticky_status = 0x02;
+                self.intr_stat |= 0x03;
+                self.irq_pending = true;
+                true
+            }
+            0x0C => {
+                // CdReadKey: compute PS2 disc serial key for arg2
+                let arg2 = if params.len() >= 7 {
+                    u32::from_le_bytes([params[3], params[4], params[5], params[6]])
+                } else {
+                    0
+                };
+                self.compute_disc_key(arg2);
+                self.key_xor = 0;
+                self.status = 0x02;
+                self.sticky_status = 0x02;
+                self.intr_stat |= 0x02;
+                self.irq_pending = true;
+                true
+            }
             _ => {
                 self.intr_stat |= 0x02;
                 self.irq_pending = true;
                 true
             }
+        }
+    }
+
+    fn compute_disc_key(&mut self, arg2: u32) {
+        self.key.fill(0);
+        let serial = self.disc_serial.as_bytes();
+        let (letters, numbers) = if serial.len() >= 10 {
+            let l = (serial[3] as u32 & 0x7F)
+                | ((serial[2] as u32 & 0x7F) << 7)
+                | ((serial[1] as u32 & 0x7F) << 14)
+                | ((serial[0] as u32 & 0x7F) << 21);
+            let num_str: String = serial[4..]
+                .iter()
+                .filter(|b| b.is_ascii_digit())
+                .map(|&b| b as char)
+                .collect();
+            let n = num_str.parse::<u32>().unwrap_or(0);
+            (l, n)
+        } else {
+            (0, 0)
+        };
+        let key_0_3 = ((numbers & 0x1FC00) >> 10) | ((0x01FF_FFFF & letters) << 7);
+        let key_4 = (((numbers & 0x0001F) << 3) | ((0x0E00_0000 & letters) >> 25)) as u8;
+        let key_14 = (((numbers & 0x003E0) >> 2) | 0x04) as u8;
+        self.key[0..4].copy_from_slice(&key_0_3.to_le_bytes());
+        self.key[4] = key_4;
+        if arg2 == 75 {
+            self.key[14] = key_14;
+            self.key[15] = 0x05;
         }
     }
 
@@ -573,10 +781,49 @@ pub struct Iso9660Disc {
 impl Iso9660Disc {
     /// Parses a PS2 ISO9660 image (`2048`-byte `.iso` or `2352`-byte `.bin`) from bytes.
     pub fn parse(data: &[u8]) -> CoreResult<Self> {
-        let sector_size = detect_sector_size(data)?;
-        let pvd = read_sector(data, sector_size, 16).ok_or(CoreError::InvalidElf(
-            "ISO9660 truncated before PVD sector 16",
-        ))?;
+        let sector_size = detect_sector_size_with(|ss, lba, out| {
+            if let Some(sec) = read_sector(data, ss, lba) {
+                out.copy_from_slice(sec);
+                true
+            } else {
+                false
+            }
+        })?;
+        Self::parse_with(sector_size, |ss, lba, out| {
+            if let Some(sec) = read_sector(data, ss, lba) {
+                out.copy_from_slice(sec);
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    /// Parses a PS2 ISO9660 image directly from disk without loading the entire multi-GB disc into RAM.
+    pub fn parse_file(path: impl AsRef<Path>) -> CoreResult<Self> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        let backing = DiscBacking::File {
+            file: Arc::new(file),
+            len,
+        };
+        let sector_size =
+            detect_sector_size_with(|ss, lba, out| backing.read_sector(ss, lba, out))?;
+        Self::parse_with(sector_size, |ss, lba, out| {
+            backing.read_sector(ss, lba, out)
+        })
+    }
+
+    fn parse_with<F>(sector_size: usize, mut read_sec: F) -> CoreResult<Self>
+    where
+        F: FnMut(usize, u32, &mut [u8; SECTOR_ISO]) -> bool,
+    {
+        let mut pvd = [0u8; SECTOR_ISO];
+        if !read_sec(sector_size, 16, &mut pvd) {
+            return Err(CoreError::InvalidElf(
+                "ISO9660 truncated before PVD sector 16",
+            ));
+        }
 
         if pvd[0] != 1 || &pvd[1..6] != b"CD001" {
             return Err(CoreError::InvalidElf(
@@ -590,12 +837,12 @@ impl Iso9660Disc {
         let root_lba = u32::from_le_bytes([pvd[156 + 2], pvd[156 + 3], pvd[156 + 4], pvd[156 + 5]]);
         let root_size =
             u32::from_le_bytes([pvd[156 + 10], pvd[156 + 11], pvd[156 + 12], pvd[156 + 13]]);
-        let root_entries = read_directory(data, sector_size, root_lba, root_size);
+        let root_entries = read_directory_with(&mut read_sec, sector_size, root_lba, root_size);
 
         let system_cnf = root_entries
             .iter()
             .find(|e| e.name.eq_ignore_ascii_case("SYSTEM.CNF"))
-            .and_then(|e| extract_extent(data, sector_size, e.lba, e.size))
+            .and_then(|e| extract_extent_with(&mut read_sec, sector_size, e.lba, e.size))
             .and_then(|bytes| parse_system_cnf(&String::from_utf8_lossy(&bytes)));
 
         Ok(Self {
@@ -606,8 +853,33 @@ impl Iso9660Disc {
         })
     }
 
-    /// Locates and extracts the `BOOT2` PS2 ELF executable named in `SYSTEM.CNF`.
+    /// Locates and extracts the `BOOT2` PS2 ELF executable named in `SYSTEM.CNF` from an in-memory ISO.
     pub fn extract_boot_elf(&self, data: &[u8]) -> CoreResult<(String, Vec<u8>)> {
+        self.extract_boot_elf_with(|ss, lba, out| {
+            if let Some(sec) = read_sector(data, ss, lba) {
+                out.copy_from_slice(sec);
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    /// Locates and extracts the `BOOT2` PS2 ELF executable directly from a streaming ISO file on disk.
+    pub fn extract_boot_elf_file(&self, path: impl AsRef<Path>) -> CoreResult<(String, Vec<u8>)> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        let backing = DiscBacking::File {
+            file: Arc::new(file),
+            len,
+        };
+        self.extract_boot_elf_with(|ss, lba, out| backing.read_sector(ss, lba, out))
+    }
+
+    fn extract_boot_elf_with<F>(&self, mut read_sec: F) -> CoreResult<(String, Vec<u8>)>
+    where
+        F: FnMut(usize, u32, &mut [u8; SECTOR_ISO]) -> bool,
+    {
         let cnf = self
             .system_cnf
             .as_ref()
@@ -619,33 +891,49 @@ impl Iso9660Disc {
             .trim_start_matches("cdrom0:")
             .trim_start_matches('\\')
             .trim_start_matches('/');
-        let file_name = clean.split(';').next().unwrap_or(clean);
+        let no_ver = clean.split(';').next().unwrap_or(clean);
+        let parts: Vec<&str> = no_ver
+            .split(['\\', '/'])
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.is_empty() {
+            return Err(CoreError::InvalidElf("empty BOOT2 path in SYSTEM.CNF"));
+        }
 
-        let entry = self
-            .root_entries
+        let mut cur_entries = self.root_entries.clone();
+        for dir_name in &parts[..parts.len() - 1] {
+            let dir = cur_entries
+                .iter()
+                .find(|e| e.is_dir && e.name.eq_ignore_ascii_case(dir_name))
+                .ok_or(CoreError::InvalidElf(
+                    "BOOT2 subdirectory referenced by SYSTEM.CNF not found",
+                ))?;
+            cur_entries = read_directory_with(&mut read_sec, self.sector_size, dir.lba, dir.size);
+        }
+
+        let file_name = parts[parts.len() - 1];
+        let entry = cur_entries
             .iter()
-            .find(|e| e.name.eq_ignore_ascii_case(file_name))
+            .find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(file_name))
             .ok_or(CoreError::InvalidElf(
-                "BOOT2 ELF referenced by SYSTEM.CNF not found in root directory",
+                "BOOT2 ELF referenced by SYSTEM.CNF not found in ISO directory",
             ))?;
 
-        let bytes = extract_extent(data, self.sector_size, entry.lba, entry.size)
+        let bytes = extract_extent_with(&mut read_sec, self.sector_size, entry.lba, entry.size)
             .ok_or(CoreError::InvalidElf("BOOT2 ELF extent truncated in ISO"))?;
         Ok((entry.name.clone(), bytes))
     }
 }
 
-fn detect_sector_size(data: &[u8]) -> CoreResult<usize> {
-    if let Some(sec) = read_sector(data, SECTOR_ISO, 16)
-        && sec[0] == 1
-        && &sec[1..6] == b"CD001"
-    {
+fn detect_sector_size_with<F>(mut read_sec: F) -> CoreResult<usize>
+where
+    F: FnMut(usize, u32, &mut [u8; SECTOR_ISO]) -> bool,
+{
+    let mut sec = [0u8; SECTOR_ISO];
+    if read_sec(SECTOR_ISO, 16, &mut sec) && sec[0] == 1 && &sec[1..6] == b"CD001" {
         return Ok(SECTOR_ISO);
     }
-    if let Some(sec) = read_sector(data, SECTOR_RAW, 16)
-        && sec[0] == 1
-        && &sec[1..6] == b"CD001"
-    {
+    if read_sec(SECTOR_RAW, 16, &mut sec) && sec[0] == 1 && &sec[1..6] == b"CD001" {
         return Ok(SECTOR_RAW);
     }
     Err(CoreError::InvalidElf(
@@ -663,19 +951,38 @@ fn read_sector(data: &[u8], sector_size: usize, lba: u32) -> Option<&[u8]> {
     data.get(start..start + SECTOR_ISO)
 }
 
-fn extract_extent(data: &[u8], sector_size: usize, lba: u32, size: u32) -> Option<Vec<u8>> {
+fn extract_extent_with<F>(
+    read_sec: &mut F,
+    sector_size: usize,
+    lba: u32,
+    size: u32,
+) -> Option<Vec<u8>>
+where
+    F: FnMut(usize, u32, &mut [u8; SECTOR_ISO]) -> bool,
+{
     let mut out = Vec::with_capacity(size as usize);
+    let mut sec = [0u8; SECTOR_ISO];
     let sectors = (size as usize).div_ceil(SECTOR_ISO);
     for i in 0..sectors {
-        let sec = read_sector(data, sector_size, lba + i as u32)?;
+        if !read_sec(sector_size, lba + i as u32, &mut sec) {
+            return None;
+        }
         let take = (size as usize).saturating_sub(out.len()).min(SECTOR_ISO);
         out.extend_from_slice(&sec[..take]);
     }
     Some(out)
 }
 
-fn read_directory(data: &[u8], sector_size: usize, lba: u32, size: u32) -> Vec<IsoEntry> {
-    let Some(dir_bytes) = extract_extent(data, sector_size, lba, size) else {
+fn read_directory_with<F>(
+    read_sec: &mut F,
+    sector_size: usize,
+    lba: u32,
+    size: u32,
+) -> Vec<IsoEntry>
+where
+    F: FnMut(usize, u32, &mut [u8; SECTOR_ISO]) -> bool,
+{
+    let Some(dir_bytes) = extract_extent_with(read_sec, sector_size, lba, size) else {
         return Vec::new();
     };
     let mut entries = Vec::new();

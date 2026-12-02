@@ -4,6 +4,10 @@
 #![forbid(unsafe_code)]
 
 use crate::gif::{GifFormat, GifTag};
+use crate::swizzle::{
+    Psmct32Row, addr_clut16_csm1, addr_clut32_csm1, addr_psmct16_blk, addr_psmct16s_blk,
+    addr_psmct32_blk, addr_psmt4_blk, addr_psmt8_blk,
+};
 
 /// PS2 GS VRAM size: 4 MiB.
 pub const GS_VRAM_SIZE: usize = 4 * 1024 * 1024;
@@ -96,7 +100,7 @@ impl PrimKind {
     }
 }
 
-/// Decoded GS `TEX0_1` texture descriptor (supports `PSMCT32`, `PSMCT16`, `PSMT8`+CLUT).
+/// Decoded GS `TEX0_1`/`TEX0_2` texture descriptor (supports `PSMCT32`, `PSMCT16`, `PSMT8`, `PSMT4`, `PSMT8H/4HL/4HH` + CSM1 CLUT).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Tex0State {
     pub tbp0_bytes: usize,
@@ -108,6 +112,9 @@ pub struct Tex0State {
     pub tfx: u8,
     pub cbp_bytes: usize,
     pub cpsm: u8,
+    pub csm: bool,
+    pub csa: u8,
+    pub cld: u8,
 }
 
 impl Tex0State {
@@ -121,6 +128,9 @@ impl Tex0State {
         let tfx = ((val >> 35) & 3) as u8;
         let cbp = ((val >> 37) & 0x3FFF) as usize;
         let cpsm = ((val >> 51) & 0xF) as u8;
+        let csm = ((val >> 55) & 1) != 0;
+        let csa = ((val >> 56) & 0x1F) as u8;
+        let cld = ((val >> 61) & 0x7) as u8;
         Self {
             tbp0_bytes: (tbp0 * 64 * 4).min(GS_VRAM_SIZE.saturating_sub(4)),
             tbw_px: (tbw.max(1) * 64).min(1024),
@@ -131,6 +141,9 @@ impl Tex0State {
             tfx,
             cbp_bytes: (cbp * 64 * 4).min(GS_VRAM_SIZE.saturating_sub(4)),
             cpsm,
+            csm,
+            csa,
+            cld,
         }
     }
 }
@@ -249,21 +262,33 @@ impl Clamp1State {
         Self::wrap_axis(coord, height, self.wmt, self.minv, self.maxv)
     }
 
-    #[inline]
+    #[inline(always)]
     fn wrap_axis(coord: i32, size: u32, mode: u8, min_c: u32, max_c: u32) -> u32 {
-        let s = size.max(1) as i32;
+        let s = size.max(1);
         match mode {
-            0 => coord.rem_euclid(s) as u32,   // REPEAT
-            1 => coord.clamp(0, s - 1) as u32, // CLAMP
+            0 => {
+                // REPEAT: PS2 GS texture dimensions are always powers of two -> O(1) bitmask!
+                if s.is_power_of_two() {
+                    (coord as u32) & (s - 1)
+                } else {
+                    coord.rem_euclid(s as i32) as u32
+                }
+            }
+            1 => coord.clamp(0, s as i32 - 1) as u32, // CLAMP
             2 => {
                 // REGION_CLAMP (safely bounded to texture dimension)
-                let hi = (max_c as i32).min(s - 1);
+                let hi = (max_c as i32).min(s as i32 - 1);
                 let lo = (min_c as i32).min(hi);
                 coord.clamp(lo, hi) as u32
             }
             _ => {
                 // REGION_REPEAT: (coord & min_c) | max_c
-                (((coord as u32) & min_c) | max_c) % size.max(1)
+                let v = ((coord as u32) & min_c) | max_c;
+                if s.is_power_of_two() {
+                    v & (s - 1)
+                } else {
+                    v % s
+                }
             }
         }
     }
@@ -447,6 +472,7 @@ struct GsContext2 {
     scissor: (i32, i32, i32, i32),
     fb_base_bytes: usize,
     fb_width: u32,
+    fb_psm: u8,
     fb_mask: u32,
 }
 
@@ -463,6 +489,7 @@ impl Default for GsContext2 {
             scissor: (0, 0, 639, 511),
             fb_base_bytes: 0,
             fb_width: 640,
+            fb_psm: 0,
             fb_mask: 0,
         }
     }
@@ -488,6 +515,7 @@ pub struct GsState {
     pub prmodecont: bool,
     pub current_rgba: [u8; 4],
     pub current_uv: (f32, f32),
+    pub current_uv_px: (f32, f32),
     pub current_q: f32,
     pub tex0_1: Tex0State,
     pub tex1_1: Tex1State,
@@ -500,6 +528,9 @@ pub struct GsState {
     pub fog_col: [u8; 3],
     pub current_fog: u8,
     pub tex_a: (u8, u8),
+    pub tex_a_aem: bool,
+    clut_cache: [[u8; 4]; 256],
+    clut_loaded: bool,
     ctx2: GsContext2,
     zbuf_shadow: Vec<u32>,
 
@@ -509,6 +540,7 @@ pub struct GsState {
     // Host-to-local & Local-to-local transfer state (BITBLTBUF / TRXPOS / TRXREG / TRXDIR)
     src_base_bytes: usize,
     src_stride_px: u32,
+    src_psm: u8,
     trx_src_x: u32,
     trx_src_y: u32,
     dst_base_bytes: usize,
@@ -521,6 +553,8 @@ pub struct GsState {
     trx_cur_x: u32,
     trx_cur_y: u32,
     trx_active: bool,
+    trx_rgb24_buf: [u8; 3],
+    trx_rgb24_len: u8,
 
     gif_state: GifStreamState,
     draw_calls: Vec<DrawCallRecord>,
@@ -550,6 +584,7 @@ impl GsState {
             prmodecont: true,
             current_rgba: [0xFF, 0xFF, 0xFF, 0x80],
             current_uv: (0.0, 0.0),
+            current_uv_px: (0.0, 0.0),
             current_q: 1.0,
             tex0_1: Tex0State::default(),
             tex1_1: Tex1State::default(),
@@ -562,12 +597,16 @@ impl GsState {
             fog_col: [0, 0, 0],
             current_fog: 0xFF,
             tex_a: (0x00, 0x80),
+            tex_a_aem: false,
+            clut_cache: [[0, 0, 0, 0x80]; 256],
+            clut_loaded: false,
             ctx2: GsContext2::default(),
             zbuf_shadow: Vec::new(),
             vertex_queue: [Vertex::default(); 3],
             vertex_len: 0,
             src_base_bytes: 0,
             src_stride_px: 320,
+            src_psm: 0,
             trx_src_x: 0,
             trx_src_y: 0,
             dst_base_bytes: 0,
@@ -580,6 +619,8 @@ impl GsState {
             trx_cur_x: 0,
             trx_cur_y: 0,
             trx_active: false,
+            trx_rgb24_buf: [0; 3],
+            trx_rgb24_len: 0,
             gif_state: GifStreamState::default(),
             draw_calls: Vec::with_capacity(MAX_CAPTURED_DRAW_CALLS),
         }
@@ -601,7 +642,9 @@ impl GsState {
         self.prmodecont = true;
         self.current_rgba = [0xFF, 0xFF, 0xFF, 0x80];
         self.current_uv = (0.0, 0.0);
+        self.current_uv_px = (0.0, 0.0);
         self.current_q = 1.0;
+        self.src_psm = 0;
         self.dst_psm = 0;
         self.tex0_1 = Tex0State::default();
         self.tex1_1 = Tex1State::default();
@@ -614,10 +657,14 @@ impl GsState {
         self.fog_col = [0, 0, 0];
         self.current_fog = 0xFF;
         self.tex_a = (0x00, 0x80);
+        self.tex_a_aem = false;
+        self.clut_cache = [[0, 0, 0, 0x80]; 256];
+        self.clut_loaded = false;
         self.ctx2 = GsContext2::default();
         self.zbuf_shadow.clear();
         self.vertex_len = 0;
         self.trx_active = false;
+        self.trx_rgb24_len = 0;
         self.gif_state = GifStreamState::default();
         self.draw_calls.clear();
     }
@@ -634,76 +681,19 @@ impl GsState {
         &mut self.vram
     }
 
-    /// Decodes a GS VRAM texture described by `tex0` into linear RGBA8888 (`width * height * 4`).
-    /// Supports `PSMCT32` (`0x00`), `PSMCT16` (`0x02` RGBA5551), `PSMT8` (`0x13` + CLUT),
-    /// and `PSMT4` (`0x14` 4-bit 2-texels/byte + 16-entry CLUT).
+    /// Decodes a swizzled GS VRAM texture described by `tex0` into linear RGBA8888 (`width * height * 4`).
     pub fn decode_texture_rgba(&self, tex0: &Tex0State) -> Vec<u8> {
         let w = tex0.width.clamp(1, 256) as usize;
         let h = tex0.height.clamp(1, 256) as usize;
         let mut out = vec![0xFFu8; w * h * 4];
-
-        match tex0.psm {
-            0x02 => {
-                // PSMCT16: 16-bit RGBA5551 -> RGBA8888
-                let stride = tex0.tbw_px.max(w as u32) as usize;
-                for y in 0..h {
-                    for x in 0..w {
-                        let src = tex0.tbp0_bytes + (y * stride + x) * 2;
-                        let dst = (y * w + x) * 4;
-                        if src + 2 <= self.vram.len() {
-                            let px = u16::from_le_bytes([self.vram[src], self.vram[src + 1]]);
-                            let r = ((px & 0x1F) as u8) << 3;
-                            let g = (((px >> 5) & 0x1F) as u8) << 3;
-                            let b = (((px >> 10) & 0x1F) as u8) << 3;
-                            let a = if (px & 0x8000) != 0 { 0xFF } else { 0x80 };
-                            out[dst..dst + 4].copy_from_slice(&[r, g, b, a]);
-                        }
-                    }
+        for y in 0..h {
+            for x in 0..w {
+                let dst = (y * w + x) * 4;
+                let mut rgba = self.read_texel_at(tex0, x, y);
+                if tex0.psm == 0x02 {
+                    rgba[3] = if rgba[3] != 0 { 0xFF } else { 0x80 };
                 }
-            }
-            0x13 => {
-                // PSMT8: 8-bit palette index -> 256-entry PSMCT32 CLUT at `cbp_bytes`
-                let stride = tex0.tbw_px.max(w as u32) as usize;
-                for y in 0..h {
-                    for x in 0..w {
-                        let idx_off = tex0.tbp0_bytes + y * stride + x;
-                        let pal_idx = self.vram.get(idx_off).copied().unwrap_or(0) as usize;
-                        let clut_off = tex0.cbp_bytes + pal_idx * 4;
-                        let dst = (y * w + x) * 4;
-                        if clut_off + 4 <= self.vram.len() {
-                            out[dst..dst + 4].copy_from_slice(&self.vram[clut_off..clut_off + 4]);
-                        }
-                    }
-                }
-            }
-            0x14 => {
-                // PSMT4: 4-bit palette index (2 texels per byte) -> 16-entry PSMCT32 CLUT
-                let stride_bytes = (tex0.tbw_px.max(w as u32) as usize) / 2;
-                for y in 0..h {
-                    for x in 0..w {
-                        let byte_off = tex0.tbp0_bytes + y * stride_bytes + (x >> 1);
-                        let byte = self.vram.get(byte_off).copied().unwrap_or(0);
-                        let pal_idx = if (x & 1) == 0 { byte & 0x0F } else { byte >> 4 } as usize;
-                        let clut_off = tex0.cbp_bytes + pal_idx * 4;
-                        let dst = (y * w + x) * 4;
-                        if clut_off + 4 <= self.vram.len() {
-                            out[dst..dst + 4].copy_from_slice(&self.vram[clut_off..clut_off + 4]);
-                        }
-                    }
-                }
-            }
-            _ => {
-                // PSMCT32 linear layout
-                let stride = tex0.tbw_px.max(w as u32) as usize;
-                for y in 0..h {
-                    for x in 0..w {
-                        let src = tex0.tbp0_bytes + (y * stride + x) * 4;
-                        let dst = (y * w + x) * 4;
-                        if src + 4 <= self.vram.len() {
-                            out[dst..dst + 4].copy_from_slice(&self.vram[src..src + 4]);
-                        }
-                    }
-                }
+                out[dst..dst + 4].copy_from_slice(&rgba);
             }
         }
         out
@@ -799,9 +789,10 @@ impl GsState {
             return;
         }
         let mut dh = (((disp >> 44) & 0x7FF) as u32) + 1;
-        // Interlaced displays (SMODE2.INT=1) with field-height scissor/double-buffers (e.g. 640x256 PAL / 640x224 NTSC)
-        // store half-height fields per FBP slot in VRAM.
-        if (self.priv_regs.smode2 & 0x1) != 0 && dh >= 400 {
+        // Interlaced FRAME mode (SMODE2.INT=1, SMODE2.FFMD=1, bits 0..1 == 3) reads consecutive lines
+        // from half-height field buffers (e.g. 640x256 PAL / 640x224 NTSC), while FIELD mode (FFMD=0)
+        // interleaves even/odd lines from a full-height buffer (e.g. 512x512 PAL / 640x448 NTSC).
+        if (self.priv_regs.smode2 & 0x3) == 0x3 && dh >= 400 {
             dh /= 2;
         }
         if (64..=1080).contains(&dh) {
@@ -969,8 +960,10 @@ impl GsState {
                 // Packed UV: U(lo[0..14]), V(lo[32..46]) in 10.4 fixed-point texels
                 let u_px = ((lo & 0x3FFF) as f32) / 16.0;
                 let v_px = (((lo >> 32) & 0x3FFF) as f32) / 16.0;
-                let tw = self.tex0_1.width.max(1) as f32;
-                let th = self.tex0_1.height.max(1) as f32;
+                self.current_uv_px = (u_px, v_px);
+                let tex0 = self.active_tex0();
+                let tw = tex0.width.max(1) as f32;
+                let th = tex0.height.max(1) as f32;
                 self.current_uv = (u_px / tw, v_px / th);
             }
             0x4 => {
@@ -1013,24 +1006,35 @@ impl GsState {
                     ((value >> 16) & 0xFF) as u8,
                     ((value >> 24) & 0xFF) as u8,
                 ];
+                let q = f32::from_bits((value >> 32) as u32);
+                self.current_q = if q != 0.0 && q.is_finite() { q } else { 1.0 };
             }
             reg::ST => {
                 let s = f32::from_bits(value as u32);
                 let t = f32::from_bits((value >> 32) as u32);
-                self.current_uv = (s, t);
+                let q = self.current_q;
+                if q != 0.0 && q.is_finite() {
+                    self.current_uv = (s / q, t / q);
+                } else {
+                    self.current_uv = (s, t);
+                }
             }
             reg::UV => {
                 let u_px = ((value & 0x3FFF) as f32) / 16.0;
                 let v_px = (((value >> 16) & 0x3FFF) as f32) / 16.0;
-                let tw = self.tex0_1.width.max(1) as f32;
-                let th = self.tex0_1.height.max(1) as f32;
+                self.current_uv_px = (u_px, v_px);
+                let tex0 = self.active_tex0();
+                let tw = tex0.width.max(1) as f32;
+                let th = tex0.height.max(1) as f32;
                 self.current_uv = (u_px / tw, v_px / th);
             }
             reg::TEX0_1 => {
                 self.tex0_1 = Tex0State::decode(value);
+                self.maybe_load_clut(self.tex0_1);
             }
             reg::TEX0_2 => {
                 self.ctx2.tex0 = Tex0State::decode(value);
+                self.maybe_load_clut(self.ctx2.tex0);
             }
             reg::TEX1_1 => {
                 self.tex1_1 = Tex1State::decode(value);
@@ -1049,6 +1053,7 @@ impl GsState {
             }
             reg::TEXA => {
                 self.tex_a = ((value & 0xFF) as u8, ((value >> 32) & 0xFF) as u8);
+                self.tex_a_aem = ((value >> 15) & 1) != 0;
             }
             reg::FOGCOL => {
                 self.fog_col = [
@@ -1075,13 +1080,27 @@ impl GsState {
             reg::ZBUF_2 => {
                 self.ctx2.zbuf = ZBuf1State::decode(value);
             }
-            reg::XYZ2 | reg::XYZF2 => {
+            reg::XYZF2 => {
+                let x = (value & 0xFFFF) as i32;
+                let y = ((value >> 16) & 0xFFFF) as i32;
+                let z = ((value >> 32) & 0x00FF_FFFF) as u32;
+                self.current_fog = ((value >> 56) & 0xFF) as u8;
+                self.push_vertex(x, y, z, true);
+            }
+            reg::XYZ2 => {
                 let x = (value & 0xFFFF) as i32;
                 let y = ((value >> 16) & 0xFFFF) as i32;
                 let z = (value >> 32) as u32;
                 self.push_vertex(x, y, z, true);
             }
-            reg::XYZ3 | reg::XYZF3 => {
+            reg::XYZF3 => {
+                let x = (value & 0xFFFF) as i32;
+                let y = ((value >> 16) & 0xFFFF) as i32;
+                let z = ((value >> 32) & 0x00FF_FFFF) as u32;
+                self.current_fog = ((value >> 56) & 0xFF) as u8;
+                self.push_vertex(x, y, z, false);
+            }
+            reg::XYZ3 => {
                 let x = (value & 0xFFFF) as i32;
                 let y = ((value >> 16) & 0xFFFF) as i32;
                 let z = (value >> 32) as u32;
@@ -1130,6 +1149,7 @@ impl GsState {
             reg::FRAME_2 => {
                 let fbp = (value & 0x1FF) as usize;
                 let fbw = ((value >> 16) & 0x3F) as u32;
+                self.ctx2.fb_psm = ((value >> 24) & 0x3F) as u8;
                 self.ctx2.fb_mask = (value >> 32) as u32;
                 self.ctx2.fb_base_bytes = (fbp * 2048 * 4).min(GS_VRAM_SIZE.saturating_sub(4));
                 if fbw > 0 {
@@ -1139,17 +1159,14 @@ impl GsState {
             reg::BITBLTBUF => {
                 let sbp = (value & 0x3FFF) as usize;
                 let sbw = ((value >> 16) & 0x3F) as u32;
+                self.src_psm = ((value >> 24) & 0x3F) as u8;
                 let dbp = ((value >> 32) & 0x3FFF) as usize;
                 let dbw = ((value >> 48) & 0x3F) as u32;
                 self.dst_psm = ((value >> 56) & 0x3F) as u8;
                 self.src_base_bytes = (sbp * 64 * 4).min(GS_VRAM_SIZE.saturating_sub(4));
-                if sbw > 0 {
-                    self.src_stride_px = (sbw * 64).clamp(64, 1024);
-                }
+                self.src_stride_px = (sbw.max(1) * 64).clamp(64, 1024);
                 self.dst_base_bytes = (dbp * 64 * 4).min(GS_VRAM_SIZE.saturating_sub(4));
-                if dbw > 0 {
-                    self.dst_stride_px = (dbw * 64).clamp(64, 1024);
-                }
+                self.dst_stride_px = (dbw.max(1) * 64).clamp(64, 1024);
             }
             reg::TRXPOS => {
                 self.trx_src_x = (value & 0x7FF) as u32;
@@ -1165,6 +1182,7 @@ impl GsState {
                 let xdir = value & 0x3;
                 self.trx_cur_x = 0;
                 self.trx_cur_y = 0;
+                self.trx_rgb24_len = 0;
                 if xdir == 2 && self.trx_w > 0 && self.trx_h > 0 {
                     self.exec_local_to_local_blit();
                     self.trx_active = false;
@@ -1191,52 +1209,166 @@ impl GsState {
     fn exec_local_to_local_blit(&mut self) {
         let w = self.trx_w as usize;
         let h = self.trx_h as usize;
-        let src_stride = self.src_stride_px.max(1) as usize;
-        let dst_stride = self.dst_stride_px.max(1) as usize;
-        let row_bytes = w * 4;
-        let mut row_buf = vec![0u8; row_bytes];
+        let sbp = self.src_base_bytes >> 8;
+        let sbw = (self.src_stride_px >> 6).max(1) as usize;
+        let dbp = self.dst_base_bytes >> 8;
+        let dbw = (self.dst_stride_px >> 6).max(1) as usize;
+        let mut row_buf = vec![[0u8; 4]; w];
         for y in 0..h {
             let sy = self.trx_src_y as usize + y;
             let dy = self.trx_dst_y as usize + y;
-            let src_off = self.src_base_bytes + (sy * src_stride + self.trx_src_x as usize) * 4;
-            let dst_off = self.dst_base_bytes + (dy * dst_stride + self.trx_dst_x as usize) * 4;
-            if src_off + row_bytes <= self.vram.len() && dst_off + row_bytes <= self.vram.len() {
-                row_buf.copy_from_slice(&self.vram[src_off..src_off + row_bytes]);
-                self.vram[dst_off..dst_off + row_bytes].copy_from_slice(&row_buf);
-                self.stats.vram_uploads += w as u64;
+            for (x, slot) in row_buf.iter_mut().enumerate() {
+                let sx = self.trx_src_x as usize + x;
+                let src_off = addr_psmct32_blk(sbp, sbw, sx, sy);
+                slot.copy_from_slice(&self.vram[src_off..src_off + 4]);
             }
+            for (x, px) in row_buf.iter().enumerate() {
+                let dx = self.trx_dst_x as usize + x;
+                let dst_off = addr_psmct32_blk(dbp, dbw, dx, dy);
+                self.vram[dst_off..dst_off + 4].copy_from_slice(px);
+            }
+            self.stats.vram_uploads += w as u64;
         }
     }
 
     #[inline]
-    fn read_clut_rgba(&self, tex0: &Tex0State, idx: usize) -> [u8; 4] {
+    fn decode_clut_vram_entry(&self, tex0: &Tex0State, idx: usize, is_i4: bool) -> [u8; 4] {
+        let cbp_blk = tex0.cbp_bytes >> 8;
         if tex0.cpsm == 0x02 || tex0.cpsm == 0x0A {
-            // PSMCT16 / PSMCT16S CLUT (RGBA5551)
-            let coff = tex0.cbp_bytes + idx * 2;
-            if coff + 2 <= self.vram.len() {
-                let p = u16::from_le_bytes([self.vram[coff], self.vram[coff + 1]]);
-                let r = ((p & 0x1F) as u8) << 3;
-                let g = (((p >> 5) & 0x1F) as u8) << 3;
-                let b = (((p >> 10) & 0x1F) as u8) << 3;
-                let a = if (p & 0x8000) != 0 { 0x80 } else { 0x00 };
-                return [r, g, b, a];
-            }
-            return [0, 0, 0, 0x80];
-        }
-        let coff = tex0.cbp_bytes + idx * 4;
-        if coff + 4 <= self.vram.len() {
+            let coff = addr_clut16_csm1(cbp_blk, idx, is_i4);
+            let p = u16::from_le_bytes([self.vram[coff], self.vram[coff + 1]]);
+            let r = ((p & 0x1F) as u8) << 3;
+            let g = (((p >> 5) & 0x1F) as u8) << 3;
+            let b = (((p >> 10) & 0x1F) as u8) << 3;
+            let a = if (p & 0x8000) != 0 {
+                self.tex_a.1
+            } else {
+                self.tex_a.0
+            };
+            [r, g, b, a]
+        } else {
+            let coff = addr_clut32_csm1(cbp_blk, idx, is_i4);
             [
                 self.vram[coff],
                 self.vram[coff + 1],
                 self.vram[coff + 2],
                 self.vram[coff + 3],
             ]
-        } else {
-            [0, 0, 0, 0x80]
         }
     }
 
-    /// Samples one RGBA texel using active `TEX0` + `CLAMP` directly from VRAM (zero allocations).
+    fn maybe_load_clut(&mut self, tex0: Tex0State) {
+        if tex0.cld == 0 || !matches!(tex0.psm, 0x13 | 0x14 | 0x1B | 0x24 | 0x2C) {
+            return;
+        }
+        let is_i4 = matches!(tex0.psm, 0x14 | 0x24 | 0x2C);
+        let csa_off = ((tex0.csa as usize) & 0xF) * 16;
+        if is_i4 {
+            for i in 0..16 {
+                self.clut_cache[(csa_off + i) & 255] = self.decode_clut_vram_entry(&tex0, i, true);
+            }
+        } else {
+            for i in 0..256 {
+                self.clut_cache[i] = self.decode_clut_vram_entry(&tex0, i, false);
+            }
+        }
+        self.clut_loaded = true;
+    }
+
+    #[inline]
+    fn read_clut_rgba(&self, tex0: &Tex0State, idx: usize, is_i4: bool) -> [u8; 4] {
+        let slot = if is_i4 {
+            (((tex0.csa as usize) & 0xF) * 16 + (idx & 0xF)) & 255
+        } else {
+            idx & 255
+        };
+        if self.clut_loaded {
+            self.clut_cache[slot]
+        } else {
+            self.decode_clut_vram_entry(tex0, idx, is_i4)
+        }
+    }
+
+    /// Reads one swizzled RGBA texel at integer coordinates `(tx, ty)` for `tex0`.
+    #[inline]
+    pub fn read_texel_at(&self, tex0: &Tex0State, tx: usize, ty: usize) -> [u8; 4] {
+        let tbp = tex0.tbp0_bytes >> 8;
+        let tbw = (tex0.tbw_px >> 6).max(1) as usize;
+        match tex0.psm {
+            0x01 => {
+                // PSMCT24: 24-bit RGB from low 3 bytes, alpha expanded via TEXA.TA0 / TEXA.AEM
+                let off = addr_psmct32_blk(tbp, tbw, tx, ty);
+                let r = self.vram[off];
+                let g = self.vram[off + 1];
+                let b = self.vram[off + 2];
+                let a = if !self.tex_a_aem || (r | g | b) != 0 {
+                    self.tex_a.0
+                } else {
+                    0
+                };
+                [r, g, b, a]
+            }
+            0x02 | 0x0A => {
+                let off = if tex0.psm == 0x0A {
+                    addr_psmct16s_blk(tbp, tbw, tx, ty)
+                } else {
+                    addr_psmct16_blk(tbp, tbw, tx, ty)
+                };
+                let p = u16::from_le_bytes([self.vram[off], self.vram[off + 1]]);
+                let r = ((p & 0x1F) as u8) << 3;
+                let g = (((p >> 5) & 0x1F) as u8) << 3;
+                let b = (((p >> 10) & 0x1F) as u8) << 3;
+                let a = if (p & 0x8000) != 0 {
+                    self.tex_a.1
+                } else if !self.tex_a_aem || (p & 0x7FFF) != 0 {
+                    self.tex_a.0
+                } else {
+                    0
+                };
+                [r, g, b, a]
+            }
+            0x13 => {
+                let off = addr_psmt8_blk(tbp, tbw, tx, ty);
+                let idx = self.vram[off] as usize;
+                self.read_clut_rgba(tex0, idx, false)
+            }
+            0x14 => {
+                let (off, hi) = addr_psmt4_blk(tbp, tbw, tx, ty);
+                let byte = self.vram[off];
+                let idx = if hi { byte >> 4 } else { byte & 0x0F } as usize;
+                self.read_clut_rgba(tex0, idx, true)
+            }
+            0x1B => {
+                // PSMT8H: upper byte (alpha byte) of swizzled 32-bit VRAM pixel
+                let off = addr_psmct32_blk(tbp, tbw, tx, ty) + 3;
+                let idx = self.vram[off] as usize;
+                self.read_clut_rgba(tex0, idx, false)
+            }
+            0x24 => {
+                // PSMT4HL: low nibble of upper byte of swizzled 32-bit VRAM pixel
+                let off = addr_psmct32_blk(tbp, tbw, tx, ty) + 3;
+                let idx = (self.vram[off] & 0x0F) as usize;
+                self.read_clut_rgba(tex0, idx, true)
+            }
+            0x2C => {
+                // PSMT4HH: high nibble of upper byte of swizzled 32-bit VRAM pixel
+                let off = addr_psmct32_blk(tbp, tbw, tx, ty) + 3;
+                let idx = (self.vram[off] >> 4) as usize;
+                self.read_clut_rgba(tex0, idx, true)
+            }
+            _ => {
+                let off = addr_psmct32_blk(tbp, tbw, tx, ty);
+                [
+                    self.vram[off],
+                    self.vram[off + 1],
+                    self.vram[off + 2],
+                    self.vram[off + 3],
+                ]
+            }
+        }
+    }
+
+    /// Samples one RGBA texel using active `TEX0` + `CLAMP` directly from swizzled VRAM (zero allocations).
     #[inline]
     pub fn sample_texel_rgba(&self, u: f32, v: f32) -> [u8; 4] {
         let tex0 = self.active_tex0();
@@ -1245,97 +1377,11 @@ impl GsState {
         let h = tex0.height.max(1);
         let tx = clamp.wrap_u((u * (w as f32)).floor() as i32, w) as usize;
         let ty = clamp.wrap_v((v * (h as f32)).floor() as i32, h) as usize;
-        let stride = tex0.tbw_px.max(1) as usize;
-        match tex0.psm {
-            0x02 => {
-                // PSMCT16 (RGBA5551)
-                let off = tex0.tbp0_bytes + (ty * stride + tx) * 2;
-                if off + 2 <= self.vram.len() {
-                    let p = u16::from_le_bytes([self.vram[off], self.vram[off + 1]]);
-                    let r = ((p & 0x1F) as u8) << 3;
-                    let g = (((p >> 5) & 0x1F) as u8) << 3;
-                    let b = (((p >> 10) & 0x1F) as u8) << 3;
-                    let a = if (p & 0x8000) != 0 {
-                        self.tex_a.1
-                    } else {
-                        self.tex_a.0
-                    };
-                    [r, g, b, a]
-                } else {
-                    [0, 0, 0, 0x80]
-                }
-            }
-            0x13 => {
-                // PSMT8 + 256-entry CLUT
-                let off = tex0.tbp0_bytes + ty * stride + tx;
-                if off < self.vram.len() {
-                    let idx = self.vram[off] as usize;
-                    return self.read_clut_rgba(&tex0, idx);
-                }
-                [0, 0, 0, 0x80]
-            }
-            0x14 => {
-                // PSMT4 + 16-entry CLUT
-                let px = ty * stride + tx;
-                let off = tex0.tbp0_bytes + (px >> 1);
-                if off < self.vram.len() {
-                    let byte = self.vram[off];
-                    let idx = if (px & 1) == 0 {
-                        byte & 0x0F
-                    } else {
-                        byte >> 4
-                    } as usize;
-                    return self.read_clut_rgba(&tex0, idx);
-                }
-                [0, 0, 0, 0x80]
-            }
-            0x1B => {
-                // PSMT8H: 8-bit palette index stored in upper byte (alpha byte) of 32-bit VRAM pixel
-                let off = tex0.tbp0_bytes + (ty * stride + tx) * 4 + 3;
-                if off < self.vram.len() {
-                    let idx = self.vram[off] as usize;
-                    return self.read_clut_rgba(&tex0, idx);
-                }
-                [0, 0, 0, 0x80]
-            }
-            0x24 => {
-                // PSMT4HL: low nibble of upper byte of 32-bit VRAM pixel
-                let off = tex0.tbp0_bytes + (ty * stride + tx) * 4 + 3;
-                if off < self.vram.len() {
-                    let idx = (self.vram[off] & 0x0F) as usize;
-                    return self.read_clut_rgba(&tex0, idx);
-                }
-                [0, 0, 0, 0x80]
-            }
-            0x2C => {
-                // PSMT4HH: high nibble of upper byte of 32-bit VRAM pixel
-                let off = tex0.tbp0_bytes + (ty * stride + tx) * 4 + 3;
-                if off < self.vram.len() {
-                    let idx = (self.vram[off] >> 4) as usize;
-                    return self.read_clut_rgba(&tex0, idx);
-                }
-                [0, 0, 0, 0x80]
-            }
-            _ => {
-                // PSMCT32
-                let off = tex0.tbp0_bytes + (ty * stride + tx) * 4;
-                if off + 4 <= self.vram.len() {
-                    [
-                        self.vram[off],
-                        self.vram[off + 1],
-                        self.vram[off + 2],
-                        self.vram[off + 3],
-                    ]
-                } else {
-                    [0, 0, 0, 0x80]
-                }
-            }
-        }
+        self.read_texel_at(&tex0, tx, ty)
     }
 
-    #[inline]
-    fn shade_textured(&self, texel: [u8; 4], frag: [u8; 4]) -> [u8; 4] {
-        let tex0 = self.active_tex0();
+    #[inline(always)]
+    fn shade_texel(tex0: &Tex0State, texel: [u8; 4], frag: [u8; 4]) -> [u8; 4] {
         match tex0.tfx {
             1 => {
                 // DECAL
@@ -1369,6 +1415,15 @@ impl GsState {
                 };
                 [r, g, b, a]
             }
+        }
+    }
+
+    #[inline(always)]
+    fn active_zbuf(&self) -> ZBuf1State {
+        if self.is_ctxt2() {
+            self.ctx2.zbuf
+        } else {
+            self.zbuf_1
         }
     }
 
@@ -1434,13 +1489,19 @@ impl GsState {
     #[inline]
     fn active_fb(&self) -> (usize, u32, u32) {
         if self.is_ctxt2() {
-            (
-                self.ctx2.fb_base_bytes,
-                self.ctx2.fb_width,
-                self.ctx2.fb_mask,
-            )
+            let mask = if self.ctx2.fb_psm == 0x01 {
+                self.ctx2.fb_mask | 0xFF00_0000
+            } else {
+                self.ctx2.fb_mask
+            };
+            (self.ctx2.fb_base_bytes, self.ctx2.fb_width, mask)
         } else {
-            (self.fb_base_bytes, self.fb_width, self.fb_mask)
+            let mask = if self.fb_psm == 0x01 {
+                self.fb_mask | 0xFF00_0000
+            } else {
+                self.fb_mask
+            };
+            (self.fb_base_bytes, self.fb_width, mask)
         }
     }
 
@@ -1448,9 +1509,29 @@ impl GsState {
         if !self.trx_active {
             return;
         }
-        let stride = self.dst_stride_px.max(1) as usize;
+        let dbp = self.dst_base_bytes >> 8;
+        let dbw = (self.dst_stride_px >> 6).max(1) as usize;
         let bytes = value.to_le_bytes();
         match self.dst_psm {
+            0x01 => {
+                // PSMCT24: packed 3-byte RGB stream into low 24 bits of swizzled 32-bit VRAM words
+                for &b in &bytes {
+                    if !self.trx_active {
+                        break;
+                    }
+                    self.trx_rgb24_buf[self.trx_rgb24_len as usize] = b;
+                    self.trx_rgb24_len += 1;
+                    if self.trx_rgb24_len == 3 {
+                        self.trx_rgb24_len = 0;
+                        let x = (self.trx_dst_x + self.trx_cur_x) as usize;
+                        let y = (self.trx_dst_y + self.trx_cur_y) as usize;
+                        let idx = addr_psmct32_blk(dbp, dbw, x, y);
+                        self.vram[idx..idx + 3].copy_from_slice(&self.trx_rgb24_buf);
+                        self.stats.vram_uploads += 1;
+                        self.advance_trx_cursor();
+                    }
+                }
+            }
             0x02 | 0x0A => {
                 // PSMCT16 / PSMCT16S: 4 × 16-bit pixels per 64-bit HWREG write
                 for chunk in bytes.as_chunks::<2>().0 {
@@ -1459,11 +1540,13 @@ impl GsState {
                     }
                     let x = (self.trx_dst_x + self.trx_cur_x) as usize;
                     let y = (self.trx_dst_y + self.trx_cur_y) as usize;
-                    let idx = self.dst_base_bytes + (y * stride + x) * 2;
-                    if idx + 2 <= self.vram.len() {
-                        self.vram[idx..idx + 2].copy_from_slice(chunk);
-                        self.stats.vram_uploads += 1;
-                    }
+                    let idx = if self.dst_psm == 0x0A {
+                        addr_psmct16s_blk(dbp, dbw, x, y)
+                    } else {
+                        addr_psmct16_blk(dbp, dbw, x, y)
+                    };
+                    self.vram[idx..idx + 2].copy_from_slice(chunk);
+                    self.stats.vram_uploads += 1;
                     self.advance_trx_cursor();
                 }
             }
@@ -1475,11 +1558,9 @@ impl GsState {
                     }
                     let x = (self.trx_dst_x + self.trx_cur_x) as usize;
                     let y = (self.trx_dst_y + self.trx_cur_y) as usize;
-                    let idx = self.dst_base_bytes + y * stride + x;
-                    if idx < self.vram.len() {
-                        self.vram[idx] = b;
-                        self.stats.vram_uploads += 1;
-                    }
+                    let idx = addr_psmt8_blk(dbp, dbw, x, y);
+                    self.vram[idx] = b;
+                    self.stats.vram_uploads += 1;
                     self.advance_trx_cursor();
                 }
             }
@@ -1492,33 +1573,63 @@ impl GsState {
                         }
                         let x = (self.trx_dst_x + self.trx_cur_x) as usize;
                         let y = (self.trx_dst_y + self.trx_cur_y) as usize;
-                        let px = y * stride + x;
-                        let idx = self.dst_base_bytes + (px >> 1);
-                        if idx < self.vram.len() {
-                            if (px & 1) == 0 {
-                                self.vram[idx] = (self.vram[idx] & 0xF0) | nib;
-                            } else {
-                                self.vram[idx] = (self.vram[idx] & 0x0F) | (nib << 4);
-                            }
-                            self.stats.vram_uploads += 1;
+                        let (idx, hi) = addr_psmt4_blk(dbp, dbw, x, y);
+                        if hi {
+                            self.vram[idx] = (self.vram[idx] & 0x0F) | (nib << 4);
+                        } else {
+                            self.vram[idx] = (self.vram[idx] & 0xF0) | nib;
                         }
+                        self.stats.vram_uploads += 1;
+                        self.advance_trx_cursor();
+                    }
+                }
+            }
+            0x1B => {
+                // PSMT8H: 8 bytes written into alpha byte (byte 3) of swizzled 32-bit VRAM words
+                for &b in &bytes {
+                    if !self.trx_active {
+                        break;
+                    }
+                    let x = (self.trx_dst_x + self.trx_cur_x) as usize;
+                    let y = (self.trx_dst_y + self.trx_cur_y) as usize;
+                    let idx = addr_psmct32_blk(dbp, dbw, x, y) + 3;
+                    self.vram[idx] = b;
+                    self.stats.vram_uploads += 1;
+                    self.advance_trx_cursor();
+                }
+            }
+            0x24 | 0x2C => {
+                // PSMT4HL / PSMT4HH: 16 nibbles into low or high nibble of alpha byte
+                let high = self.dst_psm == 0x2C;
+                for &b in &bytes {
+                    for nib in [b & 0x0F, b >> 4] {
+                        if !self.trx_active {
+                            break;
+                        }
+                        let x = (self.trx_dst_x + self.trx_cur_x) as usize;
+                        let y = (self.trx_dst_y + self.trx_cur_y) as usize;
+                        let idx = addr_psmct32_blk(dbp, dbw, x, y) + 3;
+                        if high {
+                            self.vram[idx] = (self.vram[idx] & 0x0F) | (nib << 4);
+                        } else {
+                            self.vram[idx] = (self.vram[idx] & 0xF0) | nib;
+                        }
+                        self.stats.vram_uploads += 1;
                         self.advance_trx_cursor();
                     }
                 }
             }
             _ => {
-                // PSMCT32 / PSMCT24: 2 RGBA pixels per 64-bit HWREG write
+                // PSMCT32: 2 RGBA pixels per 64-bit HWREG write
                 for chunk in bytes.as_chunks::<4>().0 {
                     if !self.trx_active {
                         break;
                     }
                     let x = (self.trx_dst_x + self.trx_cur_x) as usize;
                     let y = (self.trx_dst_y + self.trx_cur_y) as usize;
-                    let idx = self.dst_base_bytes + (y * stride + x) * 4;
-                    if idx + 4 <= self.vram.len() {
-                        self.vram[idx..idx + 4].copy_from_slice(chunk);
-                        self.stats.vram_uploads += 1;
-                    }
+                    let idx = addr_psmct32_blk(dbp, dbw, x, y);
+                    self.vram[idx..idx + 4].copy_from_slice(chunk);
+                    self.stats.vram_uploads += 1;
                     self.advance_trx_cursor();
                 }
             }
@@ -1539,17 +1650,27 @@ impl GsState {
 
     fn push_vertex(&mut self, raw_x_fixed: i32, raw_y_fixed: i32, z: u32, kick: bool) {
         let xy_off = self.active_xy_offset();
+        let attrs = self.active_prim_attrs();
+        let (u, v_tex) = if ((attrs >> 8) & 1) != 0 {
+            let tex0 = self.active_tex0();
+            (
+                self.current_uv_px.0 / (tex0.width.max(1) as f32),
+                self.current_uv_px.1 / (tex0.height.max(1) as f32),
+            )
+        } else {
+            self.current_uv
+        };
         let v = Vertex {
             x: (raw_x_fixed - xy_off.0) >> 4,
             y: (raw_y_fixed - xy_off.1) >> 4,
             z,
             rgba: self.current_rgba,
-            u: self.current_uv.0,
-            v: self.current_uv.1,
+            u,
+            v: v_tex,
         };
 
         let kind = PrimKind::from_bits(self.prim_raw as u8);
-        let gouraud = ((self.active_prim_attrs() >> 3) & 1) != 0;
+        let gouraud = ((attrs >> 3) & 1) != 0;
 
         match kind {
             PrimKind::Point => {
@@ -1653,21 +1774,22 @@ impl GsState {
         self.stats.draw_calls += 1;
         self.stats.pixels_rasterized += pixels_written as u64;
         if self.draw_calls.len() < MAX_CAPTURED_DRAW_CALLS {
-            let textured = ((self.prim_raw >> 4) & 1) != 0;
-            let alpha_blend = ((self.prim_raw >> 6) & 1) != 0;
+            let attrs = self.active_prim_attrs();
+            let textured = ((attrs >> 4) & 1) != 0;
+            let alpha_blend = ((attrs >> 6) & 1) != 0;
             self.draw_calls.push(DrawCallRecord {
                 index: self.stats.draw_calls,
                 prim,
                 gouraud,
                 textured,
                 alpha_blend,
-                tex0: self.tex0_1,
+                tex0: self.active_tex0(),
                 tex1: self.tex1_1,
-                clamp_1: self.clamp_1,
-                alpha_1: self.alpha_1,
-                test_1: self.test_1,
+                clamp_1: self.active_clamp(),
+                alpha_1: self.active_alpha(),
+                test_1: self.active_test(),
                 zbuf_1: self.zbuf_1,
-                scissor: self.scissor,
+                scissor: self.active_scissor(),
                 vertex_count,
                 vertices,
                 pixels_written,
@@ -1677,37 +1799,42 @@ impl GsState {
 
     #[inline]
     fn read_z(&self, x: usize, y: usize) -> u32 {
-        let stride = self.fb_width as usize;
-        let px_idx = y * stride + x;
-        if self.zbuf_1.zbp_bytes != self.fb_base_bytes {
-            let off = self.zbuf_1.zbp_bytes + px_idx * 4;
-            if off + 4 <= self.vram.len() {
-                return u32::from_le_bytes([
-                    self.vram[off],
-                    self.vram[off + 1],
-                    self.vram[off + 2],
-                    self.vram[off + 3],
-                ]);
-            }
-            return 0;
+        let zbuf = if self.is_ctxt2() {
+            self.ctx2.zbuf
+        } else {
+            self.zbuf_1
+        };
+        let (fb_base, fb_w, _) = self.active_fb();
+        if zbuf.zbp_bytes != fb_base {
+            let off = addr_psmct32_blk(zbuf.zbp_bytes >> 8, (fb_w >> 6).max(1) as usize, x, y);
+            return u32::from_le_bytes([
+                self.vram[off],
+                self.vram[off + 1],
+                self.vram[off + 2],
+                self.vram[off + 3],
+            ]);
         }
+        let px_idx = y * (fb_w as usize) + x;
         self.zbuf_shadow.get(px_idx).copied().unwrap_or(0)
     }
 
     #[inline]
     fn write_z(&mut self, x: usize, y: usize, z: u32) {
-        if self.zbuf_1.zmsk {
+        let zbuf = if self.is_ctxt2() {
+            self.ctx2.zbuf
+        } else {
+            self.zbuf_1
+        };
+        if zbuf.zmsk {
             return;
         }
-        let stride = self.fb_width as usize;
-        let px_idx = y * stride + x;
-        if self.zbuf_1.zbp_bytes != self.fb_base_bytes {
-            let off = self.zbuf_1.zbp_bytes + px_idx * 4;
-            if off + 4 <= self.vram.len() {
-                self.vram[off..off + 4].copy_from_slice(&z.to_le_bytes());
-            }
+        let (fb_base, fb_w, _) = self.active_fb();
+        if zbuf.zbp_bytes != fb_base {
+            let off = addr_psmct32_blk(zbuf.zbp_bytes >> 8, (fb_w >> 6).max(1) as usize, x, y);
+            self.vram[off..off + 4].copy_from_slice(&z.to_le_bytes());
         } else {
-            let needed = (self.fb_width as usize) * (self.fb_height as usize);
+            let px_idx = y * (fb_w as usize) + x;
+            let needed = (fb_w as usize) * (self.fb_height as usize);
             if self.zbuf_shadow.len() < needed {
                 self.zbuf_shadow.resize(needed, 0);
             }
@@ -1760,25 +1887,116 @@ impl GsState {
         if !write_fb {
             return false;
         }
-        let offset = fb_base + (yu * (fb_w as usize) + xu) * 4;
-        if offset + 4 <= self.vram.len() {
-            if fb_mask == 0xFFFF_FFFF {
-                return true;
+        let offset = addr_psmct32_blk(fb_base >> 8, (fb_w >> 6).max(1) as usize, xu, yu);
+        if fb_mask == 0xFFFF_FFFF {
+            return true;
+        }
+        let attrs = self.active_prim_attrs();
+        let abe = ((attrs >> 6) & 1) != 0;
+        let dst = [
+            self.vram[offset],
+            self.vram[offset + 1],
+            self.vram[offset + 2],
+            self.vram[offset + 3],
+        ];
+        let blended = if abe {
+            self.active_alpha().blend(rgba, dst)
+        } else {
+            rgba
+        };
+        let final_rgba = if fb_mask != 0 {
+            let mask_b = fb_mask.to_le_bytes();
+            [
+                (dst[0] & mask_b[0]) | (blended[0] & !mask_b[0]),
+                (dst[1] & mask_b[1]) | (blended[1] & !mask_b[1]),
+                (dst[2] & mask_b[2]) | (blended[2] & !mask_b[2]),
+                (dst[3] & mask_b[3]) | (blended[3] & !mask_b[3]),
+            ]
+        } else {
+            blended
+        };
+        if !alpha_ok && test.afail == 3 {
+            // RGB_ONLY: preserve destination alpha
+            self.vram[offset..offset + 3].copy_from_slice(&final_rgba[..3]);
+        } else {
+            self.vram[offset..offset + 4].copy_from_slice(&final_rgba);
+        }
+        true
+    }
+
+    fn raster_point(&mut self, v: Vertex) -> u32 {
+        u32::from(self.write_pixel_clipped(v.x, v.y, v.z, v.rgba))
+    }
+
+    /// Fast pre-clipped pixel write using hoisted row swizzle & per-draw state (zero per-pixel lookups).
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn write_pixel_hoisted(
+        &mut self,
+        xu: usize,
+        z_shadow_row: usize,
+        fb_row: &Psmct32Row,
+        z_row: &Psmct32Row,
+        z_in_vram: bool,
+        zbuf_zmsk: bool,
+        fb_mask: u32,
+        abe: bool,
+        alpha: Alpha1State,
+        test: Test1State,
+        z: u32,
+        rgba: [u8; 4],
+    ) -> bool {
+        let alpha_ok = test.passes_alpha(rgba[3]);
+        if !alpha_ok && test.afail == 0 {
+            return false;
+        }
+        if test.zte {
+            let dst_z = if z_in_vram {
+                let off = z_row.offset(xu);
+                u32::from_le_bytes([
+                    self.vram[off],
+                    self.vram[off + 1],
+                    self.vram[off + 2],
+                    self.vram[off + 3],
+                ])
+            } else {
+                self.zbuf_shadow
+                    .get(z_shadow_row + xu)
+                    .copied()
+                    .unwrap_or(0)
+            };
+            if !test.passes_depth(z, dst_z) {
+                return false;
             }
-            let attrs = self.active_prim_attrs();
-            let abe = ((attrs >> 6) & 1) != 0;
+        }
+        let write_fb = alpha_ok || test.afail == 1 || test.afail == 3;
+        let write_zb = alpha_ok || test.afail == 2;
+        if write_zb && test.zte && !zbuf_zmsk {
+            if z_in_vram {
+                let off = z_row.offset(xu);
+                self.vram[off..off + 4].copy_from_slice(&z.to_le_bytes());
+            } else if z_shadow_row + xu < self.zbuf_shadow.len() {
+                self.zbuf_shadow[z_shadow_row + xu] = z;
+            }
+        }
+        if !write_fb {
+            return false;
+        }
+        if fb_mask == 0xFFFF_FFFF {
+            return true;
+        }
+        let offset = fb_row.offset(xu);
+        let final_rgba = if !abe && fb_mask == 0 {
+            rgba
+        } else {
             let dst = [
                 self.vram[offset],
                 self.vram[offset + 1],
                 self.vram[offset + 2],
                 self.vram[offset + 3],
             ];
-            let blended = if abe {
-                self.active_alpha().blend(rgba, dst)
-            } else {
-                rgba
-            };
-            let final_rgba = if fb_mask != 0 {
+            let blended = if abe { alpha.blend(rgba, dst) } else { rgba };
+            if fb_mask != 0 {
                 let mask_b = fb_mask.to_le_bytes();
                 [
                     (dst[0] & mask_b[0]) | (blended[0] & !mask_b[0]),
@@ -1788,23 +2006,17 @@ impl GsState {
                 ]
             } else {
                 blended
-            };
-            if !alpha_ok && test.afail == 3 {
-                // RGB_ONLY: preserve destination alpha
-                self.vram[offset..offset + 3].copy_from_slice(&final_rgba[..3]);
-            } else {
-                self.vram[offset..offset + 4].copy_from_slice(&final_rgba);
             }
-            return true;
+        };
+        if !alpha_ok && test.afail == 3 {
+            self.vram[offset..offset + 3].copy_from_slice(&final_rgba[..3]);
+        } else {
+            self.vram[offset..offset + 4].copy_from_slice(&final_rgba);
         }
-        false
+        true
     }
 
-    fn raster_point(&mut self, v: Vertex) -> u32 {
-        u32::from(self.write_pixel_clipped(v.x, v.y, v.z, v.rgba))
-    }
-
-    /// Fast horizontal span sprite rasterizer (auto-vectorizes to SSE2/AVX2 chunk stores).
+    /// Fast horizontal span sprite rasterizer with hoisted row swizzling & incremental UV stepping.
     fn raster_sprite(&mut self, v0: Vertex, v1: Vertex) -> u32 {
         let scissor = self.active_scissor();
         let (fb_base, fb_w, fb_mask) = self.active_fb();
@@ -1822,51 +2034,139 @@ impl GsState {
         let attrs = self.active_prim_attrs();
         let textured = ((attrs >> 4) & 1) != 0;
         let alpha_blend = ((attrs >> 6) & 1) != 0;
-        if !test.ate && !test.zte && !textured && !alpha_blend && fb_mask == 0 {
-            let stride = fb_w as usize;
-            let span_px = (x_max - x_min) as usize;
-            let mut total = 0u32;
-
-            for y in y_min..y_max {
-                let row_start = fb_base + ((y as usize) * stride + (x_min as usize)) * 4;
-                let row_end = row_start + span_px * 4;
-                if row_end <= self.vram.len() {
-                    for px in self.vram[row_start..row_end].as_chunks_mut::<4>().0 {
-                        *px = color;
-                    }
-                    total += span_px as u32;
-                }
+        let fbp_blk = fb_base >> 8;
+        let fbw_pages = (fb_w >> 6).max(1) as usize;
+        let zbuf = self.active_zbuf();
+        let z_in_vram = zbuf.zbp_bytes != fb_base;
+        let zbp_blk = zbuf.zbp_bytes >> 8;
+        if !z_in_vram && test.zte && !zbuf.zmsk {
+            let needed = (fb_w as usize) * (self.fb_height as usize);
+            if self.zbuf_shadow.len() < needed {
+                self.zbuf_shadow.resize(needed, 0);
             }
-            return total;
         }
 
+        // Fast Path 1: Opaque flat sprite / full-screen color clear (+ optional Z-always clear!)
+        if !test.ate && !textured && !alpha_blend && (!test.zte || test.ztst == 1) {
+            let write_z = test.zte && !zbuf.zmsk;
+            let write_c = fb_mask == 0;
+            if write_c || fb_mask == 0xFFFF_FFFF {
+                let z_bytes = v1.z.to_le_bytes();
+                let mut total = 0u32;
+                let span = (x_max - x_min) as u32;
+                for y in y_min..y_max {
+                    let yu = y as usize;
+                    let fb_row = Psmct32Row::new(fbp_blk, fbw_pages, yu);
+                    let z_row = Psmct32Row::new(zbp_blk, fbw_pages, yu);
+                    let z_shadow_row = yu * (fb_w as usize);
+                    for x in x_min..x_max {
+                        let xu = x as usize;
+                        if write_z {
+                            if z_in_vram {
+                                let zoff = z_row.offset(xu);
+                                self.vram[zoff..zoff + 4].copy_from_slice(&z_bytes);
+                            } else {
+                                self.zbuf_shadow[z_shadow_row + xu] = v1.z;
+                            }
+                        }
+                        if write_c {
+                            let off = fb_row.offset(xu);
+                            self.vram[off..off + 4].copy_from_slice(&color);
+                        }
+                    }
+                    total += span;
+                }
+                return total;
+            }
+        }
+
+        let alpha = self.active_alpha();
+        let tex0 = self.active_tex0();
+        let clamp = self.active_clamp();
+        let tex_w = tex0.width.max(1);
+        let tex_h = tex0.height.max(1);
+        let tex_wf = tex_w as f32;
+        let tex_hf = tex_h as f32;
         let dx = (v1.x - v0.x) as f32;
         let dy = (v1.y - v0.y) as f32;
+        let du = if dx.abs() > 0.0 {
+            (v1.u - v0.u) / dx
+        } else {
+            0.0
+        };
+        let dv = if dy.abs() > 0.0 {
+            (v1.v - v0.v) / dy
+        } else {
+            0.0
+        };
+        let u_start = v0.u + ((x_min - v0.x) as f32) * du;
+        let mut v_coord = v0.v + ((y_min - v0.y) as f32) * dv;
+
+        let tex_tbp = tex0.tbp0_bytes >> 8;
+        let tex_tbw = (tex0.tbw_px >> 6).max(1) as usize;
+        let tex_is_32_or_24 = tex0.psm == 0x00 || tex0.psm == 0x01;
         let mut total = 0u32;
         for y in y_min..y_max {
-            let ty = if dy.abs() > 0.0 {
-                ((y - v0.y) as f32) / dy
+            let yu = y as usize;
+            let fb_row = Psmct32Row::new(fbp_blk, fbw_pages, yu);
+            let z_row = Psmct32Row::new(zbp_blk, fbw_pages, yu);
+            let z_shadow_row = yu * (fb_w as usize);
+            let ty = if textured {
+                let vf = v_coord * tex_hf;
+                let vi = vf as i32 - i32::from(vf < 0.0 && (vf as i32 as f32) != vf);
+                clamp.wrap_v(vi, tex_h) as usize
             } else {
-                0.0
+                0
             };
-            let v_coord = v0.v + ty * (v1.v - v0.v);
+            let tex_row = Psmct32Row::new(tex_tbp, tex_tbw, ty);
+            let mut u_coord = u_start;
             for x in x_min..x_max {
+                let xu = x as usize;
                 let px_color = if textured {
-                    let tx = if dx.abs() > 0.0 {
-                        ((x - v0.x) as f32) / dx
+                    let uf = u_coord * tex_wf;
+                    let ui = uf as i32 - i32::from(uf < 0.0 && (uf as i32 as f32) != uf);
+                    let tx = clamp.wrap_u(ui, tex_w) as usize;
+                    let texel = if tex_is_32_or_24 {
+                        let toff = tex_row.offset(tx);
+                        let r = self.vram[toff];
+                        let g = self.vram[toff + 1];
+                        let b = self.vram[toff + 2];
+                        let a = if tex0.psm == 0x01 {
+                            if !self.tex_a_aem || (r | g | b) != 0 {
+                                self.tex_a.0
+                            } else {
+                                0
+                            }
+                        } else {
+                            self.vram[toff + 3]
+                        };
+                        [r, g, b, a]
                     } else {
-                        0.0
+                        self.read_texel_at(&tex0, tx, ty)
                     };
-                    let u_coord = v0.u + tx * (v1.u - v0.u);
-                    let texel = self.sample_texel_rgba(u_coord, v_coord);
-                    self.shade_textured(texel, color)
+                    Self::shade_texel(&tex0, texel, color)
                 } else {
                     color
                 };
-                if self.write_pixel_clipped(x, y, v1.z, px_color) {
+                if self.write_pixel_hoisted(
+                    xu,
+                    z_shadow_row,
+                    &fb_row,
+                    &z_row,
+                    z_in_vram,
+                    zbuf.zmsk,
+                    fb_mask,
+                    alpha_blend,
+                    alpha,
+                    test,
+                    v1.z,
+                    px_color,
+                ) {
                     total += 1;
                 }
+                u_coord += du;
             }
+            v_coord += dv;
         }
         total
     }
@@ -1936,109 +2236,177 @@ impl GsState {
             (v1, v2, area)
         };
 
-        let stride = fb_w as usize;
+        // Incremental edge deltas: 3 integer adds per pixel instead of 6 multiplies + 9 subs!
+        let dy12 = (v2.y - v1.y) as i64;
+        let dx12 = (v1.x - v2.x) as i64;
+        let dy20 = (v0.y - v2.y) as i64;
+        let dx20 = (v2.x - v0.x) as i64;
+        let dy01 = (v1.y - v0.y) as i64;
+        let dx01 = (v0.x - v1.x) as i64;
+
+        let mut w0_row = edge(v1.x, v1.y, v2.x, v2.y, min_x, min_y);
+        let mut w1_row = edge(v2.x, v2.y, v0.x, v0.y, min_x, min_y);
+        let mut w2_row = edge(v0.x, v0.y, v1.x, v1.y, min_x, min_y);
+
+        let fbp_blk = fb_base >> 8;
+        let fbw_pages = (fb_w >> 6).max(1) as usize;
+        let zbuf = self.active_zbuf();
+        let z_in_vram = zbuf.zbp_bytes != fb_base;
+        let zbp_blk = zbuf.zbp_bytes >> 8;
+        if !z_in_vram && test.zte && !zbuf.zmsk {
+            let needed = (fb_w as usize) * (self.fb_height as usize);
+            if self.zbuf_shadow.len() < needed {
+                self.zbuf_shadow.resize(needed, 0);
+            }
+        }
         let attrs = self.active_prim_attrs();
         let textured = ((attrs >> 4) & 1) != 0;
         let alpha_blend = ((attrs >> 6) & 1) != 0;
         let use_slow_pixel = test.zte || test.ate || textured || alpha_blend || fb_mask != 0;
+        let alpha = self.active_alpha();
+        let tex0 = self.active_tex0();
+        let clamp = self.active_clamp();
+        let tex_w = tex0.width.max(1);
+        let tex_h = tex0.height.max(1);
+        let tex_wf = tex_w as f32;
+        let tex_hf = tex_h as f32;
         let inv_area = 1.0f32 / (area as f32);
+        let v0_z = v0.z as f32;
+        let v1_z = v1.z as f32;
+        let v2_z = v2.z as f32;
+        let c0 = [
+            v0.rgba[0] as f32,
+            v0.rgba[1] as f32,
+            v0.rgba[2] as f32,
+            v0.rgba[3] as f32,
+        ];
+        let c1 = [
+            v1.rgba[0] as f32,
+            v1.rgba[1] as f32,
+            v1.rgba[2] as f32,
+            v1.rgba[3] as f32,
+        ];
+        let c2 = [
+            v2.rgba[0] as f32,
+            v2.rgba[1] as f32,
+            v2.rgba[2] as f32,
+            v2.rgba[3] as f32,
+        ];
         let mut count = 0u32;
 
         for y in min_y..=max_y {
-            let row_base = fb_base + (y as usize) * stride * 4;
+            let yu = y as usize;
+            let fb_row = Psmct32Row::new(fbp_blk, fbw_pages, yu);
+            let z_row = Psmct32Row::new(zbp_blk, fbw_pages, yu);
+            let z_shadow_row = yu * (fb_w as usize);
+            let mut w0 = w0_row;
+            let mut w1 = w1_row;
+            let mut w2 = w2_row;
             for x in min_x..=max_x {
-                let w0 = edge(v1.x, v1.y, v2.x, v2.y, x, y);
-                let w1 = edge(v2.x, v2.y, v0.x, v0.y, x, y);
-                let w2 = edge(v0.x, v0.y, v1.x, v1.y, x, y);
-                if w0 >= 0 && w1 >= 0 && w2 >= 0 {
+                if (w0 | w1 | w2) >= 0 {
+                    let xu = x as usize;
+                    let f0 = (w0 as f32) * inv_area;
+                    let f1 = (w1 as f32) * inv_area;
+                    let f2 = (w2 as f32) * inv_area;
                     let mut color = if gouraud {
-                        let r = ((w0 * v0.rgba[0] as i64
-                            + w1 * v1.rgba[0] as i64
-                            + w2 * v2.rgba[0] as i64)
-                            / area)
-                            .clamp(0, 255) as u8;
-                        let g = ((w0 * v0.rgba[1] as i64
-                            + w1 * v1.rgba[1] as i64
-                            + w2 * v2.rgba[1] as i64)
-                            / area)
-                            .clamp(0, 255) as u8;
-                        let b = ((w0 * v0.rgba[2] as i64
-                            + w1 * v1.rgba[2] as i64
-                            + w2 * v2.rgba[2] as i64)
-                            / area)
-                            .clamp(0, 255) as u8;
-                        let a = ((w0 * v0.rgba[3] as i64
-                            + w1 * v1.rgba[3] as i64
-                            + w2 * v2.rgba[3] as i64)
-                            / area)
-                            .clamp(0, 255) as u8;
-                        [r, g, b, a]
+                        [
+                            (f0 * c0[0] + f1 * c1[0] + f2 * c2[0]).clamp(0.0, 255.0) as u8,
+                            (f0 * c0[1] + f1 * c1[1] + f2 * c2[1]).clamp(0.0, 255.0) as u8,
+                            (f0 * c0[2] + f1 * c1[2] + f2 * c2[2]).clamp(0.0, 255.0) as u8,
+                            (f0 * c0[3] + f1 * c1[3] + f2 * c2[3]).clamp(0.0, 255.0) as u8,
+                        ]
                     } else {
                         v2.rgba
                     };
                     if use_slow_pixel {
                         if textured {
-                            let u = ((w0 as f32) * v0.u + (w1 as f32) * v1.u + (w2 as f32) * v2.u)
-                                * inv_area;
-                            let v = ((w0 as f32) * v0.v + (w1 as f32) * v1.v + (w2 as f32) * v2.v)
-                                * inv_area;
-                            let texel = self.sample_texel_rgba(u, v);
-                            color = self.shade_textured(texel, color);
+                            let uf = (f0 * v0.u + f1 * v1.u + f2 * v2.u) * tex_wf;
+                            let vf = (f0 * v0.v + f1 * v1.v + f2 * v2.v) * tex_hf;
+                            let ui = uf as i32 - i32::from(uf < 0.0 && (uf as i32 as f32) != uf);
+                            let vi = vf as i32 - i32::from(vf < 0.0 && (vf as i32 as f32) != vf);
+                            let tx = clamp.wrap_u(ui, tex_w) as usize;
+                            let ty = clamp.wrap_v(vi, tex_h) as usize;
+                            let texel = self.read_texel_at(&tex0, tx, ty);
+                            color = Self::shade_texel(&tex0, texel, color);
                         }
-                        let z = (((w0 as u128) * (v0.z as u128)
-                            + (w1 as u128) * (v1.z as u128)
-                            + (w2 as u128) * (v2.z as u128))
-                            / (area as u128)) as u32;
-                        if self.write_pixel_clipped(x, y, z, color) {
+                        let z = (f0 * v0_z + f1 * v1_z + f2 * v2_z).max(0.0) as u32;
+                        if self.write_pixel_hoisted(
+                            xu,
+                            z_shadow_row,
+                            &fb_row,
+                            &z_row,
+                            z_in_vram,
+                            zbuf.zmsk,
+                            fb_mask,
+                            alpha_blend,
+                            alpha,
+                            test,
+                            z,
+                            color,
+                        ) {
                             count += 1;
                         }
                     } else {
-                        let idx = row_base + (x as usize) * 4;
-                        if idx + 4 <= self.vram.len() {
-                            self.vram[idx..idx + 4]
-                                .copy_from_slice(&[color[0], color[1], color[2], 0xFF]);
-                            count += 1;
-                        }
+                        let idx = fb_row.offset(xu);
+                        self.vram[idx..idx + 4]
+                            .copy_from_slice(&[color[0], color[1], color[2], 0xFF]);
+                        count += 1;
                     }
                 }
+                w0 += dy12;
+                w1 += dy20;
+                w2 += dy01;
             }
+            w0_row += dx12;
+            w1_row += dx20;
+            w2_row += dx01;
         }
         count
     }
 
-    /// Copies the active display framebuffer into `out_rgba` (`width * height * 4`, opaque alpha).
+    /// Unswizzles the active display framebuffer into linear `out_rgba` (`width * height * 4`, opaque alpha).
     pub fn scanout_rgba(&self, out_rgba: &mut Vec<u8>) {
         let width = self.fb_width as usize;
         let height = self.fb_height as usize;
         let needed = width * height * 4;
         out_rgba.resize(needed, 0);
 
-        let base = self.disp_base_bytes.unwrap_or(self.fb_base_bytes);
-        let src_end = (base + needed).min(self.vram.len());
-        let copy_len = src_end.saturating_sub(base);
-        out_rgba[..copy_len].copy_from_slice(&self.vram[base..src_end]);
-        for px in out_rgba[..copy_len].as_chunks_mut::<4>().0 {
-            px[3] = 0xFF;
+        let base_blk = self.disp_base_bytes.unwrap_or(self.fb_base_bytes) >> 8;
+        let bw_pages = (width >> 6).max(1);
+        for y in 0..height {
+            let row = Psmct32Row::new(base_blk, bw_pages, y);
+            let row_dst = y * width * 4;
+            for x in 0..width {
+                let src = row.offset(x);
+                let dst = row_dst + x * 4;
+                out_rgba[dst] = self.vram[src];
+                out_rgba[dst + 1] = self.vram[src + 1];
+                out_rgba[dst + 2] = self.vram[src + 2];
+                out_rgba[dst + 3] = 0xFF;
+            }
         }
     }
 
-    /// Copies the active display framebuffer into `out_bgra` for zero-conversion GPUI `RenderImage`.
+    /// Unswizzles the active display framebuffer into linear `out_bgra` for zero-conversion GPUI `RenderImage`.
     pub fn scanout_bgra(&self, out_bgra: &mut Vec<u8>) {
         let width = self.fb_width as usize;
         let height = self.fb_height as usize;
         let needed = width * height * 4;
         out_bgra.resize(needed, 0);
 
-        let base = self.disp_base_bytes.unwrap_or(self.fb_base_bytes);
-        let src_end = (base + needed).min(self.vram.len());
-        let src = &self.vram[base..src_end];
-        for (dst, px) in out_bgra
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(src.as_chunks::<4>().0.iter())
-        {
-            *dst = [px[2], px[1], px[0], 0xFF];
+        let base_blk = self.disp_base_bytes.unwrap_or(self.fb_base_bytes) >> 8;
+        let bw_pages = (width >> 6).max(1);
+        for y in 0..height {
+            let row = Psmct32Row::new(base_blk, bw_pages, y);
+            let row_dst = y * width * 4;
+            for x in 0..width {
+                let src = row.offset(x);
+                let dst = row_dst + x * 4;
+                out_bgra[dst] = self.vram[src + 2];
+                out_bgra[dst + 1] = self.vram[src + 1];
+                out_bgra[dst + 2] = self.vram[src];
+                out_bgra[dst + 3] = 0xFF;
+            }
         }
     }
 }

@@ -791,13 +791,13 @@ fn vulkan_textured_psmt8_clut_and_alpha_blending_renders_on_rtx_gpu() {
     //    palette[1] = bright emerald (#10E880, alpha 0xFF)
     let tbp0 = 2048u64;
     let cbp = 2112u64;
-    let tbp_bytes = (tbp0 as usize) * 256;
-    let cbp_bytes = (cbp as usize) * 256;
-    gs.vram_mut()[cbp_bytes + 4..cbp_bytes + 8].copy_from_slice(&[0x10, 0xE8, 0x80, 0xFF]);
-    // Fill 8x8 texels (stride 64 bytes because TBW=1 -> 64 px) with palette index 1
+    let clut1 = ps2_gs::swizzle::addr_clut32_csm1(cbp as usize, 1, false);
+    gs.vram_mut()[clut1..clut1 + 4].copy_from_slice(&[0x10, 0xE8, 0x80, 0xFF]);
+    // Fill 8x8 swizzled PSMT8 texels (TBW=1) with palette index 1
     for y in 0..8 {
         for x in 0..8 {
-            gs.vram_mut()[tbp_bytes + y * 64 + x] = 1;
+            let off = ps2_gs::swizzle::addr_psmt8_blk(tbp0 as usize, 1, x, y);
+            gs.vram_mut()[off] = 1;
         }
     }
 
@@ -934,15 +934,21 @@ fn gs_psmt4_psmct16_texture_cache_and_native_vu1_sse2_jit_parity() {
     let mut gs = GsState::new();
     let tbp0 = 2048u64;
     let cbp = 2112u64;
-    let tbp_bytes = (tbp0 as usize) * 256;
-    let cbp_bytes = (cbp as usize) * 256;
-    // CLUT[2] = gold (#F59E0B), CLUT[3] = violet (#A855F7)
-    gs.vram_mut()[cbp_bytes + 8..cbp_bytes + 12].copy_from_slice(&[0xF5, 0x9E, 0x0B, 0xFF]);
-    gs.vram_mut()[cbp_bytes + 12..cbp_bytes + 16].copy_from_slice(&[0xA8, 0x55, 0xF7, 0xFF]);
-    // Pack even pixel = index 2 (low nibble), odd pixel = index 3 (high nibble) -> 0x32
+    // CLUT[2] = gold (#F59E0B), CLUT[3] = violet (#A855F7) in CSM1 layout
+    let c2 = ps2_gs::swizzle::addr_clut32_csm1(cbp as usize, 2, true);
+    let c3 = ps2_gs::swizzle::addr_clut32_csm1(cbp as usize, 3, true);
+    gs.vram_mut()[c2..c2 + 4].copy_from_slice(&[0xF5, 0x9E, 0x0B, 0xFF]);
+    gs.vram_mut()[c3..c3 + 4].copy_from_slice(&[0xA8, 0x55, 0xF7, 0xFF]);
+    // Pack even pixel = index 2, odd pixel = index 3 in swizzled PSMT4 layout
     for y in 0..8 {
-        for x_byte in 0..4 {
-            gs.vram_mut()[tbp_bytes + y * 32 + x_byte] = 0x32;
+        for x in 0..8 {
+            let (off, hi) = ps2_gs::swizzle::addr_psmt4_blk(tbp0 as usize, 1, x, y);
+            let idx = if (x & 1) == 0 { 2u8 } else { 3u8 };
+            if hi {
+                gs.vram_mut()[off] = (gs.vram_mut()[off] & 0x0F) | (idx << 4);
+            } else {
+                gs.vram_mut()[off] = (gs.vram_mut()[off] & 0xF0) | idx;
+            }
         }
     }
     let tex0 = tbp0 | (1u64 << 14) | (0x14u64 << 20) | (3u64 << 26) | (3u64 << 30) | (cbp << 37);
@@ -1840,14 +1846,16 @@ fn gs_alpha1_blending_clamp1_textured_sampling_and_vram_local_blit() {
         "ALPHA_1 (Cs-Cd)*As/128+Cd at As=0x40 must blend red(200) over blue(200) -> [100, 0, 100]"
     );
 
-    // 3. Upload 2x2 PSMCT32 texture at VRAM tbp=0x400, tbw=1 (64 px)
+    // 3. Upload 2x2 swizzled PSMCT32 texture at VRAM tbp=0x400, tbw=1 (64 px)
     let tbp = 0x0400usize;
-    let tbase = tbp * 64 * 4;
-    gs.vram_mut()[tbase..tbase + 4].copy_from_slice(&[255, 0, 0, 0x80]); // (0,0) Red
-    gs.vram_mut()[tbase + 4..tbase + 8].copy_from_slice(&[0, 255, 0, 0x80]); // (1,0) Green
-    let row1 = tbase + 64 * 4;
-    gs.vram_mut()[row1..row1 + 4].copy_from_slice(&[0, 0, 255, 0x80]); // (0,1) Blue
-    gs.vram_mut()[row1 + 4..row1 + 8].copy_from_slice(&[255, 255, 255, 0x80]); // (1,1) White
+    let p00 = ps2_gs::swizzle::addr_psmct32_blk(tbp, 1, 0, 0);
+    let p10 = ps2_gs::swizzle::addr_psmct32_blk(tbp, 1, 1, 0);
+    let p01 = ps2_gs::swizzle::addr_psmct32_blk(tbp, 1, 0, 1);
+    let p11 = ps2_gs::swizzle::addr_psmct32_blk(tbp, 1, 1, 1);
+    gs.vram_mut()[p00..p00 + 4].copy_from_slice(&[255, 0, 0, 0x80]); // (0,0) Red
+    gs.vram_mut()[p10..p10 + 4].copy_from_slice(&[0, 255, 0, 0x80]); // (1,0) Green
+    gs.vram_mut()[p01..p01 + 4].copy_from_slice(&[0, 0, 255, 0x80]); // (0,1) Blue
+    gs.vram_mut()[p11..p11 + 4].copy_from_slice(&[255, 255, 255, 0x80]); // (1,1) White
 
     let tex0: u64 =
         (tbp as u64) | (1u64 << 14) | (1u64 << 26) | (1u64 << 30) | (1u64 << 34) | (1u64 << 35);
@@ -2551,11 +2559,12 @@ fn vulkan_dual_sampler_tex1_nearest_vs_bilinear_and_ee_stdout_boot_probe() {
     // 2. Vulkan hardware dual-sampler TEX1_1: NEAREST vs LINEAR bilinear filtering on RTX GPU
     if let Ok(mut vk) = VulkanGsRenderer::new(320, 224) {
         let mut gs = GsState::new();
-        // 2x1 high-contrast PSMCT32 texture at tbp=0x400: texel(0,0)=Red, texel(1,0)=Blue
+        // 2x1 high-contrast swizzled PSMCT32 texture at tbp=0x400: texel(0,0)=Red, texel(1,0)=Blue
         let tbp = 0x0400usize;
-        let tbase = tbp * 64 * 4;
-        gs.vram_mut()[tbase..tbase + 4].copy_from_slice(&[255, 0, 0, 0xFF]);
-        gs.vram_mut()[tbase + 4..tbase + 8].copy_from_slice(&[0, 0, 255, 0xFF]);
+        let p00 = ps2_gs::swizzle::addr_psmct32_blk(tbp, 1, 0, 0);
+        let p10 = ps2_gs::swizzle::addr_psmct32_blk(tbp, 1, 1, 0);
+        gs.vram_mut()[p00..p00 + 4].copy_from_slice(&[255, 0, 0, 0xFF]);
+        gs.vram_mut()[p10..p10 + 4].copy_from_slice(&[0, 0, 255, 0xFF]);
         // TEX0_1: tbp=0x400, tbw=1, psm=0 (PSMCT32), tw=1 (2px), th=0 (1px)
         let tex0: u64 = (tbp as u64) | (1u64 << 14) | (1u64 << 26);
         gs.write_internal_reg(0x06, tex0);
@@ -2767,4 +2776,203 @@ fn bios_sif_chain_cop2_macro_and_gs_fbmsk_context2_integration() {
         &[0x22, 0x44, 0xEE],
         "GS FBMSK=0xFFFF_FFFF must preserve color pixels during Z-clear passes"
     );
+}
+
+#[test]
+fn gs_exact_swizzle_psmct24_psmt4_csm1_clut_and_ee_bc1fl_nullification() {
+    use ps2_core::Ps2Machine;
+
+    let mut m = Ps2Machine::new();
+    m.gs.write_internal_reg(0x4C, 5u64 << 16); // FRAME_1: fbp=0, fbw=5 (320px), PSMCT32
+
+    // 1. PSMCT24 (0x01) 3-byte streaming HWREG upload at tbp=0x20000 (block 0x200)
+    // Upload 4x2 pixels = 8 RGB24 pixels = 24 bytes = 3 x 64-bit HWREG writes!
+    let tbp_blk = 0x200u64;
+    let bitblt_24 = (tbp_blk << 32) | (1u64 << 48) | (0x01u64 << 56);
+    m.gs.write_internal_reg(0x50, bitblt_24);
+    m.gs.write_internal_reg(0x51, 0); // TRXPOS (0,0)
+    m.gs.write_internal_reg(0x52, 4u64 | (2u64 << 32)); // TRXREG 4x2
+    m.gs.write_internal_reg(0x53, 0); // TRXDIR Host->Local
+    let rgb24: [u8; 24] = [
+        0xE0, 0x10, 0x20, 0x10, 0xE0, 0x30, 0x20, 0x30, 0xE0, 0xFF, 0xEE, 0x00, // row 0
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, // row 1
+    ];
+    for chunk in rgb24.as_chunks::<8>().0 {
+        m.gs.write_internal_reg(0x54, u64::from_le_bytes(*chunk));
+    }
+    // Sample with TEX0_1: psm=0x01 (PSMCT24), tw=2 (4), th=1 (2), TEXA=(0x80, 0x80)
+    m.gs.write_internal_reg(0x3B, 0x80u64 | (0x80u64 << 32));
+    let tex0_24 =
+        tbp_blk | (1u64 << 14) | (0x01u64 << 20) | (2u64 << 26) | (1u64 << 30) | (1u64 << 34);
+    m.gs.write_internal_reg(0x06, tex0_24);
+    assert_eq!(
+        m.gs.read_texel_at(&m.gs.tex0_1, 0, 0),
+        [0xE0, 0x10, 0x20, 0x80]
+    );
+    assert_eq!(
+        m.gs.read_texel_at(&m.gs.tex0_1, 3, 0),
+        [0xFF, 0xEE, 0x00, 0x80]
+    );
+    assert_eq!(
+        m.gs.read_texel_at(&m.gs.tex0_1, 2, 1),
+        [0x77, 0x88, 0x99, 0x80]
+    );
+
+    // 2. PSMT4 (0x14) upload + PSMCT32 8x2 CSM1 CLUT upload via HWREG + PRIM.FST=1 UV sprite
+    let clut_blk = 0x300u64;
+    m.gs.write_internal_reg(0x50, (clut_blk << 32) | (1u64 << 48)); // PSMCT32, DBW=1
+    m.gs.write_internal_reg(0x51, 0);
+    m.gs.write_internal_reg(0x52, 8u64 | (2u64 << 32)); // 8x2 = 16 CLUT entries
+    m.gs.write_internal_reg(0x53, 0);
+    for i in 0..8u64 {
+        let c0 = 0x8000_0000u32 | ((i as u32 * 2 * 16) << 16) | 0x0000_00FF;
+        let c1 = 0x8000_0000u32 | (((i as u32 * 2 + 1) * 16) << 16) | 0x0000_FF00;
+        m.gs.write_internal_reg(0x54, (c0 as u64) | ((c1 as u64) << 32));
+    }
+    let tex4_blk = 0x320u64;
+    m.gs.write_internal_reg(0x50, (tex4_blk << 32) | (1u64 << 48) | (0x14u64 << 56)); // PSMT4
+    m.gs.write_internal_reg(0x51, 0);
+    m.gs.write_internal_reg(0x52, 16u64 | (1u64 << 32)); // 16x1 nibbles = 8 bytes = 1 HWREG write
+    m.gs.write_internal_reg(0x53, 0);
+    // Nibbles: [0, 1, 2, 3, ..., 15]
+    m.gs.write_internal_reg(0x54, 0xFEDC_BA98_7654_3210);
+    // TEX0_1: psm=0x14 (PSMT4), tw=4 (16), th=0 (1), tcc=1, tfx=1 (DECAL), cbp=clut_blk, cpsm=0, cld=1
+    let tex0_4 = tex4_blk
+        | (1u64 << 14)
+        | (0x14u64 << 20)
+        | (4u64 << 26)
+        | (1u64 << 34)
+        | (1u64 << 35)
+        | (clut_blk << 37)
+        | (1u64 << 61);
+    m.gs.write_internal_reg(0x06, tex0_4);
+    assert_eq!(
+        m.gs.read_texel_at(&m.gs.tex0_1, 9, 0),
+        [0x00, 0xFF, 0x90, 0x80]
+    );
+
+    // 3. EE COP1 BC1FL (branch-likely when FPU condition=false -> MUST nullify delay slot when FPU cond=true!)
+    let mut cpu_m = Ps2Machine::new();
+    let prog: [u32; 4] = [
+        (0x11 << 26) | (0x08 << 21) | (0x02 << 16) | 2, // bc1fl +2 (not taken!)
+        0x2408_0099, // delay slot: addiu $t0, $zero, 0x99 (MUST be nullified!)
+        0x2409_0042, // target/fallthrough: addiu $t1, $zero, 0x42
+        0x0000_0000, // nop
+    ];
+    for (i, &w) in prog.iter().enumerate() {
+        let off = 0x0010_0000 + i * 4;
+        cpu_m.mem.ram_mut()[off..off + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    cpu_m.ee.reset_for_elf(0x0010_0000);
+    cpu_m.ee.fcr31 = 1 << 23; // FPU condition = TRUE -> BC1FL must NOT branch AND must NULLIFY delay slot!
+    cpu_m.step(); // BC1FL not taken -> skips delay slot -> lands at 0x0010_0008
+    assert_eq!(cpu_m.ee.pc, 0x0010_0008);
+    assert_eq!(
+        cpu_m.ee.gpr_u32(8),
+        0,
+        "BC1FL not-taken MUST nullify delay slot"
+    );
+    cpu_m.step();
+    assert_eq!(cpu_m.ee.gpr_u32(9), 0x42);
+}
+
+#[test]
+fn streaming_iso_file_read_dvd_2064_dma_and_eeload_fast_boot_patch() {
+    use ps2_core::{Ps2Machine, build_builtin_demo_elf, build_synthetic_ps2_iso};
+
+    let elf = build_builtin_demo_elf();
+    let iso_bytes = build_synthetic_ps2_iso("TEST_DVD_STREAM", &elf);
+    let tmp_path =
+        std::env::temp_dir().join(format!("pcsx2_rs_stream_test_{}.iso", std::process::id()));
+    std::fs::write(&tmp_path, &iso_bytes).expect("write temp synthetic ISO");
+
+    let mut m = Ps2Machine::new();
+    let disc = m
+        .mount_iso_file(&tmp_path)
+        .expect("streaming mount_iso_file");
+    assert_eq!(disc.volume_id, "TEST_DVD_STREAM");
+    assert_eq!(m.cdvd.disc_serial, "SLUS99999");
+
+    // 1. Arm IOP DMA ch3 (CDVD) BEFORE issuing ReadDVD (0x08) -> must pump 2064-byte raw DVD sector on N_CMD!
+    m.iop.write32(
+        0x1F80_10B0,
+        0x0002_0000,
+        &mut m.mem,
+        &mut m.hw.sif,
+        &mut m.spu2,
+        &mut m.sio2,
+        &mut m.cdvd,
+    );
+    m.iop.write32(
+        0x1F80_10B4,
+        (1u32 << 16) | 516, // 1 block x 516 words = 2064 bytes
+        &mut m.mem,
+        &mut m.hw.sif,
+        &mut m.spu2,
+        &mut m.sio2,
+        &mut m.cdvd,
+    );
+    m.iop.write32(
+        0x1F80_10B8,
+        0x4100_0200, // armed before N_CMD
+        &mut m.mem,
+        &mut m.hw.sif,
+        &mut m.spu2,
+        &mut m.sio2,
+        &mut m.cdvd,
+    );
+    assert_ne!(
+        m.iop.dma_cdvd.chcr & (1 << 24),
+        0,
+        "CDVD DMA ch3 must stay armed until N_CMD fills buffer"
+    );
+    // Issue ReadDVD (N-cmd 0x08) for sector 16 (PVD), count=1
+    for b in 16u32.to_le_bytes().into_iter().chain(1u32.to_le_bytes()) {
+        m.iop.write8(
+            0x1F40_2005,
+            b,
+            &mut m.mem,
+            &mut m.hw.sif,
+            &mut m.spu2,
+            &mut m.sio2,
+            &mut m.cdvd,
+        );
+    }
+    m.iop.write8(
+        0x1F40_2004,
+        0x08,
+        &mut m.mem,
+        &mut m.hw.sif,
+        &mut m.spu2,
+        &mut m.sio2,
+        &mut m.cdvd,
+    );
+    assert_eq!(
+        m.iop.dma_cdvd.chcr & (1 << 24),
+        0,
+        "ReadDVD must pump armed CDVD DMA ch3 immediately"
+    );
+    // Verify 12-byte DVD header + 2048-byte PVD payload ('CD001' at +12+1)
+    let iop_ram = m.mem.iop_ram();
+    assert_eq!(iop_ram[0x0002_0000], 0x20, "DVD sector header byte 0");
+    assert_eq!(
+        &iop_ram[0x0002_0000 + 12 + 1..0x0002_0000 + 12 + 6],
+        b"CD001",
+        "PVD user data must land at offset +12 inside 2064-byte DVD sector"
+    );
+
+    // 2. Authentic EELOAD FastBoot string patch at 0x0008_2000..0x000A_2000
+    let target = m.enable_fast_boot().expect("enable_fast_boot");
+    assert_eq!(target, r"cdrom0:\SLUS_999.99;1");
+    let needle = b"rom0:OSDSYS\0";
+    m.mem.ram_mut()[0x0008_5000..0x0008_5000 + needle.len()].copy_from_slice(needle);
+    m.ee.pc = 0x0008_2000;
+    m.maybe_apply_eeload_fast_boot();
+    assert_eq!(
+        &m.mem.ram()[0x0008_5000..0x0008_5000 + target.len()],
+        target.as_bytes()
+    );
+    assert_eq!(m.mem.ram()[0x0008_5000 + target.len()], 0);
+
+    let _ = std::fs::remove_file(&tmp_path);
 }

@@ -184,6 +184,8 @@ pub struct IopCpu {
     pub irqs_delivered: u64,
     /// Captured IOP BIOS boot milestone codes written to `POST2` (`0x1F80_2070`).
     pub post_codes: Vec<u8>,
+    /// Set when IOP RAM is modified by DMA or I-cache is isolated/flushed, signaling `IopNativeJit` invalidation.
+    pub ram_code_dirty: bool,
     pub(crate) cycle_accum: u64,
 }
 
@@ -234,6 +236,7 @@ impl IopCpu {
             dma_transfers: 0,
             irqs_delivered: 0,
             post_codes: Vec::new(),
+            ram_code_dirty: false,
             cycle_accum: 0,
         };
         cpu.reset();
@@ -276,6 +279,7 @@ impl IopCpu {
         self.dma_transfers = 0;
         self.irqs_delivered = 0;
         self.post_codes.clear();
+        self.ram_code_dirty = true;
         self.cycle_accum = 0;
     }
 
@@ -302,6 +306,21 @@ impl IopCpu {
     }
 
     /// Advances IOP at the exact 1:8 EE-to-IOP clock ratio (`36.864 MHz` vs `294.912 MHz`).
+    /// Accumulates `ee_cycles` and returns owed IOP cycles once at least `min_iop_cycles` have accrued.
+    #[inline]
+    pub fn take_iop_budget_batched(&mut self, ee_cycles: u64, min_iop_cycles: u32) -> u32 {
+        if !self.enabled || self.halted {
+            return 0;
+        }
+        self.cycle_accum = self.cycle_accum.saturating_add(ee_cycles);
+        let avail = (self.cycle_accum >> 3) as u32;
+        if avail < min_iop_cycles && !self.irq_ready() {
+            return 0;
+        }
+        self.cycle_accum &= 7;
+        avail
+    }
+
     pub fn sync_ee_cycles(
         &mut self,
         ee_cycles: u64,
@@ -327,7 +346,7 @@ impl IopCpu {
 
     #[inline]
     pub const fn irq_ready(&self) -> bool {
-        self.i_ctrl != 0 && (self.i_stat & self.i_mask) != 0 && (self.cop0[12] & 1) != 0
+        self.i_ctrl != 0 && (self.i_stat & self.i_mask) != 0 && (self.cop0[12] & 0x0401) == 0x0401
     }
 
     pub fn tick_timers(&mut self, iop_cycles: u32) {
@@ -362,12 +381,37 @@ impl IopCpu {
         sio2: &mut Sio2,
         cdvd: &mut CdvdController,
     ) {
+        self.step_inner(mem, sif, spu2, sio2, cdvd, true);
+    }
+
+    /// Executes one R3000A instruction without taking asynchronous hardware IRQs mid-JIT-block.
+    pub fn step_no_irq(
+        &mut self,
+        mem: &mut MemoryMap,
+        sif: &mut SifBridge,
+        spu2: &mut Spu2,
+        sio2: &mut Sio2,
+        cdvd: &mut CdvdController,
+    ) {
+        self.step_inner(mem, sif, spu2, sio2, cdvd, false);
+    }
+
+    fn step_inner(
+        &mut self,
+        mem: &mut MemoryMap,
+        sif: &mut SifBridge,
+        spu2: &mut Spu2,
+        sio2: &mut Sio2,
+        cdvd: &mut CdvdController,
+        check_irq: bool,
+    ) {
         if self.halted {
             return;
         }
 
         // Deliver pending hardware IRQ when I_CTRL=1, (I_STAT & I_MASK)!=0, COP0 SR.IEc=1 & IM2=1
-        if self.delay_slot_target.is_none()
+        if check_irq
+            && self.delay_slot_target.is_none()
             && self.i_ctrl != 0
             && (self.i_stat & self.i_mask) != 0
             && (self.cop0[12] & 0x0401) == 0x0401
@@ -530,7 +574,13 @@ impl IopCpu {
             0x0F => self.set_gpr(rt, (imm16 as u32) << 16),
             0x10 => match rs {
                 0x00 => self.set_gpr(rt, self.cop0[rd]),
-                0x04 => self.cop0[rd] = self.gpr[rt],
+                0x04 => {
+                    let val = self.gpr[rt];
+                    if rd == 12 && ((self.cop0[12] ^ val) & (1 << 16)) != 0 {
+                        self.ram_code_dirty = true;
+                    }
+                    self.cop0[rd] = val;
+                }
                 0x10 if funct == 0x10 => {
                     // RFE: shift status mode bits right by 2
                     let sr = self.cop0[12];
@@ -696,7 +746,7 @@ impl IopCpu {
             mem.bios()[(paddr - 0x1FC0_0000) as usize]
         } else if (0x1F80_0000..0x1F80_0400).contains(&paddr) {
             self.scratchpad[(paddr - 0x1F80_0000) as usize]
-        } else if (0x1F40_2000..=0x1F40_201F).contains(&paddr) {
+        } else if (0x1F40_2000..=0x1F40_203F).contains(&paddr) {
             cdvd.read8(paddr - 0x1F40_2000)
         } else if paddr == 0x1F80_2070 {
             self.post_codes.last().copied().unwrap_or(0)
@@ -752,7 +802,7 @@ impl IopCpu {
             u32::from_le_bytes([b[0], b[1], b[2], b[3]])
         } else if (0x1D00_0000..0x1D00_0070).contains(&paddr) {
             sif.iop_read32((paddr - 0x1D00_0000) as usize)
-        } else if (0x1F40_2000..=0x1F40_201F).contains(&paddr) {
+        } else if (0x1F40_2000..=0x1F40_203F).contains(&paddr) {
             cdvd.read8(paddr - 0x1F40_2000) as u32
         } else if paddr == 0x1F80_2070 {
             self.post_codes.last().copied().unwrap_or(0) as u32
@@ -807,7 +857,7 @@ impl IopCpu {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn write8(
+    pub fn write8(
         &mut self,
         vaddr: u32,
         val: u8,
@@ -826,8 +876,12 @@ impl IopCpu {
             mem.iop_ram_mut()[(paddr as usize) & (IOP_RAM_SIZE - 1)] = val;
         } else if (0x1F80_0000..0x1F80_0400).contains(&paddr) {
             self.scratchpad[(paddr - 0x1F80_0000) as usize] = val;
-        } else if (0x1F40_2000..=0x1F40_201F).contains(&paddr) {
-            if cdvd.write8(paddr - 0x1F40_2000, val) {
+        } else if (0x1F40_2000..=0x1F40_203F).contains(&paddr) {
+            let irq = cdvd.write8(paddr - 0x1F40_2000, val);
+            if (self.dma_cdvd.chcr & (1 << 24)) != 0 && cdvd.read_buffer.len() >= 4 {
+                self.exec_cdvd_dma(mem, cdvd);
+            }
+            if irq {
                 self.raise_irq(iop_irq::CDVD);
             }
         } else if paddr == 0x1F80_2070 {
@@ -922,7 +976,7 @@ impl IopCpu {
                 0x1F80_10B4 => self.dma_cdvd.bcr = val,
                 0x1F80_10B8 => {
                     self.dma_cdvd.chcr = val;
-                    if (val & (1 << 24)) != 0 {
+                    if (val & (1 << 24)) != 0 && cdvd.read_buffer.len() >= 4 {
                         self.exec_cdvd_dma(mem, cdvd);
                     }
                 }

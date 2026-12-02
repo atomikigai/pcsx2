@@ -113,13 +113,63 @@ struct Ps2Studio {
 impl Ps2Studio {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut machine = Ps2Machine::new();
-        let status_note = match std::env::args().nth(1) {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let mut primary: Option<String> = None;
+        let mut iso_mount: Option<String> = None;
+        let mut fast_boot = false;
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--iso" if i + 1 < args.len() => {
+                    iso_mount = Some(args[i + 1].clone());
+                    i += 2;
+                }
+                "--fast-boot" => {
+                    fast_boot = true;
+                    i += 1;
+                }
+                other if !other.starts_with("--") && primary.is_none() => {
+                    primary = Some(other.to_string());
+                    i += 1;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        let mut status_note = match primary {
             Some(path) => Self::load_bytes_into_machine(&mut machine, Path::new(&path)),
             None => {
                 let _ = machine.load_builtin_demo();
                 "Built-in Bare-Metal PS2 R5900 ELF Demo".to_string()
             }
         };
+        if let Some(iso_path) = iso_mount {
+            match machine.mount_iso_file(Path::new(&iso_path)) {
+                Ok(disc) => {
+                    let vid = if disc.volume_id.is_empty() {
+                        Path::new(&iso_path)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("DVD")
+                            .to_string()
+                    } else {
+                        disc.volume_id.clone()
+                    };
+                    let boot = if fast_boot {
+                        machine.enable_fast_boot().unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    status_note = if boot.is_empty() {
+                        format!("{status_note} + ISO {vid}")
+                    } else {
+                        format!("FastBoot {vid} ({boot})")
+                    };
+                }
+                Err(e) => status_note = format!("ISO mount error ({e})"),
+            }
+        }
 
         if machine.loaded_elf.is_none() && machine.loaded_bios.is_none() {
             let _ = machine.load_builtin_demo();
@@ -153,7 +203,7 @@ impl Ps2Studio {
             VulkanGsRenderer::new_bgra(machine.gs.fb_width, machine.gs.fb_height).ok();
         let use_vulkan_submit = vulkan_renderer.is_some();
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-        let native_jit = NativeJit::new(4 * 1024 * 1024).ok();
+        let native_jit = NativeJit::new(16 * 1024 * 1024).ok();
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         let initial_engine = if native_jit.is_some() {
             EngineMode::NativeX86Jit
@@ -231,22 +281,19 @@ impl Ps2Studio {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("binary");
+        if std::fs::metadata(path).is_ok_and(|m| m.len() > 17 * 2048)
+            && ps2_core::Iso9660Disc::parse_file(path).is_ok()
+        {
+            return match machine.load_iso_file(path) {
+                Ok((disc, boot)) => format!("Loaded ISO {} ({boot})", disc.volume_id),
+                Err(e) => format!("ISO error ({e})"),
+            };
+        }
         match std::fs::read(path) {
             Ok(bytes) if bytes.starts_with(&[0x7F, b'E', b'L', b'F']) => {
                 match machine.load_elf_bytes(&bytes) {
                     Ok(_) => format!("Loaded ELF: {label}"),
                     Err(e) => format!("ELF error ({e})"),
-                }
-            }
-            Ok(bytes)
-                if (bytes.len() > 17 * 2048
-                    && bytes[16 * 2048 + 1..16 * 2048 + 6] == *b"CD001")
-                    || (bytes.len() > 17 * 2352
-                        && bytes[16 * 2352 + 24 + 1..16 * 2352 + 24 + 6] == *b"CD001") =>
-            {
-                match machine.load_iso_bytes(&bytes) {
-                    Ok((disc, boot)) => format!("Loaded ISO {} ({boot})", disc.volume_id),
-                    Err(e) => format!("ISO error ({e})"),
                 }
             }
             Ok(bytes) => match machine.load_bios_bytes(&bytes) {

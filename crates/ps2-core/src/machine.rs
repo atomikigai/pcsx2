@@ -64,6 +64,9 @@ pub struct Ps2Machine {
     pub loaded_elf: Option<ElfImage>,
     pub loaded_bios: Option<BiosInfo>,
     pub loaded_iso: Option<Iso9660Disc>,
+    /// Optional `cdrom0:\SLUS_...;1` ELF path for authentic BIOS `EELOAD` FastBoot.
+    pub fast_boot_elf: Option<String>,
+    fast_boot_patched: bool,
     pub breakpoints: BTreeSet<u32>,
     pub trace_enabled: bool,
     trace_ring: Vec<TraceEntry>,
@@ -97,6 +100,8 @@ impl Ps2Machine {
             loaded_elf: None,
             loaded_bios: None,
             loaded_iso: None,
+            fast_boot_elf: None,
+            fast_boot_patched: false,
             breakpoints: BTreeSet::new(),
             trace_enabled: false,
             trace_ring: Vec::with_capacity(TRACE_RING_CAP),
@@ -132,6 +137,7 @@ impl Ps2Machine {
         self.syscall_log.clear();
         self.trace_ring.clear();
         self.trace_cursor = 0;
+        self.fast_boot_patched = false;
 
         elf.load_into_ram(data, &mut self.mem)?;
         self.ee.reset_for_elf(elf.entry_point);
@@ -157,10 +163,88 @@ impl Ps2Machine {
         Ok((self.loaded_iso.as_ref().expect("just set"), boot_name))
     }
 
-    /// Loads a PS2 ISO9660 disc image from disk.
+    /// Loads a PS2 ISO9660 disc image directly from disk via streaming `File` I/O
+    /// (zero full-disc RAM copy — a 4.3 GB PS2 DVD uses < 64 KiB of heap RAM).
     pub fn load_iso_file(&mut self, path: impl AsRef<Path>) -> CoreResult<(&Iso9660Disc, String)> {
-        let bytes = std::fs::read(path)?;
-        self.load_iso_bytes(&bytes)
+        let path = path.as_ref();
+        let disc = Iso9660Disc::parse_file(path)?;
+        let sector_size = disc.sector_size;
+        let (boot_name, elf_bytes) = disc.extract_boot_elf_file(path)?;
+        self.load_elf_bytes(&elf_bytes)?;
+        self.cdvd.mount_disc_file(path, sector_size)?;
+        self.loaded_iso = Some(disc);
+        Ok((self.loaded_iso.as_ref().expect("just set"), boot_name))
+    }
+
+    /// Mounts a PS2 ISO9660 disc image into the CDVD drive alongside an already-loaded BIOS
+    /// (for full BIOS -> OSDSYS -> DVD game boot without resetting EE/BIOS state).
+    pub fn mount_iso_file(&mut self, path: impl AsRef<Path>) -> CoreResult<&Iso9660Disc> {
+        let path = path.as_ref();
+        let disc = Iso9660Disc::parse_file(path)?;
+        let sector_size = disc.sector_size;
+        self.cdvd.mount_disc_file(path, sector_size)?;
+        if let Some(cnf) = &disc.system_cnf {
+            let clean = cnf
+                .boot2_path
+                .trim()
+                .trim_start_matches("cdrom0:")
+                .trim_start_matches('\\')
+                .trim_start_matches('/');
+            let serial = clean
+                .split(';')
+                .next()
+                .unwrap_or(clean)
+                .replace(['_', '.'], "");
+            self.cdvd.disc_serial = serial;
+        }
+        self.loaded_iso = Some(disc);
+        Ok(self.loaded_iso.as_ref().expect("just set"))
+    }
+
+    /// Enables authentic BIOS `EELOAD` FastBoot using the mounted ISO's `SYSTEM.CNF` `BOOT2` ELF.
+    pub fn enable_fast_boot(&mut self) -> Option<String> {
+        let boot2 = self
+            .loaded_iso
+            .as_ref()?
+            .system_cnf
+            .as_ref()?
+            .boot2_path
+            .trim()
+            .to_string();
+        self.fast_boot_elf = Some(boot2.clone());
+        self.fast_boot_patched = false;
+        Some(boot2)
+    }
+
+    /// Patches `EELOAD`'s default `"rom0:OSDSYS"` string in EE RAM with `fast_boot_elf`
+    /// the first time `EELOAD` (`0x0008_2000`) is loaded by the BIOS kernel.
+    #[inline]
+    pub fn maybe_apply_eeload_fast_boot(&mut self) {
+        if self.fast_boot_patched {
+            return;
+        }
+        let Some(ref target) = self.fast_boot_elf else {
+            return;
+        };
+        if (self.ee.pc & 0x1FFF_FFFF) != 0x0008_2000 {
+            return;
+        }
+        const NEEDLE: &[u8] = b"rom0:OSDSYS\0";
+        let ram = self.mem.ram_mut();
+        let start = 0x0008_2000usize;
+        let end = 0x000A_2000usize.min(ram.len());
+        if let Some(rel) = ram[start..end]
+            .windows(NEEDLE.len())
+            .position(|w| w == NEEDLE)
+        {
+            let pos = start + rel;
+            let bytes = target.as_bytes();
+            let max_len = (end - pos).saturating_sub(1);
+            let n = bytes.len().min(max_len);
+            ram[pos..pos + n].copy_from_slice(&bytes[..n]);
+            ram[pos + n] = 0;
+            self.fast_boot_patched = true;
+        }
     }
 
     /// Loads the built-in bare-metal PS2 R5900 demo ELF (zero external assets needed).
@@ -211,6 +295,7 @@ impl Ps2Machine {
         self.syscall_log.clear();
         self.trace_ring.clear();
         self.trace_cursor = 0;
+        self.fast_boot_patched = false;
         if let Some(elf) = &self.loaded_elf {
             self.ee.reset_for_elf(elf.entry_point);
         } else {
@@ -245,6 +330,7 @@ impl Ps2Machine {
         if self.ee.halted {
             return StopReason::Halted;
         }
+        self.maybe_apply_eeload_fast_boot();
 
         let pc = self.ee.pc;
         if self.trace_enabled {
@@ -305,6 +391,7 @@ impl Ps2Machine {
         if self.ee.halted {
             return StopReason::Halted;
         }
+        self.maybe_apply_eeload_fast_boot();
         let cycles = self.ee.step_no_irq(
             &mut self.mem,
             &mut self.dmac,

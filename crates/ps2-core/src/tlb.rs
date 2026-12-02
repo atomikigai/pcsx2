@@ -101,6 +101,7 @@ impl TlbEntry {
 pub struct Tlb {
     entries: [TlbEntry; TLB_ENTRY_COUNT],
     active_count: u8,
+    identity_main_ram: bool,
     pub lookups: u64,
     pub hits: u64,
     pub misses: u64,
@@ -117,6 +118,7 @@ impl Tlb {
         Self {
             entries: [TlbEntry::default(); TLB_ENTRY_COUNT],
             active_count: 0,
+            identity_main_ram: true,
             lookups: 0,
             hits: 0,
             misses: 0,
@@ -126,6 +128,7 @@ impl Tlb {
     pub fn reset(&mut self) {
         self.entries = [TlbEntry::default(); TLB_ENTRY_COUNT];
         self.active_count = 0;
+        self.identity_main_ram = true;
         self.lookups = 0;
         self.hits = 0;
         self.misses = 0;
@@ -136,6 +139,50 @@ impl Tlb {
         self.active_count
     }
 
+    /// Returns `true` when every active TLB mapping overlapping `0x0000_0000..0x0200_0000`
+    /// is valid, writable (`D=1`), non-scratchpad, and identity-mapped (`pa == va`),
+    /// allowing the Native x86_64 JIT to use zero-overhead direct fastmem on 32 MiB EE RAM.
+    #[inline]
+    pub const fn is_identity_main_ram(&self) -> bool {
+        self.identity_main_ram
+    }
+
+    fn recompute_identity_main_ram(&mut self) {
+        const RAM_END: u32 = 32 * 1024 * 1024;
+        for e in &self.entries {
+            if !e.valid_slot {
+                continue;
+            }
+            let ps = e.page_size_bytes();
+            let span = ps.saturating_mul(2);
+            let vpn_base = e.entry_hi & !span.saturating_sub(1);
+            if vpn_base >= RAM_END {
+                continue;
+            }
+            if e.scratchpad() {
+                self.identity_main_ram = false;
+                return;
+            }
+            let off_mask = ps.saturating_sub(1);
+            for (va, lo) in [
+                (vpn_base, e.entry_lo0),
+                (vpn_base.wrapping_add(ps), e.entry_lo1),
+            ] {
+                if va < RAM_END {
+                    let v = (lo & 2) != 0;
+                    let d = (lo & 4) != 0;
+                    let pfn = ((lo >> 6) & 0x000F_FFFF) << 12;
+                    let pa = pfn & !off_mask;
+                    if !v || !d || pa != va {
+                        self.identity_main_ram = false;
+                        return;
+                    }
+                }
+            }
+        }
+        self.identity_main_ram = true;
+    }
+
     #[inline]
     pub fn entries(&self) -> &[TlbEntry; TLB_ENTRY_COUNT] {
         &self.entries
@@ -144,6 +191,7 @@ impl Tlb {
     pub fn restore_entries(&mut self, entries: [TlbEntry; TLB_ENTRY_COUNT]) {
         self.entries = entries;
         self.active_count = self.entries.iter().filter(|e| e.valid_slot).count() as u8;
+        self.recompute_identity_main_ram();
     }
 
     /// Writes a TLB entry at `index % 48` (`TLBWI` / `TLBWR`).
@@ -170,6 +218,7 @@ impl Tlb {
         if !was_valid {
             self.active_count = self.active_count.saturating_add(1);
         }
+        self.recompute_identity_main_ram();
     }
 
     /// Reads a TLB entry (`TLBR`).

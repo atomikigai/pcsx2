@@ -570,6 +570,7 @@ impl EeCpu {
                 simm16,
                 next_seq,
                 &mut new_delay_target,
+                &mut nullify_delay_slot,
             ),
             // COP2 (VU0 Macro Mode)
             0x12 => self.exec_cop2(rs, rt, rd, opcode_word, vu0),
@@ -1042,6 +1043,7 @@ impl EeCpu {
         simm16: i16,
         next_seq: u32,
         new_delay_target: &mut Option<u32>,
+        nullify_delay: &mut bool,
     ) {
         let fd = sa as usize;
         let fs = rd;
@@ -1058,8 +1060,11 @@ impl EeCpu {
             0x08 => {
                 let cond = (self.fcr31 & (1 << 23)) != 0;
                 let want = (rt & 1) != 0;
+                let likely = (rt & 2) != 0;
                 if cond == want {
                     *new_delay_target = Some(next_seq.wrapping_add(((simm16 as i32) << 2) as u32));
+                } else if likely {
+                    *nullify_delay = true;
                 }
             }
             // Single-precision `.S` arithmetic
