@@ -90,6 +90,7 @@ pub enum EngineMode {
 pub struct EmuLaunchConfig {
     pub primary: Option<String>,
     pub iso_mount: Option<String>,
+    pub load_state: Option<String>,
     pub fast_boot: bool,
     pub console_mode: bool,
 }
@@ -393,6 +394,21 @@ impl EmuWorker {
                 Err(e) => status_note = format!("ISO mount error ({e})"),
             }
         }
+        if let Some(state_path) = config.load_state {
+            match std::fs::read(&state_path)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| machine.load_state_bytes(&bytes).map_err(|e| e.to_string()))
+            {
+                Ok(()) => {
+                    let name = Path::new(&state_path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&state_path);
+                    status_note = format!("{status_note} · Loaded {name}");
+                }
+                Err(e) => status_note = format!("State load error ({e})"),
+            }
+        }
 
         if machine.loaded_elf.is_none() && machine.loaded_bios.is_none() {
             let _ = machine.load_builtin_demo();
@@ -420,6 +436,12 @@ impl EmuWorker {
         let use_vulkan_submit = vulkan_renderer.is_some();
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         let native_jit = NativeJit::new(16 * 1024 * 1024).ok();
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        if native_jit.is_some()
+            && let Ok(vu1_jit) = ps2_jit::Vu1NativeJit::new(4 * 1024 * 1024)
+        {
+            machine.vu1.set_jit_executor(Some(Box::new(vu1_jit)));
+        }
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         let initial_engine = if native_jit.is_some() {
             EngineMode::NativeX86Jit
@@ -898,8 +920,10 @@ impl EmuWorker {
         let expected_len = (w as usize) * (h as usize) * 4;
         let mut bgra_buf = Vec::with_capacity(expected_len);
 
+        let prefer_sw_blit = self.machine.gs.presentable_fb_blits() > 0
+            && self.machine.gs.presentable_draw_calls().len() <= 2;
         let used_gpu_raster = self.use_vulkan_submit
-            && self.machine.gs.presentable_fb_blits() == 0
+            && !prefer_sw_blit
             && self.vulkan_renderer.as_mut().is_some_and(|vk| {
                 !self.machine.gs.presentable_draw_calls().is_empty()
                     && vk
@@ -921,8 +945,10 @@ impl EmuWorker {
     fn tick_frame(&mut self) {
         let t_cpu = Instant::now();
         self.prev_gpr = self.machine.ee.gpr;
+        let prefer_sw_blit = self.machine.gs.presentable_fb_blits() > 0
+            && self.machine.gs.presentable_draw_calls().len() <= 2;
         self.machine.gs.skip_main_fb_sw_raster =
-            self.use_vulkan_submit && self.vulkan_renderer.is_some();
+            self.use_vulkan_submit && self.vulkan_renderer.is_some() && !prefer_sw_blit;
         self.machine.spu2.audio_stream_enabled = !self.audio_out.muted;
         match self.engine_mode {
             EngineMode::Interpreter => {

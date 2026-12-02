@@ -125,9 +125,10 @@ impl DualShock2 {
                 }
             }
             0x41 => {
-                // Query Button Mask (available responses in 0x42)
+                // Query Button Mask: a real DualShock 2 in analog mode reports all 18 buttons
+                // (0x0003_FFFF) BEFORE the host calls 0x4F (`scePadEnterPressMode`).
                 if len >= 9 {
-                    if self.pressure_mode {
+                    if self.analog_mode {
                         out[3..9].copy_from_slice(&[0xFF, 0xFF, 0x03, 0x00, 0x00, 0x5A]);
                     } else {
                         out[3..9].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x5A]);

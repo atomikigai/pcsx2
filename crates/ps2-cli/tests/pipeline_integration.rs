@@ -3629,3 +3629,324 @@ fn video_standard_deinterlace_and_spu2_diagnostics_integration() {
     assert_eq!(diag.cores[1].adma_fifo_len, 128);
     assert!(diag.peak_l > 0 && diag.peak_r > 0);
 }
+
+#[test]
+fn vif1_mark_irq_ds2_pressure_vu1_q_pipeline_and_gs_midframe_tex_clut_snapshots() {
+    use ps2_core::{Intc, VuUnit};
+    use ps2_gs::{GsState, VulkanGsRenderer, probe_vulkan, software::reg as gs_reg};
+
+    // 1. VIF1 MARK (0x07) + bit-31 IRQ (INTC_VIF1) + VIF1_FBRST STC clear via real EE DMA & MMIO.
+    let mut m = Ps2Machine::new();
+    let vif_words: [u32; 4] = [
+        (1u32 << 31) | (0x07 << 24) | 0xABCD, // MARK 0xABCD with i=1 (IRQ)
+        0,
+        0,
+        0,
+    ];
+    let base = 0x0018_0000usize;
+    for (i, &w) in vif_words.iter().enumerate() {
+        m.mem.ram_mut()[base + i * 4..base + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let ee_prog: [u32; 14] = [
+        0x3C08_1000, // lui  $t0, 0x1000
+        0x3508_9000, // ori  $t0, $t0, 0x9000 (D1_CHCR_VIF1)
+        0x3C09_0018, // lui  $t1, 0x0018
+        0xAD09_0010, // sw   $t1, 0x10($t0)   (MADR)
+        0x240A_0001, // addiu $t2, $zero, 1
+        0xAD0A_0020, // sw   $t2, 0x20($t0)   (QWC=1)
+        0x240B_0101, // addiu $t3, $zero, 0x0101
+        0xAD0B_0000, // sw   $t3, 0x00($t0)   (fire VIF1 DMA!)
+        0x3C0C_1000, // lui  $t4, 0x1000
+        0x358C_3C00, // ori  $t4, $t4, 0x3C00 (VIF1 MMIO base)
+        0x8D8D_0030, // lw   $t5, 0x30($t4)   (read VIF1_MARK -> expect 0xABCD)
+        0x240E_0008, // addiu $t6, $zero, 8   (FBRST.STC)
+        0xAD8E_0010, // sw   $t6, 0x10($t4)   (clear MRK/INT stall)
+        0x0000_000D, // break
+    ];
+    for (i, &w) in ee_prog.iter().enumerate() {
+        let off = 0x0010_0000 + i * 4;
+        m.mem.ram_mut()[off..off + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    m.ee.reset_for_elf(0x0010_0000);
+    m.run_cycles(64);
+    assert!(m.ee.halted);
+    assert_eq!(
+        m.ee.gpr[13] as u32, 0xABCD,
+        "VIF1_MARK MMIO must return 0xABCD"
+    );
+    assert_ne!(
+        m.hw.intc.stat & Intc::IRQ_VIF1,
+        0,
+        "VIFcode bit 31 must raise INTC::IRQ_VIF1"
+    );
+    assert_eq!(
+        m.vif1.read32(0x00) & ((1 << 6) | (1 << 11)),
+        0,
+        "VIF1_FBRST.STC must clear STAT.MRK and STAT.INT"
+    );
+
+    // 2. DualShock 2 cmd 0x41 reports 0x0003_FFFF in analog mode BEFORE cmd 0x4F enables 0x79.
+    let mut pad = ps2_core::DualShock2::new();
+    let cfg_enter = pad.process_packet(&[0x01, 0x43, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    assert_eq!(cfg_enter[2], 0x5A);
+    let qmask = pad.process_packet(&[0x01, 0x41, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    assert_eq!(
+        &qmask[3..9],
+        &[0xFF, 0xFF, 0x03, 0x00, 0x00, 0x5A],
+        "cmd 0x41 must advertise full DS2 pressure mask in analog mode before 0x4F"
+    );
+    let _ = pad.process_packet(&[0x01, 0x4F, 0x00, 0xFF, 0xFF, 0x03, 0x00, 0x00, 0x00]);
+    let _ = pad.process_packet(&[0x01, 0x43, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    let poll = pad.process_packet(&[
+        0x01, 0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    assert_eq!(
+        poll[1], 0x79,
+        "after 0x4F + exit config, DS2 must report 0x79 pressure mode"
+    );
+
+    // 3. VU1 Q pipeline latency: DIV Q takes 7 cycles (or WAITQ); earlier MULq must still read old Q!
+    let mut vu = VuUnit::new_vu1();
+    vu.q = 2.0;
+    vu.vf[1] = [10.0, 0.0, 0.0, 4.0]; // w = 4.0 -> DIV Q, vf0w, vf1w = 0.25
+    let nop_u = 0x0000_02FFu32;
+    let nop_l = 0x8000_033Cu32;
+    // DIV Q, vf0[w], vf1[w]: top=0x40, ftf=3(bits23..24), fsf=3(bits21..22), ft=1, fs=0, sub=0x38
+    let div_q = (0x40 << 25) | (3 << 23) | (3 << 21) | (1 << 16) | ((0x38 >> 2) << 6) | 0x3C;
+    // WAITQ: top=0x40, sub=0x3B
+    let waitq = (0x40 << 25) | ((0x3B >> 2) << 6) | 0x3C | (0x3B & 3);
+    // MULq.x fd, fs, Q (op6 = 0x1C): dest=8 (x), fs=1
+    let mulq_vf2 = (8 << 21) | (1 << 11) | (2 << 6) | 0x1C;
+    let mulq_vf3 = (8 << 21) | (1 << 11) | (3 << 6) | 0x1C;
+    let prog: [(u32, u32); 5] = [
+        (div_q, nop_u),                // cycle 0: start DIV Q = 1/4 = 0.25 (7-cycle latency)
+        (nop_l, mulq_vf2),             // cycle 1: MULq must still see OLD Q = 2.0 -> 20.0!
+        (waitq, nop_u),                // cycle 2: WAITQ commits Q = 0.25
+        (nop_l, mulq_vf3 | (1 << 30)), // cycle 3 [E]: MULq must now see NEW Q = 0.25 -> 2.5!
+        (nop_l, nop_u),                // cycle 4: delay slot
+    ];
+    for (idx, (lo, hi)) in prog.iter().enumerate() {
+        let off = idx * 8;
+        vu.code_mem_mut()[off..off + 4].copy_from_slice(&lo.to_le_bytes());
+        vu.code_mem_mut()[off + 4..off + 8].copy_from_slice(&hi.to_le_bytes());
+    }
+    vu.run_microprogram(0, None, 32);
+    assert!(
+        (vu.vf[2][0] - 20.0).abs() < 1e-4,
+        "pipelined MULq before WAITQ must use prior Q (expected 20.0, got {})",
+        vu.vf[2][0]
+    );
+    assert!(
+        (vu.vf[3][0] - 2.5).abs() < 1e-4,
+        "MULq after WAITQ must use new DIV Q (expected 2.5, got {})",
+        vu.vf[3][0]
+    );
+
+    // 4. GS per-draw CLUT (CLD=0) + mid-frame TRXDIR=0 VRAM texture overwrite snapshots!
+    let mut gs = GsState::new();
+    let tbp0 = 2048u64;
+    let cbp1 = 2112u64;
+    let cbp2 = 2176u64;
+    // CLUT 1[1] = bright red (#FF2020), CLUT 2[1] = bright blue (#2040FF)
+    let c1 = ps2_gs::swizzle::addr_clut32_csm1(cbp1 as usize, 1, false);
+    let c2 = ps2_gs::swizzle::addr_clut32_csm1(cbp2 as usize, 1, false);
+    gs.vram_mut()[c1..c1 + 4].copy_from_slice(&[0xFF, 0x20, 0x20, 0x80]);
+    gs.vram_mut()[c2..c2 + 4].copy_from_slice(&[0x20, 0x40, 0xFF, 0x80]);
+    // Upload Texture A (8x8 PSMT8 filled with index 1) to tbp0 via TRXDIR=0
+    gs.write_internal_reg(
+        gs_reg::BITBLTBUF,
+        (tbp0 << 32) | (1u64 << 48) | (0x13u64 << 56),
+    );
+    gs.write_internal_reg(gs_reg::TRXPOS, 0);
+    gs.write_internal_reg(gs_reg::TRXREG, 8 | (8u64 << 32));
+    gs.write_internal_reg(gs_reg::TRXDIR, 0);
+    for _ in 0..8 {
+        gs.write_internal_reg(gs_reg::HWREG, 0x0101_0101_0101_0101);
+    }
+    // Load CLUT 1 (CLD=1), then draw Sprite A on left half (0..100) with CLD=0
+    let tex0_load1 = tbp0
+        | (1u64 << 14)
+        | (0x13u64 << 20)
+        | (3u64 << 26)
+        | (3u64 << 30)
+        | (cbp1 << 37)
+        | (1u64 << 61);
+    let tex0_reuse = tbp0 | (1u64 << 14) | (0x13u64 << 20) | (3u64 << 26) | (3u64 << 30); // CLD=0, CBP=0!
+    gs.write_internal_reg(gs_reg::TEX0_1, tex0_load1);
+    gs.write_internal_reg(gs_reg::TEX0_1, tex0_reuse);
+    gs.write_internal_reg(gs_reg::PRIM, 6 | (1 << 4));
+    gs.write_internal_reg(gs_reg::RGBAQ, 0x8080_8080);
+    gs.write_internal_reg(gs_reg::UV, 0);
+    gs.write_internal_reg(gs_reg::XYZ2, 0);
+    gs.write_internal_reg(gs_reg::UV, (8 * 16) | ((8 * 16) << 16));
+    gs.write_internal_reg(gs_reg::XYZ2, (100 * 16) | ((100 * 16) << 16));
+
+    // Mid-frame overwrite the EXACT SAME tbp0 with index 0 (black) AND load CLUT 2 (blue) with index 1!
+    gs.write_internal_reg(
+        gs_reg::BITBLTBUF,
+        (tbp0 << 32) | (1u64 << 48) | (0x13u64 << 56),
+    );
+    gs.write_internal_reg(gs_reg::TRXPOS, 0);
+    gs.write_internal_reg(gs_reg::TRXREG, 8 | (8u64 << 32));
+    gs.write_internal_reg(gs_reg::TRXDIR, 0);
+    for _ in 0..8 {
+        gs.write_internal_reg(gs_reg::HWREG, 0x0101_0101_0101_0101);
+    }
+    let tex0_load2 = tbp0
+        | (1u64 << 14)
+        | (0x13u64 << 20)
+        | (3u64 << 26)
+        | (3u64 << 30)
+        | (cbp2 << 37)
+        | (1u64 << 61);
+    gs.write_internal_reg(gs_reg::TEX0_1, tex0_load2);
+    gs.write_internal_reg(gs_reg::UV, 0);
+    gs.write_internal_reg(gs_reg::XYZ2, 120 * 16);
+    gs.write_internal_reg(gs_reg::UV, (8 * 16) | ((8 * 16) << 16));
+    gs.write_internal_reg(gs_reg::XYZ2, (220 * 16) | ((100 * 16) << 16));
+
+    assert_ne!(
+        gs.captured_draw_calls()[0].tex_snap_id,
+        u16::MAX,
+        "mid-frame TRXDIR overwrite must snapshot earlier overlapping texture draw"
+    );
+    if probe_vulkan().available {
+        let mut vk = VulkanGsRenderer::new(320, 224).expect("Vulkan init");
+        let mut gpu_rgba = Vec::new();
+        vk.render_scene(&gs, Some(&mut gpu_rgba))
+            .expect("Vulkan render with mid-frame texture/CLUT overwrite");
+        let left_px = (50 * 320 + 50) * 4;
+        let right_px = (50 * 320 + 170) * 4;
+        assert_eq!(
+            &gpu_rgba[left_px..left_px + 3],
+            &[0xFF, 0x20, 0x20],
+            "left sprite must retain its snapshotted red CLUT 1 + texture"
+        );
+        assert_eq!(
+            &gpu_rgba[right_px..right_px + 3],
+            &[0x20, 0x40, 0xFF],
+            "right sprite must render with new blue CLUT 2"
+        );
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn vu1_native_block_jit_loops_q_pipeline_ftoi4_war_hazard_matches_interpreter_and_skips_psmz_rtt() {
+    use ps2_core::VuUnit;
+    use ps2_gs::{GsState, VulkanGsRenderer, probe_vulkan, software::reg as gs_reg};
+    use ps2_jit::Vu1NativeJit;
+
+    // 1. Build a real VU1 self-loop microprogram exercising:
+    //    - I-bit immediate (2.0), partial `.xyz` mask, pipelined DIV Q + MULq before/after WAITQ,
+    //    - FTOI4 fixed-point conversion, VLIW WAR hazard (ADD vf3 | SQ vf3), and IBNE self-loop + SQI delay slot!
+    let mut vu_ref = VuUnit::new_vu1();
+    let mut vu_jit = VuUnit::new_vu1();
+
+    for vu in [&mut vu_ref, &mut vu_jit] {
+        vu.q = 2.0;
+        vu.vi[1] = 4; // loop counter = 4 vertices
+        vu.vi[2] = 0; // input qword ptr
+        vu.vi[3] = 16; // output qword ptr
+        for i in 0..4u16 {
+            let v = [10.0 + i as f32 * 5.0, 20.0 + i as f32 * 3.0, 4.0, 2.0];
+            vu.write_data_vec4(i, v);
+        }
+    }
+
+    let nop_u = 0x0000_02FFu32;
+    let nop_l = 0x8000_033Cu32;
+    let lqi_vf1_vi2 =
+        (0x40 << 25) | (0xF << 21) | (1 << 16) | (2 << 11) | ((0x34 >> 2) << 6) | 0x3C;
+    let sqi_vf4_vi3 =
+        (0x40 << 25) | (0xF << 21) | (3 << 16) | (4 << 11) | ((0x35 >> 2) << 6) | 0x3C | (0x35 & 3);
+    let div_q = (0x40 << 25) | (3 << 23) | (3 << 21) | (1 << 16) | ((0x38 >> 2) << 6) | 0x3C; // DIV Q, vf0w, vf1w (=0.5)
+    let waitq = (0x40 << 25) | ((0x3B >> 2) << 6) | 0x3C | (0x3B & 3);
+    // MULi.xyz vf2, vf1, I (op6=0x1E, dest=0xE=.xyz) + I-bit = 2.0f32
+    let muli_vf2 = (1 << 31) | (0xE << 21) | (1 << 11) | (2 << 6) | 0x1E;
+    // MULq.xyz vf3, vf2, Q (op6=0x1C, dest=0xE) — runs BEFORE WAITQ on iter 0 (sees Q=2.0), then Q=0.5!
+    let mulq_vf3 = (0xE << 21) | (2 << 11) | (3 << 6) | 0x1C;
+    // FTOI4.xyzw vf4, vf3 (sub=0x15 -> ft=4, fs=3)
+    let ftoi4_vf4 = (0xF << 21) | (4 << 16) | (3 << 11) | ((0x15 >> 2) << 6) | 0x3C | (0x15 & 3);
+    // ISUBIU vi1, vi1, 1
+    let dec_vi1 = (0x09 << 25) | (1 << 16) | (1 << 11) | 1;
+    // IBNE vi1, vi0, -6 (jumps back to pc=0 from pc=5; target = (5+1) + (-6) = 0!)
+    let ibne_loop = (0x29 << 25) | (1 << 11) | ((-6i16 as u16) as u32 & 0x7FF);
+
+    let prog: [(u32, u32); 9] = [
+        (lqi_vf1_vi2, nop_u),         // pc 0: LQI vf1, (vi2++)
+        (2.0f32.to_bits(), muli_vf2), // pc 1: I=2.0 | MULi.xyz vf2, vf1, I
+        (div_q, mulq_vf3),            // pc 2: DIV Q=1/vf1.w | MULq.xyz vf3, vf2, Q (reads OLD Q!)
+        (waitq, nop_u),               // pc 3: WAITQ (commits Q=0.5)
+        (dec_vi1, ftoi4_vf4),         // pc 4: ISUBIU vi1, 1 | FTOI4 vf4, vf3
+        (ibne_loop, nop_u),           // pc 5: IBNE vi1, vi0, pc 0 (self-loop!)
+        (sqi_vf4_vi3, nop_u),         // pc 6: delay slot SQI vf4, (vi3++)
+        (nop_l, nop_u | (1 << 30)),   // pc 7: [E]
+        (nop_l, nop_u),               // pc 8: E delay slot
+    ];
+
+    for vu in [&mut vu_ref, &mut vu_jit] {
+        for (idx, (lo, hi)) in prog.iter().enumerate() {
+            vu.write_code_word(idx * 8, *lo);
+            vu.write_code_word(idx * 8 + 4, *hi);
+        }
+    }
+
+    // Run reference interpreter vs attached Vu1NativeJit!
+    vu_ref.run_microprogram(0, None, 1024);
+    let jit = Vu1NativeJit::new(256 * 1024).expect("VU1 JIT init");
+    vu_jit.set_jit_executor(Some(Box::new(jit)));
+    vu_jit.run_microprogram(0, None, 1024);
+
+    assert_eq!(vu_jit.insns_executed, vu_ref.insns_executed);
+    assert_eq!(vu_jit.vi, vu_ref.vi);
+    assert!((vu_jit.q - vu_ref.q).abs() < 1e-6);
+    for i in 0..4u16 {
+        let a = vu_ref.read_data_vec4(16 + i);
+        let b = vu_jit.read_data_vec4(16 + i);
+        for lane in 0..4 {
+            assert_eq!(
+                b[lane].to_bits(),
+                a[lane].to_bits(),
+                "VU1 Native JIT output qword {i} lane {lane} diverged from interpreter"
+            );
+        }
+    }
+    let summary = vu_jit.jit_stats_summary().unwrap_or_default();
+    assert!(
+        summary.contains("self_loops=1"),
+        "expected self-loop chaining in VU1 JIT stats: {summary}"
+    );
+
+    // 2. Verify PSMZ16 (0x32) Z-buffer read sprites are skipped when `skip_main_fb_sw_raster` is active
+    //    so stale CPU VRAM depth buffers never overwrite GPU-rendered RGB pixels.
+    if probe_vulkan().available {
+        let mut gs = GsState::new();
+        gs.skip_main_fb_sw_raster = true;
+        // Draw solid emerald backdrop (#10D070)
+        gs.write_internal_reg(gs_reg::PRIM, 6);
+        gs.write_internal_reg(gs_reg::RGBAQ, 0x8070_D010);
+        gs.write_internal_reg(gs_reg::XYZ2, 0);
+        gs.write_internal_reg(gs_reg::XYZ2, (320 * 16) | ((224 * 16) << 16));
+        // Now emit a PSMZ16 (psm=0x32) Sprite covering the whole screen (like NFS MW's depth fog pass)
+        let tex0_z16 = (8192u64) | (8u64 << 14) | (0x32u64 << 20) | (9u64 << 26) | (9u64 << 30);
+        gs.write_internal_reg(gs_reg::TEX0_1, tex0_z16);
+        gs.write_internal_reg(gs_reg::PRIM, 6 | (1 << 4));
+        gs.write_internal_reg(gs_reg::RGBAQ, 0x8080_8080);
+        gs.write_internal_reg(gs_reg::UV, 0);
+        gs.write_internal_reg(gs_reg::XYZ2, 0);
+        gs.write_internal_reg(gs_reg::UV, (320 * 16) | ((224 * 16) << 16));
+        gs.write_internal_reg(gs_reg::XYZ2, (320 * 16) | ((224 * 16) << 16));
+
+        let mut vk = VulkanGsRenderer::new(320, 224).expect("Vulkan init");
+        let mut rgba = Vec::new();
+        vk.render_scene(&gs, Some(&mut rgba))
+            .expect("Vulkan render with PSMZ16 skip");
+        let mid = (112 * 320 + 160) * 4;
+        assert_eq!(
+            &rgba[mid..mid + 3],
+            &[0x10, 0xD0, 0x70],
+            "PSMZ16 Z-buffer sprite must not overwrite GPU RGB pixels with stale black VRAM"
+        );
+    }
+}

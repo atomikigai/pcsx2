@@ -53,6 +53,7 @@ impl Ps2Studio {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let mut primary: Option<String> = None;
         let mut iso_mount: Option<String> = None;
+        let mut load_state: Option<String> = None;
         let mut fast_boot = false;
         let mut console_mode = false;
         let mut show_perf_hud = false;
@@ -65,6 +66,10 @@ impl Ps2Studio {
                 }
                 "--iso" if i + 1 < args.len() => {
                     iso_mount = Some(args[i + 1].clone());
+                    i += 2;
+                }
+                "--load-state" if i + 1 < args.len() => {
+                    load_state = Some(args[i + 1].clone());
                     i += 2;
                 }
                 "--fast-boot" => {
@@ -92,6 +97,7 @@ impl Ps2Studio {
         let emu = EmuHandle::spawn(EmuLaunchConfig {
             primary,
             iso_mount,
+            load_state,
             fast_boot,
             console_mode,
         });

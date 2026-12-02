@@ -97,6 +97,9 @@ pub struct Dmac {
     pub total_transfers: u64,
     pub total_qwords: u64,
     pub ram_code_dirty: bool,
+    pub prof_enabled: bool,
+    pub prof_vif1_ns: u64,
+    pub prof_gif_ns: u64,
     sif0_end: bool,
     to_ipu_end: bool,
     log: Vec<DmaTransferEvent>,
@@ -122,6 +125,9 @@ impl Dmac {
             total_transfers: 0,
             total_qwords: 0,
             ram_code_dirty: false,
+            prof_enabled: false,
+            prof_vif1_ns: 0,
+            prof_gif_ns: 0,
             sif0_end: false,
             to_ipu_end: false,
             log: Vec::with_capacity(MAX_DMA_LOG),
@@ -269,6 +275,7 @@ impl Dmac {
             return;
         }
 
+        let t0 = self.prof_enabled.then(std::time::Instant::now);
         let transferred = match ch_id {
             DmaChannelId::Vif0 => self.run_vif_dma(DmaChannelId::Vif0, mode, mem, vif0, vu0, None),
             DmaChannelId::Vif1 => {
@@ -285,6 +292,14 @@ impl Dmac {
                 qwc
             }
         };
+        if let Some(t) = t0 {
+            let dt = t.elapsed().as_nanos() as u64;
+            match ch_id {
+                DmaChannelId::Vif1 => self.prof_vif1_ns = self.prof_vif1_ns.wrapping_add(dt),
+                DmaChannelId::Gif => self.prof_gif_ns = self.prof_gif_ns.wrapping_add(dt),
+                _ => {}
+            }
+        }
 
         // Mark channel complete: clear STR (bit 8), raise channel interrupt status bit.
         self.channels[idx].chcr &= !(1 << 8);

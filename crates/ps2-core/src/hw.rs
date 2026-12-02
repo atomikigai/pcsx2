@@ -96,6 +96,8 @@ impl Intc {
     pub const IRQ_GS: u32 = 1 << 0;
     pub const IRQ_VBLANK_START: u32 = 1 << 2;
     pub const IRQ_VBLANK_END: u32 = 1 << 3;
+    pub const IRQ_VIF0: u32 = 1 << 4;
+    pub const IRQ_VIF1: u32 = 1 << 5;
     pub const IRQ_TIMER0: u32 = 1 << 9;
 
     #[inline]

@@ -10,6 +10,24 @@ pub const VU0_DATA_SIZE: usize = 4 * 1024;
 pub const VU1_CODE_SIZE: usize = 16 * 1024;
 pub const VU1_DATA_SIZE: usize = 16 * 1024;
 
+/// Optional native JIT backend attached to a `VuUnit` (e.g. `ps2_jit::Vu1NativeJit`).
+pub trait VuMicroExecutor: Send {
+    /// Executes a microprogram starting at `start_pc` (8-byte VLIW index).
+    /// Returns `true` if handled natively (including via per-op helpers), or `false`
+    /// to fall back to the reference VLIW interpreter.
+    fn run(
+        &mut self,
+        vu: &mut VuUnit,
+        start_pc: u16,
+        gs: Option<&mut GsState>,
+        max_steps: u32,
+    ) -> bool;
+    fn invalidate(&mut self);
+    fn stats_summary(&self) -> String {
+        String::new()
+    }
+}
+
 /// Single PS2 Vector Unit (`VU0` or `VU1`).
 pub struct VuUnit {
     /// 32 × 128-bit FP32 4-lane vector registers (`vf[0] == [0.0, 0.0, 0.0, 1.0]` invariant).
@@ -19,6 +37,10 @@ pub struct VuUnit {
     pub acc: [f32; 4],
     pub q: f32,
     pub p: f32,
+    pub q_pending: f32,
+    pub q_delay: u8,
+    pub p_pending: f32,
+    pub p_delay: u8,
     pub i_reg: f32,
     pub r_reg: u32,
     pub clip_flags: u32,
@@ -33,9 +55,14 @@ pub struct VuUnit {
     pub running: bool,
     pub insns_executed: u64,
     pub xgkick_count: u64,
+    pub code_gen: u64,
+    pub prof_enabled: bool,
+    pub prof_exec_ns: u64,
+    pub prof_xgkick_ns: u64,
 
     code_mem: Box<[u8]>,
     data_mem: Box<[u8]>,
+    jit_executor: Option<Box<dyn VuMicroExecutor>>,
 }
 
 impl VuUnit {
@@ -54,6 +81,10 @@ impl VuUnit {
             acc: [0.0; 4],
             q: 1.0,
             p: 0.0,
+            q_pending: 1.0,
+            q_delay: 0,
+            p_pending: 0.0,
+            p_delay: 0,
             i_reg: 0.0,
             r_reg: 0x3F80_0000,
             clip_flags: 0,
@@ -65,8 +96,13 @@ impl VuUnit {
             running: false,
             insns_executed: 0,
             xgkick_count: 0,
+            code_gen: 0,
+            prof_enabled: false,
+            prof_exec_ns: 0,
+            prof_xgkick_ns: 0,
             code_mem: vec![0u8; code_size].into_boxed_slice(),
             data_mem: vec![0u8; data_size].into_boxed_slice(),
+            jit_executor: None,
         };
         vu.vf[0] = [0.0, 0.0, 0.0, 1.0];
         vu
@@ -79,6 +115,10 @@ impl VuUnit {
         self.acc = [0.0; 4];
         self.q = 1.0;
         self.p = 0.0;
+        self.q_pending = 1.0;
+        self.q_delay = 0;
+        self.p_pending = 0.0;
+        self.p_delay = 0;
         self.i_reg = 0.0;
         self.r_reg = 0x3F80_0000;
         self.clip_flags = 0;
@@ -90,8 +130,37 @@ impl VuUnit {
         self.running = false;
         self.insns_executed = 0;
         self.xgkick_count = 0;
+        self.code_gen = self.code_gen.wrapping_add(1);
         self.code_mem.fill(0);
         self.data_mem.fill(0);
+        if let Some(jit) = &mut self.jit_executor {
+            jit.invalidate();
+        }
+    }
+
+    /// Attaches (or clears) a native VU microcode JIT executor.
+    pub fn set_jit_executor(&mut self, executor: Option<Box<dyn VuMicroExecutor>>) {
+        self.jit_executor = executor;
+    }
+
+    /// Returns diagnostic stats from the attached native VU JIT executor, if any.
+    pub fn jit_stats_summary(&self) -> Option<String> {
+        self.jit_executor.as_ref().map(|j| j.stats_summary())
+    }
+
+    /// Writes one 32-bit word into VU code memory, bumping `code_gen` only if the bytes changed
+    /// (avoids flushing the native VU1 JIT cache when games re-upload identical microprograms).
+    #[inline]
+    pub fn write_code_word(&mut self, byte_off: usize, word: u32) {
+        let mask = self.code_mem.len() - 1;
+        let off = byte_off & mask;
+        if off + 4 <= self.code_mem.len() {
+            let bytes = word.to_le_bytes();
+            if self.code_mem[off..off + 4] != bytes {
+                self.code_mem[off..off + 4].copy_from_slice(&bytes);
+                self.code_gen = self.code_gen.wrapping_add(1);
+            }
+        }
     }
 
     #[inline]
@@ -101,6 +170,7 @@ impl VuUnit {
 
     #[inline]
     pub fn code_mem_mut(&mut self) -> &mut [u8] {
+        self.code_gen = self.code_gen.wrapping_add(1);
         &mut self.code_mem
     }
 
@@ -189,6 +259,19 @@ impl VuUnit {
         mut gs: Option<&mut GsState>,
         max_steps: u32,
     ) {
+        let t_run = self.prof_enabled.then(std::time::Instant::now);
+        if let Some(mut jit) = self.jit_executor.take() {
+            let handled = jit.run(self, start_pc, gs.as_deref_mut(), max_steps);
+            self.jit_executor = Some(jit);
+            if handled {
+                if let Some(t) = t_run {
+                    self.prof_exec_ns = self
+                        .prof_exec_ns
+                        .wrapping_add(t.elapsed().as_nanos() as u64);
+                }
+                return;
+            }
+        }
         self.pc = start_pc;
         self.running = true;
         let mut stop_after_next = false;
@@ -197,6 +280,18 @@ impl VuUnit {
         for _ in 0..max_steps {
             if !self.running {
                 break;
+            }
+            if self.q_delay > 0 {
+                self.q_delay -= 1;
+                if self.q_delay == 0 {
+                    self.q = self.q_pending;
+                }
+            }
+            if self.p_delay > 0 {
+                self.p_delay -= 1;
+                if self.p_delay == 0 {
+                    self.p = self.p_pending;
+                }
             }
             let mask = (self.code_mem.len() / 8) - 1;
             let off = ((self.pc as usize) & mask) * 8;
@@ -218,11 +313,36 @@ impl VuUnit {
             let i_bit = (upper & (1 << 31)) != 0;
             let e_bit = (upper & (1 << 30)) != 0;
 
+            // Zero-copy parallel VLIW: only snapshot the single VF register written by Upper
+            // (if Lower might read it) instead of copying the entire 512-byte VF register file.
+            let upper_op6 = upper & 0x3F;
+            let upper_dst_vf = if upper_op6 < 0x3C {
+                ((upper >> 6) & 0x1F) as usize
+            } else {
+                let sub = (((upper >> 6) & 0x1F) << 2) | (upper_op6 & 3);
+                if matches!(sub, 0x10..=0x17 | 0x1D) {
+                    ((upper >> 16) & 0x1F) as usize
+                } else {
+                    0
+                }
+            };
+            let pre_dst_val = self.vf[upper_dst_vf];
             self.exec_upper(upper);
 
             let mut new_branch = None;
             if i_bit {
                 self.i_reg = f32::from_bits(lower);
+            } else if upper_dst_vf != 0 {
+                let post_upper_val = self.vf[upper_dst_vf];
+                self.vf[upper_dst_vf] = pre_dst_val;
+                new_branch = self.exec_lower(lower, next_seq, gs.as_deref_mut());
+                // Merge Upper's lanes where Lower did not overwrite the same register.
+                let after_lower = self.vf[upper_dst_vf];
+                for lane in 0..4 {
+                    if after_lower[lane].to_bits() == pre_dst_val[lane].to_bits() {
+                        self.vf[upper_dst_vf][lane] = post_upper_val[lane];
+                    }
+                }
             } else {
                 new_branch = self.exec_lower(lower, next_seq, gs.as_deref_mut());
             }
@@ -241,7 +361,20 @@ impl VuUnit {
                 stop_after_next = true;
             }
         }
+        if self.q_delay > 0 {
+            self.q = self.q_pending;
+            self.q_delay = 0;
+        }
+        if self.p_delay > 0 {
+            self.p = self.p_pending;
+            self.p_delay = 0;
+        }
         self.running = false;
+        if let Some(t) = t_run {
+            self.prof_exec_ns = self
+                .prof_exec_ns
+                .wrapping_add(t.elapsed().as_nanos() as u64);
+        }
     }
 
     /// Executes an EE COP2 (VU0 Macro Mode, `rs = 0x10..=0x1F`) instruction, covering both
@@ -291,47 +424,48 @@ impl VuUnit {
 
         let s = self.vf[fs];
         let t = self.vf[ft];
+        let mut mac_val: Option<[f32; 4]> = None;
 
         match op6 {
             // ADDbc (x/y/z/w)
             0x00..=0x03 => {
                 let bc = t[(op6 & 3) as usize];
-                self.write_vf_masked(fd, dest, [s[0] + bc, s[1] + bc, s[2] + bc, s[3] + bc]);
+                let res = [s[0] + bc, s[1] + bc, s[2] + bc, s[3] + bc];
+                self.write_vf_masked(fd, dest, res);
+                mac_val = Some(res);
             }
             // SUBbc
             0x04..=0x07 => {
                 let bc = t[(op6 & 3) as usize];
-                self.write_vf_masked(fd, dest, [s[0] - bc, s[1] - bc, s[2] - bc, s[3] - bc]);
+                let res = [s[0] - bc, s[1] - bc, s[2] - bc, s[3] - bc];
+                self.write_vf_masked(fd, dest, res);
+                mac_val = Some(res);
             }
             // MADDbc
             0x08..=0x0B => {
                 let bc = t[(op6 & 3) as usize];
                 let a = self.acc;
-                self.write_vf_masked(
-                    fd,
-                    dest,
-                    [
-                        a[0] + s[0] * bc,
-                        a[1] + s[1] * bc,
-                        a[2] + s[2] * bc,
-                        a[3] + s[3] * bc,
-                    ],
-                );
+                let res = [
+                    a[0] + s[0] * bc,
+                    a[1] + s[1] * bc,
+                    a[2] + s[2] * bc,
+                    a[3] + s[3] * bc,
+                ];
+                self.write_vf_masked(fd, dest, res);
+                mac_val = Some(res);
             }
             // MSUBbc
             0x0C..=0x0F => {
                 let bc = t[(op6 & 3) as usize];
                 let a = self.acc;
-                self.write_vf_masked(
-                    fd,
-                    dest,
-                    [
-                        a[0] - s[0] * bc,
-                        a[1] - s[1] * bc,
-                        a[2] - s[2] * bc,
-                        a[3] - s[3] * bc,
-                    ],
-                );
+                let res = [
+                    a[0] - s[0] * bc,
+                    a[1] - s[1] * bc,
+                    a[2] - s[2] * bc,
+                    a[3] - s[3] * bc,
+                ];
+                self.write_vf_masked(fd, dest, res);
+                mac_val = Some(res);
             }
             // MAXbc (0x10..=0x13) / MINIbc (0x14..=0x17)
             0x10..=0x13 => {
@@ -353,12 +487,16 @@ impl VuUnit {
             // MULbc
             0x18..=0x1B => {
                 let bc = t[(op6 & 3) as usize];
-                self.write_vf_masked(fd, dest, [s[0] * bc, s[1] * bc, s[2] * bc, s[3] * bc]);
+                let res = [s[0] * bc, s[1] * bc, s[2] * bc, s[3] * bc];
+                self.write_vf_masked(fd, dest, res);
+                mac_val = Some(res);
             }
             // MULq / MAXi / MULi / MINIi
             0x1C => {
                 let q = self.q;
-                self.write_vf_masked(fd, dest, [s[0] * q, s[1] * q, s[2] * q, s[3] * q]);
+                let res = [s[0] * q, s[1] * q, s[2] * q, s[3] * q];
+                self.write_vf_masked(fd, dest, res);
+                mac_val = Some(res);
             }
             0x1D => {
                 let i = self.i_reg;
@@ -370,7 +508,9 @@ impl VuUnit {
             }
             0x1E => {
                 let i = self.i_reg;
-                self.write_vf_masked(fd, dest, [s[0] * i, s[1] * i, s[2] * i, s[3] * i]);
+                let res = [s[0] * i, s[1] * i, s[2] * i, s[3] * i];
+                self.write_vf_masked(fd, dest, res);
+                mac_val = Some(res);
             }
             0x1F => {
                 let i = self.i_reg;
@@ -383,99 +523,97 @@ impl VuUnit {
             // ADDq / MADDq / ADDi / MADDi / SUBq / MSUBq / SUBi / MSUBi
             0x20 => {
                 let q = self.q;
-                self.write_vf_masked(fd, dest, [s[0] + q, s[1] + q, s[2] + q, s[3] + q]);
+                let res = [s[0] + q, s[1] + q, s[2] + q, s[3] + q];
+                self.write_vf_masked(fd, dest, res);
+                mac_val = Some(res);
             }
             0x21 => {
                 let q = self.q;
                 let a = self.acc;
-                self.write_vf_masked(
-                    fd,
-                    dest,
-                    [
-                        a[0] + s[0] * q,
-                        a[1] + s[1] * q,
-                        a[2] + s[2] * q,
-                        a[3] + s[3] * q,
-                    ],
-                );
+                let res = [
+                    a[0] + s[0] * q,
+                    a[1] + s[1] * q,
+                    a[2] + s[2] * q,
+                    a[3] + s[3] * q,
+                ];
+                self.write_vf_masked(fd, dest, res);
+                mac_val = Some(res);
             }
             0x22 => {
                 let i = self.i_reg;
-                self.write_vf_masked(fd, dest, [s[0] + i, s[1] + i, s[2] + i, s[3] + i]);
+                let res = [s[0] + i, s[1] + i, s[2] + i, s[3] + i];
+                self.write_vf_masked(fd, dest, res);
+                mac_val = Some(res);
             }
             0x23 => {
                 let i = self.i_reg;
                 let a = self.acc;
-                self.write_vf_masked(
-                    fd,
-                    dest,
-                    [
-                        a[0] + s[0] * i,
-                        a[1] + s[1] * i,
-                        a[2] + s[2] * i,
-                        a[3] + s[3] * i,
-                    ],
-                );
+                let res = [
+                    a[0] + s[0] * i,
+                    a[1] + s[1] * i,
+                    a[2] + s[2] * i,
+                    a[3] + s[3] * i,
+                ];
+                self.write_vf_masked(fd, dest, res);
+                mac_val = Some(res);
             }
             0x24 => {
                 let q = self.q;
-                self.write_vf_masked(fd, dest, [s[0] - q, s[1] - q, s[2] - q, s[3] - q]);
+                let res = [s[0] - q, s[1] - q, s[2] - q, s[3] - q];
+                self.write_vf_masked(fd, dest, res);
+                mac_val = Some(res);
             }
             0x25 => {
                 let q = self.q;
                 let a = self.acc;
-                self.write_vf_masked(
-                    fd,
-                    dest,
-                    [
-                        a[0] - s[0] * q,
-                        a[1] - s[1] * q,
-                        a[2] - s[2] * q,
-                        a[3] - s[3] * q,
-                    ],
-                );
+                let res = [
+                    a[0] - s[0] * q,
+                    a[1] - s[1] * q,
+                    a[2] - s[2] * q,
+                    a[3] - s[3] * q,
+                ];
+                self.write_vf_masked(fd, dest, res);
+                mac_val = Some(res);
             }
             0x26 => {
                 let i = self.i_reg;
-                self.write_vf_masked(fd, dest, [s[0] - i, s[1] - i, s[2] - i, s[3] - i]);
+                let res = [s[0] - i, s[1] - i, s[2] - i, s[3] - i];
+                self.write_vf_masked(fd, dest, res);
+                mac_val = Some(res);
             }
             0x27 => {
                 let i = self.i_reg;
                 let a = self.acc;
-                self.write_vf_masked(
-                    fd,
-                    dest,
-                    [
-                        a[0] - s[0] * i,
-                        a[1] - s[1] * i,
-                        a[2] - s[2] * i,
-                        a[3] - s[3] * i,
-                    ],
-                );
+                let res = [
+                    a[0] - s[0] * i,
+                    a[1] - s[1] * i,
+                    a[2] - s[2] * i,
+                    a[3] - s[3] * i,
+                ];
+                self.write_vf_masked(fd, dest, res);
+                mac_val = Some(res);
             }
-            0x28 => self.write_vf_masked(
-                fd,
-                dest,
-                [s[0] + t[0], s[1] + t[1], s[2] + t[2], s[3] + t[3]],
-            ), // ADD
+            0x28 => {
+                let res = [s[0] + t[0], s[1] + t[1], s[2] + t[2], s[3] + t[3]];
+                self.write_vf_masked(fd, dest, res);
+                mac_val = Some(res);
+            } // ADD
             0x29 => {
                 let a = self.acc;
-                self.write_vf_masked(
-                    fd,
-                    dest,
-                    [
-                        a[0] + s[0] * t[0],
-                        a[1] + s[1] * t[1],
-                        a[2] + s[2] * t[2],
-                        a[3] + s[3] * t[3],
-                    ],
-                );
+                let res = [
+                    a[0] + s[0] * t[0],
+                    a[1] + s[1] * t[1],
+                    a[2] + s[2] * t[2],
+                    a[3] + s[3] * t[3],
+                ];
+                self.write_vf_masked(fd, dest, res);
+                mac_val = Some(res);
             }
-            0x2A => self.write_vf_masked(
-                fd,
-                dest,
-                [s[0] * t[0], s[1] * t[1], s[2] * t[2], s[3] * t[3]],
-            ), // MUL
+            0x2A => {
+                let res = [s[0] * t[0], s[1] * t[1], s[2] * t[2], s[3] * t[3]];
+                self.write_vf_masked(fd, dest, res);
+                mac_val = Some(res);
+            } // MUL
             0x2B => self.write_vf_masked(
                 fd,
                 dest,
@@ -486,37 +624,33 @@ impl VuUnit {
                     s[3].max(t[3]),
                 ],
             ),
-            0x2C => self.write_vf_masked(
-                fd,
-                dest,
-                [s[0] - t[0], s[1] - t[1], s[2] - t[2], s[3] - t[3]],
-            ), // SUB
+            0x2C => {
+                let res = [s[0] - t[0], s[1] - t[1], s[2] - t[2], s[3] - t[3]];
+                self.write_vf_masked(fd, dest, res);
+                mac_val = Some(res);
+            } // SUB
             0x2D => {
                 let a = self.acc;
-                self.write_vf_masked(
-                    fd,
-                    dest,
-                    [
-                        a[0] - s[0] * t[0],
-                        a[1] - s[1] * t[1],
-                        a[2] - s[2] * t[2],
-                        a[3] - s[3] * t[3],
-                    ],
-                );
+                let res = [
+                    a[0] - s[0] * t[0],
+                    a[1] - s[1] * t[1],
+                    a[2] - s[2] * t[2],
+                    a[3] - s[3] * t[3],
+                ];
+                self.write_vf_masked(fd, dest, res);
+                mac_val = Some(res);
             }
             0x2E => {
                 // OPMSUB (cross-product step 2)
                 let a = self.acc;
-                self.write_vf_masked(
-                    fd,
-                    dest,
-                    [
-                        a[0] - s[1] * t[2],
-                        a[1] - s[2] * t[0],
-                        a[2] - s[0] * t[1],
-                        a[3],
-                    ],
-                );
+                let res = [
+                    a[0] - s[1] * t[2],
+                    a[1] - s[2] * t[0],
+                    a[2] - s[0] * t[1],
+                    a[3],
+                ];
+                self.write_vf_masked(fd, dest, res);
+                mac_val = Some(res);
             }
             0x2F => self.write_vf_masked(
                 fd,
@@ -765,6 +899,10 @@ impl VuUnit {
             }
             _ => {}
         }
+
+        if let Some(res) = mac_val {
+            self.update_mac_flags(dest, res);
+        }
     }
 
     fn exec_lower(&mut self, lower: u32, next_seq: u16, gs: Option<&mut GsState>) -> Option<u16> {
@@ -968,11 +1106,11 @@ impl VuUnit {
                                 self.write_data_vec4(addr, cur);
                             }
                             0x38 => {
-                                // DIV Q, fs[fsf], ft[ftf]
+                                // DIV Q, fs[fsf], ft[ftf] (7-cycle FDIV pipeline in micro mode)
                                 let fsf = ((lower >> 21) & 3) as usize;
                                 let ftf = ((lower >> 23) & 3) as usize;
                                 let den = self.vf[it][ftf];
-                                self.q = if den == 0.0 {
+                                let res = if den == 0.0 {
                                     if self.vf[is][fsf].is_sign_negative() {
                                         -f32::MAX
                                     } else {
@@ -981,22 +1119,50 @@ impl VuUnit {
                                 } else {
                                     self.vf[is][fsf] / den
                                 };
+                                if self.running {
+                                    self.q_pending = res;
+                                    self.q_delay = 7;
+                                } else {
+                                    self.q = res;
+                                    self.q_delay = 0;
+                                }
                             }
                             0x39 => {
-                                // SQRT Q, ft[ftf]
+                                // SQRT Q, ft[ftf] (7-cycle FDIV pipeline in micro mode)
                                 let ftf = ((lower >> 23) & 3) as usize;
-                                self.q = self.vf[it][ftf].abs().sqrt();
+                                let res = self.vf[it][ftf].abs().sqrt();
+                                if self.running {
+                                    self.q_pending = res;
+                                    self.q_delay = 7;
+                                } else {
+                                    self.q = res;
+                                    self.q_delay = 0;
+                                }
                             }
                             0x3A => {
-                                // RSQRT Q, fs[fsf], ft[ftf]
+                                // RSQRT Q, fs[fsf], ft[ftf] (13-cycle FDIV pipeline in micro mode)
                                 let fsf = ((lower >> 21) & 3) as usize;
                                 let ftf = ((lower >> 23) & 3) as usize;
                                 let den = self.vf[it][ftf].abs().sqrt();
-                                self.q = if den == 0.0 {
+                                let res = if den == 0.0 {
                                     f32::MAX
                                 } else {
                                     self.vf[is][fsf] / den
                                 };
+                                if self.running {
+                                    self.q_pending = res;
+                                    self.q_delay = 13;
+                                } else {
+                                    self.q = res;
+                                    self.q_delay = 0;
+                                }
+                            }
+                            0x3B => {
+                                // WAITQ: stall until pending DIV/SQRT/RSQRT commits to Q
+                                if self.q_delay > 0 {
+                                    self.q = self.q_pending;
+                                    self.q_delay = 0;
+                                }
                             }
                             0x3C => {
                                 // MTIR it, fs[fsf]
@@ -1071,75 +1237,88 @@ impl VuUnit {
                                     self.execute_xgkick(self.vi[is & 15], gs);
                                 }
                             }
-                            // VU1 Elementary Function Unit (EFU -> P register)
+                            // VU1 Elementary Function Unit (EFU -> P register, pipelined in micro mode)
                             0x70 => {
-                                // ESADD
+                                // ESADD (11 cycles)
                                 let s = self.vf[is];
-                                self.p = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
+                                let res = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
+                                self.schedule_p(res, 11);
                             }
                             0x71 => {
-                                // ERSADD
+                                // ERSADD (18 cycles)
                                 let s = self.vf[is];
                                 let d = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
-                                self.p = if d == 0.0 { f32::MAX } else { 1.0 / d };
+                                let res = if d == 0.0 { f32::MAX } else { 1.0 / d };
+                                self.schedule_p(res, 18);
                             }
                             0x72 => {
-                                // ELENG
+                                // ELENG (18 cycles)
                                 let s = self.vf[is];
-                                self.p = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+                                let res = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+                                self.schedule_p(res, 18);
                             }
                             0x73 => {
-                                // ERLENG
+                                // ERLENG (24 cycles)
                                 let s = self.vf[is];
                                 let d = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
-                                self.p = if d == 0.0 { f32::MAX } else { 1.0 / d };
+                                let res = if d == 0.0 { f32::MAX } else { 1.0 / d };
+                                self.schedule_p(res, 24);
                             }
                             0x74 => {
-                                // EATANxy
+                                // EATANxy (54 cycles)
                                 let s = self.vf[is];
-                                self.p = s[1].atan2(s[0]);
+                                self.schedule_p(s[1].atan2(s[0]), 54);
                             }
                             0x75 => {
-                                // EATANxz
+                                // EATANxz (54 cycles)
                                 let s = self.vf[is];
-                                self.p = s[2].atan2(s[0]);
+                                self.schedule_p(s[2].atan2(s[0]), 54);
                             }
                             0x76 => {
-                                // ESUM
+                                // ESUM (12 cycles)
                                 let s = self.vf[is];
-                                self.p = s[0] + s[1] + s[2] + s[3];
+                                self.schedule_p(s[0] + s[1] + s[2] + s[3], 12);
                             }
                             0x78 => {
-                                // ERCPR
+                                // ERCPR (12 cycles)
                                 let fsf = ((lower >> 21) & 3) as usize;
                                 let d = self.vf[is][fsf];
-                                self.p = if d == 0.0 { f32::MAX } else { 1.0 / d };
+                                let res = if d == 0.0 { f32::MAX } else { 1.0 / d };
+                                self.schedule_p(res, 12);
                             }
                             0x79 => {
-                                // ESQRT
+                                // ESQRT (12 cycles)
                                 let fsf = ((lower >> 21) & 3) as usize;
-                                self.p = self.vf[is][fsf].abs().sqrt();
+                                self.schedule_p(self.vf[is][fsf].abs().sqrt(), 12);
                             }
                             0x7A => {
-                                // ERSQRT
+                                // ERSQRT (18 cycles)
                                 let fsf = ((lower >> 21) & 3) as usize;
                                 let d = self.vf[is][fsf].abs().sqrt();
-                                self.p = if d == 0.0 { f32::MAX } else { 1.0 / d };
+                                let res = if d == 0.0 { f32::MAX } else { 1.0 / d };
+                                self.schedule_p(res, 18);
+                            }
+                            0x7B => {
+                                // WAITP: stall until pending EFU operation commits to P
+                                if self.p_delay > 0 {
+                                    self.p = self.p_pending;
+                                    self.p_delay = 0;
+                                }
                             }
                             0x7C => {
-                                // ESIN
+                                // ESIN (29 cycles)
                                 let fsf = ((lower >> 21) & 3) as usize;
-                                self.p = self.vf[is][fsf].sin();
+                                self.schedule_p(self.vf[is][fsf].sin(), 29);
                             }
                             0x7D => {
-                                // EATAN
+                                // EATAN (54 cycles)
                                 let fsf = ((lower >> 21) & 3) as usize;
-                                self.p = self.vf[is][fsf].atan();
+                                self.schedule_p(self.vf[is][fsf].atan(), 54);
                             }
                             0x7E => {
-                                // EEXP
+                                // EEXP (44 cycles)
                                 let fsf = ((lower >> 21) & 3) as usize;
-                                self.p = (-self.vf[is][fsf]).exp();
+                                self.schedule_p((-self.vf[is][fsf]).exp(), 44);
                             }
                             _ => {}
                         }
@@ -1152,8 +1331,35 @@ impl VuUnit {
         None
     }
 
+    #[inline]
+    fn schedule_p(&mut self, value: f32, delay: u8) {
+        if self.running {
+            self.p_pending = value;
+            self.p_delay = delay;
+        } else {
+            self.p = value;
+            self.p_delay = 0;
+        }
+    }
+
+    /// Public wrapper for native VU1 JIT slow-path fallback on rare Lower opcodes.
+    pub fn exec_lower_pub(
+        &mut self,
+        lower: u32,
+        next_seq: u16,
+        gs: Option<&mut GsState>,
+    ) -> Option<u16> {
+        self.exec_lower(lower, next_seq, gs)
+    }
+
+    /// Public wrapper for native VU1 JIT `XGKICK` helper calls.
+    pub fn execute_xgkick_pub(&mut self, start_qw: u16, gs: &mut GsState) {
+        self.execute_xgkick(start_qw, gs);
+    }
+
     /// Streams a GIF packet starting at VU1 Data Memory qword `start_qw` into `gs` (Path 1).
     fn execute_xgkick(&mut self, start_qw: u16, gs: &mut GsState) {
+        let t0 = self.prof_enabled.then(std::time::Instant::now);
         self.xgkick_count += 1;
         let mut cursor = start_qw;
         let max_qwords = (self.data_mem.len() / 16).min(1024);
@@ -1186,6 +1392,11 @@ impl VuUnit {
                 break;
             }
         }
+        if let Some(t) = t0 {
+            self.prof_xgkick_ns = self
+                .prof_xgkick_ns
+                .wrapping_add(t.elapsed().as_nanos() as u64);
+        }
     }
 
     #[inline]
@@ -1206,6 +1417,30 @@ impl VuUnit {
     #[inline]
     fn write_acc_masked(&mut self, dest: u8, val: [f32; 4]) {
         apply_mask(&mut self.acc, val, dest);
+        self.update_mac_flags(dest, val);
+    }
+
+    /// Updates VU MAC (`Z`/`S`/`U`/`O` per XYZW lane) and Status flags after FMAC arithmetic ops.
+    #[inline]
+    fn update_mac_flags(&mut self, dest: u8, val: [f32; 4]) {
+        let mut mac = 0u16;
+        for (lane, &v) in val.iter().enumerate() {
+            let bit_pos = 3 - lane; // X=bit 3, Y=bit 2, Z=bit 1, W=bit 0
+            if ((dest >> bit_pos) & 1) != 0 {
+                let bits = v.to_bits();
+                if (bits & 0x7FFF_FFFF) == 0 {
+                    mac |= 1u16 << bit_pos; // Zero
+                }
+                if (bits & 0x8000_0000) != 0 {
+                    mac |= 1u16 << (bit_pos + 4); // Sign
+                }
+            }
+        }
+        self.mac_flags = mac;
+        let z = u16::from((mac & 0x000F) != 0);
+        let s = u16::from((mac & 0x00F0) != 0);
+        let sticky = (self.status_flags & 0x0FC0) | (z << 6) | (s << 7);
+        self.status_flags = sticky | z | (s << 1);
     }
 }
 

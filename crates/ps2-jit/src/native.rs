@@ -264,6 +264,9 @@ pub struct NativeJit {
     blocks: HashMap<u32, NativeBlockEntry>,
     pub iop_jit: IopNativeJit,
     pub stats: NativeJitStats,
+    pub prof_enabled: bool,
+    pub prof_iop_ns: u64,
+    pub prof_sync_ns: u64,
     max_block_insns: usize,
 }
 
@@ -276,6 +279,9 @@ impl NativeJit {
             blocks: HashMap::with_capacity(1024),
             iop_jit: IopNativeJit::new(2 * 1024 * 1024)?,
             stats: NativeJitStats::default(),
+            prof_enabled: false,
+            prof_iop_ns: 0,
+            prof_sync_ns: 0,
             max_block_insns: 64,
         })
     }
@@ -382,10 +388,20 @@ impl NativeJit {
 
     #[inline]
     fn sync_peripherals(&mut self, machine: &mut Ps2Machine, cycles: u64) {
+        let t0 = self.prof_enabled.then(std::time::Instant::now);
         machine.hw.tick_timers(cycles as u32);
+        let t_iop = self.prof_enabled.then(std::time::Instant::now);
         self.iop_jit.sync_ee_cycles(machine, cycles);
+        if let Some(t) = t_iop {
+            self.prof_iop_ns = self.prof_iop_ns.wrapping_add(t.elapsed().as_nanos() as u64);
+        }
         machine.scheduler.advance(cycles);
         machine.pump_events();
+        if let Some(t) = t0 {
+            self.prof_sync_ns = self
+                .prof_sync_ns
+                .wrapping_add(t.elapsed().as_nanos() as u64);
+        }
     }
 
     fn execute_native_slice(&mut self, machine: &mut Ps2Machine, budget: u32) -> u32 {

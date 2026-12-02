@@ -13,7 +13,22 @@ use crate::swizzle::{
 pub const GS_VRAM_SIZE: usize = 4 * 1024 * 1024;
 
 /// Maximum draw calls retained per frame for live RE inspection and Vulkan GPU batching.
-pub const MAX_CAPTURED_DRAW_CALLS: usize = 16_384;
+pub const MAX_CAPTURED_DRAW_CALLS: usize = 65_536;
+
+/// Deduplication key for mid-frame VRAM texture snapshots before `TRXDIR` overwrites.
+type TexSnapKey = (usize, u8, u8, u32, u32, u32, u64, u64);
+
+/// Contiguous run of recorded textured draw calls sharing one texture descriptor, allowing
+/// `snapshot_overwritten_textures()` to scan O(texture switches) instead of O(draw calls).
+#[derive(Debug, Clone, Copy)]
+struct LiveTexRun {
+    key: TexSnapKey,
+    t_start: usize,
+    t_end: usize,
+    first_dc: u32,
+    last_dc: u32,
+    snapped: bool,
+}
 
 /// Maximum texture dimension supported by PS2 GS (`1024×1024` texels).
 pub const MAX_TEX_DIM: u32 = 1024;
@@ -424,6 +439,13 @@ pub struct DrawCallRecord {
     pub fb_base_bytes: usize,
     pub fb_mask: u32,
     pub vram_gen: u64,
+    /// Per-frame CLUT cache snapshot index (`u16::MAX` if no CLUT cache was loaded).
+    pub clut_id: u16,
+    /// Content hash of the active CLUT cache snapshot (`0` if `clut_id == u16::MAX`).
+    pub clut_hash: u64,
+    /// Per-frame decoded texture snapshot index when VRAM at `tex0.tbp0_bytes` was
+    /// overwritten later in the same frame (`u16::MAX` = read live VRAM at present).
+    pub tex_snap_id: u16,
     pub vertex_count: u8,
     pub vertices: [Vertex; 3],
     pub pixels_written: u32,
@@ -570,6 +592,20 @@ pub struct GsState {
     pub tex_a_aem: bool,
     clut_cache: [[u8; 4]; 256],
     clut_loaded: bool,
+    clut_cbp0: usize,
+    clut_cbp1: usize,
+    clut_snapshots: Vec<[[u8; 4]; 256]>,
+    last_completed_cluts: Vec<[[u8; 4]; 256]>,
+    current_clut_id: Option<(u16, u64)>,
+    clut_dirty: bool,
+    /// 1 bit per 4 KiB VRAM page read by a live (unsnapshotted) textured draw in the active frame.
+    tex_read_pages: [u64; 16],
+    /// Mid-frame decoded RGBA texture snapshots saved right before `TRXDIR` overwrites VRAM.
+    tex_snapshots: Vec<(u64, Vec<u8>)>,
+    last_completed_tex_snaps: Vec<(u64, Vec<u8>)>,
+    tex_snap_pool: Vec<Vec<u8>>,
+    tex_snap_index: Vec<(TexSnapKey, u16)>,
+    live_tex_runs: Vec<LiveTexRun>,
     ctx2: GsContext2,
     zbuf_shadow: Vec<u32>,
 
@@ -601,6 +637,9 @@ pub struct GsState {
     vram_gen: u64,
     pub frame_fb_blits: u32,
     pub last_frame_fb_blits: u32,
+    pub prof_enabled: bool,
+    pub prof_tex_snap_ns: u64,
+    pub prof_tex_snaps: u64,
 }
 
 impl Default for GsState {
@@ -647,6 +686,18 @@ impl GsState {
             tex_a_aem: false,
             clut_cache: [[0, 0, 0, 0x80]; 256],
             clut_loaded: false,
+            clut_cbp0: usize::MAX,
+            clut_cbp1: usize::MAX,
+            clut_snapshots: Vec::new(),
+            last_completed_cluts: Vec::new(),
+            current_clut_id: None,
+            clut_dirty: false,
+            tex_read_pages: [0u64; 16],
+            tex_snapshots: Vec::new(),
+            last_completed_tex_snaps: Vec::new(),
+            tex_snap_pool: Vec::new(),
+            tex_snap_index: Vec::new(),
+            live_tex_runs: Vec::new(),
             ctx2: GsContext2::default(),
             zbuf_shadow: Vec::new(),
             vertex_queue: [Vertex::default(); 3],
@@ -674,6 +725,9 @@ impl GsState {
             vram_gen: 0,
             frame_fb_blits: 0,
             last_frame_fb_blits: 0,
+            prof_enabled: false,
+            prof_tex_snap_ns: 0,
+            prof_tex_snaps: 0,
         }
     }
 
@@ -713,6 +767,18 @@ impl GsState {
         self.tex_a_aem = false;
         self.clut_cache = [[0, 0, 0, 0x80]; 256];
         self.clut_loaded = false;
+        self.clut_cbp0 = usize::MAX;
+        self.clut_cbp1 = usize::MAX;
+        self.clut_snapshots.clear();
+        self.last_completed_cluts.clear();
+        self.current_clut_id = None;
+        self.clut_dirty = false;
+        self.tex_read_pages = [0u64; 16];
+        self.tex_snapshots.clear();
+        self.last_completed_tex_snaps.clear();
+        self.tex_snap_pool.clear();
+        self.tex_snap_index.clear();
+        self.live_tex_runs.clear();
         self.ctx2 = GsContext2::default();
         self.zbuf_shadow.clear();
         self.vertex_len = 0;
@@ -795,6 +861,17 @@ impl GsState {
     /// Decodes a swizzled GS VRAM texture described by `tex0` into `out` (`width * height * 4`,
     /// up to `1024×1024`), reusing `out`'s allocation and pre-decoding the CLUT palette once.
     pub fn decode_texture_rgba_into(&self, tex0: &Tex0State, out: &mut Vec<u8>) {
+        self.decode_texture_rgba_into_with_clut(tex0, None, out);
+    }
+
+    /// Like `decode_texture_rgba_into`, but uses an explicit per-draw CLUT cache snapshot
+    /// when provided so deferred GPU replay matches the exact CLUT active at draw time.
+    pub fn decode_texture_rgba_into_with_clut(
+        &self,
+        tex0: &Tex0State,
+        clut_snapshot: Option<&[[u8; 4]; 256]>,
+        out: &mut Vec<u8>,
+    ) {
         let w = tex0.width.clamp(1, MAX_TEX_DIM) as usize;
         let h = tex0.height.clamp(1, MAX_TEX_DIM) as usize;
         let total = w * h * 4;
@@ -806,17 +883,21 @@ impl GsState {
         let norm_alpha = |a: u8| -> u8 { ((a as u16) << 1).min(255) as u8 };
 
         // Pre-decode paletted CLUT once per texture so multi-texture frames decode each
-        // texture with its own VRAM CLUT (and avoid per-texel CLUT swizzle lookups).
+        // texture with its own VRAM/cached CLUT (and avoid per-texel CLUT swizzle lookups).
         if matches!(tex0.psm, 0x13 | 0x14 | 0x1B | 0x24 | 0x2C) {
             let is_i4 = matches!(tex0.psm, 0x14 | 0x24 | 0x2C);
             let mut palette = [[0u8; 4]; 256];
             let entries = if is_i4 { 16 } else { 256 };
-            let use_cached = tex0.cld == 0 && self.clut_loaded;
             let csa_off = ((tex0.csa as usize) & 0xF) * 16;
+            let cached_pal = clut_snapshot.or(if tex0.cld == 0 && self.clut_loaded {
+                Some(&self.clut_cache)
+            } else {
+                None
+            });
             for (i, slot) in palette.iter_mut().take(entries).enumerate() {
-                let mut rgba = if use_cached {
+                let mut rgba = if let Some(pal) = cached_pal {
                     let c_idx = if is_i4 { (csa_off + i) & 255 } else { i };
-                    self.clut_cache[c_idx]
+                    pal[c_idx]
                 } else {
                     self.decode_clut_vram_entry(tex0, i, is_i4)
                 };
@@ -861,6 +942,15 @@ impl GsState {
 
     /// Computes a fast 64-bit FNV-1a content hash for GPU texture-cache invalidation.
     pub fn texture_content_hash(&self, tex0: &Tex0State) -> u64 {
+        self.texture_content_hash_with_clut(tex0, None)
+    }
+
+    /// Like `texture_content_hash`, hashing an explicit per-draw CLUT snapshot when present.
+    pub fn texture_content_hash_with_clut(
+        &self,
+        tex0: &Tex0State,
+        clut_snapshot: Option<&[[u8; 4]; 256]>,
+    ) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         let mix = |h: &mut u64, v: u64| {
             *h ^= v;
@@ -900,12 +990,17 @@ impl GsState {
         }
         if matches!(tex0.psm, 0x13 | 0x14 | 0x1B | 0x24 | 0x2C) {
             let is_i4 = matches!(tex0.psm, 0x14 | 0x24 | 0x2C);
-            if tex0.cld == 0 && self.clut_loaded {
+            let cached_pal = clut_snapshot.or(if tex0.cld == 0 && self.clut_loaded {
+                Some(&self.clut_cache)
+            } else {
+                None
+            });
+            if let Some(pal) = cached_pal {
                 let csa_off = ((tex0.csa as usize) & 0xF) * 16;
                 let count = if is_i4 { 16 } else { 256 };
                 for i in 0..count {
                     let idx = if is_i4 { (csa_off + i) & 255 } else { i };
-                    mix(&mut h, u32::from_le_bytes(self.clut_cache[idx]) as u64);
+                    mix(&mut h, u32::from_le_bytes(pal[idx]) as u64);
                 }
             } else {
                 let clut_len = if is_i4 { 256 } else { 1024 };
@@ -955,6 +1050,40 @@ impl GsState {
         }
     }
 
+    /// Returns the per-draw CLUT snapshot for `clut_id` matching `presentable_draw_calls()`.
+    #[inline]
+    pub fn presentable_clut(&self, clut_id: u16) -> Option<&[[u8; 4]; 256]> {
+        if clut_id == u16::MAX {
+            return None;
+        }
+        let pool = if !self.last_completed_frame.is_empty() && self.disp_base_bytes.is_some() {
+            &self.last_completed_cluts
+        } else if !self.draw_calls.is_empty() {
+            &self.clut_snapshots
+        } else {
+            &self.last_completed_cluts
+        };
+        pool.get(clut_id as usize)
+    }
+
+    /// Returns the mid-frame RGBA texture snapshot `(content_hash, rgba_bytes)` if `tex_snap_id`
+    /// was preserved before VRAM was overwritten later in the same frame.
+    #[inline]
+    pub fn presentable_tex_snapshot(&self, tex_snap_id: u16) -> Option<(u64, &[u8])> {
+        if tex_snap_id == u16::MAX {
+            return None;
+        }
+        let pool = if !self.last_completed_frame.is_empty() && self.disp_base_bytes.is_some() {
+            &self.last_completed_tex_snaps
+        } else if !self.draw_calls.is_empty() {
+            &self.tex_snapshots
+        } else {
+            &self.last_completed_tex_snaps
+        };
+        pool.get(tex_snap_id as usize)
+            .map(|(h, buf)| (*h, buf.as_slice()))
+    }
+
     /// Signals an HBlank scanline boundary (sets `CSR.HSINT`, bit 2).
     pub fn begin_hblank(&mut self) {
         self.priv_regs.csr |= 1 << 2; // HSINT
@@ -969,6 +1098,20 @@ impl GsState {
         if !self.draw_calls.is_empty() {
             std::mem::swap(&mut self.last_completed_frame, &mut self.draw_calls);
             self.draw_calls.clear();
+            std::mem::swap(&mut self.last_completed_cluts, &mut self.clut_snapshots);
+            self.clut_snapshots.clear();
+            self.current_clut_id = None;
+            self.clut_dirty = self.clut_loaded;
+            std::mem::swap(&mut self.last_completed_tex_snaps, &mut self.tex_snapshots);
+            for (_, mut buf) in self.tex_snapshots.drain(..) {
+                buf.clear();
+                if self.tex_snap_pool.len() < 256 {
+                    self.tex_snap_pool.push(buf);
+                }
+            }
+            self.tex_snap_index.clear();
+            self.live_tex_runs.clear();
+            self.tex_read_pages = [0u64; 16];
             self.last_frame_fb_blits = self.frame_fb_blits;
             self.frame_fb_blits = 0;
         }
@@ -978,6 +1121,16 @@ impl GsState {
     pub fn clear_frame_capture(&mut self) {
         self.draw_calls.clear();
         self.last_completed_frame.clear();
+        self.clut_snapshots.clear();
+        self.last_completed_cluts.clear();
+        self.current_clut_id = None;
+        self.clut_dirty = self.clut_loaded;
+        self.tex_snapshots.clear();
+        self.last_completed_tex_snaps.clear();
+        self.tex_snap_pool.clear();
+        self.tex_snap_index.clear();
+        self.live_tex_runs.clear();
+        self.tex_read_pages = [0u64; 16];
         self.frame_fb_blits = 0;
         self.last_frame_fb_blits = 0;
     }
@@ -1417,6 +1570,7 @@ impl GsState {
                 self.trx_cur_y = 0;
                 self.trx_rgb24_len = 0;
                 if xdir == 2 && self.trx_w > 0 && self.trx_h > 0 {
+                    self.snapshot_overwritten_textures();
                     self.exec_local_to_local_blit();
                     self.vram_gen = self.vram_gen.wrapping_add(1);
                     if self.dst_base_bytes == self.fb_base_bytes
@@ -1428,6 +1582,7 @@ impl GsState {
                 } else {
                     self.trx_active = xdir == 0 && self.trx_w > 0 && self.trx_h > 0;
                     if self.trx_active {
+                        self.snapshot_overwritten_textures();
                         self.vram_gen = self.vram_gen.wrapping_add(1);
                         if self.dst_base_bytes == self.fb_base_bytes
                             || self.disp_base_bytes == Some(self.dst_base_bytes)
@@ -1450,6 +1605,122 @@ impl GsState {
                     (self.priv_regs.siglblid & 0xFFFF_FFFF) | ((next as u64) << 32);
             }
             _ => {}
+        }
+    }
+
+    #[inline]
+    fn tex_vram_range(tex0: &Tex0State) -> (usize, usize) {
+        let w = tex0.width.clamp(1, MAX_TEX_DIM) as usize;
+        let h = tex0.height.clamp(1, MAX_TEX_DIM) as usize;
+        let stride_w = tex0.tbw_px.max(w as u32) as usize;
+        let span = match tex0.psm {
+            0x02 | 0x0A => stride_w * h * 2,
+            0x13 => stride_w * h,
+            0x14 => (stride_w / 2).max(1) * h,
+            _ => stride_w * h * 4,
+        }
+        .max(256);
+        let start = tex0.tbp0_bytes.min(GS_VRAM_SIZE - 1);
+        let end = (start + span).min(GS_VRAM_SIZE);
+        (start, end)
+    }
+
+    #[inline]
+    fn mark_tex_pages(&mut self, start: usize, end: usize) {
+        if end <= start {
+            return;
+        }
+        let first = start >> 12;
+        let last = ((end - 1) >> 12).min(1023);
+        for page in first..=last {
+            self.tex_read_pages[page >> 6] |= 1u64 << (page & 63);
+        }
+    }
+
+    #[inline]
+    fn has_tex_pages(&self, start: usize, end: usize) -> bool {
+        if end <= start {
+            return false;
+        }
+        let first = start >> 12;
+        let last = ((end - 1) >> 12).min(1023);
+        for page in first..=last {
+            if (self.tex_read_pages[page >> 6] & (1u64 << (page & 63))) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Before a mid-frame `TRXDIR` transfer overwrites GS VRAM, snapshots any earlier
+    /// textured draw calls in the active frame whose texture data overlaps the destination.
+    fn snapshot_overwritten_textures(&mut self) {
+        let dst_h = (self.trx_dst_y + self.trx_h).max(1) as usize;
+        let dst_stride = self.dst_stride_px.max(self.trx_dst_x + self.trx_w).max(64) as usize;
+        let dst_span = match self.dst_psm {
+            0x02 | 0x0A => dst_stride * dst_h * 2,
+            0x13 => dst_stride * dst_h,
+            0x14 => (dst_stride / 2).max(1) * dst_h,
+            _ => dst_stride * dst_h * 4,
+        }
+        .max(256);
+        let dst_start = self.dst_base_bytes.min(GS_VRAM_SIZE - 1);
+        let dst_end = (dst_start + dst_span).min(GS_VRAM_SIZE);
+        if !self.has_tex_pages(dst_start, dst_end) {
+            return;
+        }
+        let t0 = self.prof_enabled.then(std::time::Instant::now);
+
+        // Snapshot each overlapping live texture run (O(texture switches) instead of O(draw calls)).
+        for run_idx in 0..self.live_tex_runs.len() {
+            let run = self.live_tex_runs[run_idx];
+            if run.snapped || run.t_end <= dst_start || run.t_start >= dst_end {
+                continue;
+            }
+            let first_dc = run.first_dc as usize;
+            let last_dc = run.last_dc as usize;
+            let dc = self.draw_calls[first_dc];
+            let snap_id = if let Some(&(_, existing)) =
+                self.tex_snap_index.iter().find(|(k, _)| *k == run.key)
+            {
+                existing
+            } else if self.tex_snapshots.len() < 256 {
+                let clut = if dc.clut_id != u16::MAX {
+                    self.clut_snapshots.get(dc.clut_id as usize)
+                } else {
+                    None
+                };
+                let hash = self.texture_content_hash_with_clut(&dc.tex0, clut);
+                let mut rgba = self.tex_snap_pool.pop().unwrap_or_default();
+                self.decode_texture_rgba_into_with_clut(&dc.tex0, clut, &mut rgba);
+                let id = self.tex_snapshots.len() as u16;
+                self.tex_snapshots.push((hash, rgba));
+                self.tex_snap_index.push((run.key, id));
+                id
+            } else {
+                u16::MAX
+            };
+            self.live_tex_runs[run_idx].snapped = true;
+            if snap_id != u16::MAX {
+                for slot in &mut self.draw_calls[first_dc..=last_dc] {
+                    if slot.textured && slot.tex_snap_id == u16::MAX {
+                        slot.tex_snap_id = snap_id;
+                    }
+                }
+            }
+        }
+
+        // Clear the overwritten pages from `tex_read_pages`; future draws re-mark them.
+        let first = dst_start >> 12;
+        let last = ((dst_end - 1) >> 12).min(1023);
+        for page in first..=last {
+            self.tex_read_pages[page >> 6] &= !(1u64 << (page & 63));
+        }
+        if let Some(t) = t0 {
+            self.prof_tex_snap_ns = self
+                .prof_tex_snap_ns
+                .wrapping_add(t.elapsed().as_nanos() as u64);
+            self.prof_tex_snaps += 1;
         }
     }
 
@@ -1505,7 +1776,35 @@ impl GsState {
     }
 
     fn maybe_load_clut(&mut self, tex0: Tex0State) {
-        if tex0.cld == 0 || !matches!(tex0.psm, 0x13 | 0x14 | 0x1B | 0x24 | 0x2C) {
+        if !matches!(tex0.psm, 0x13 | 0x14 | 0x1B | 0x24 | 0x2C) {
+            return;
+        }
+        let should_load = match tex0.cld {
+            0 => false,
+            1 => true,
+            2 => {
+                self.clut_cbp0 = tex0.cbp_bytes;
+                true
+            }
+            3 => {
+                self.clut_cbp1 = tex0.cbp_bytes;
+                true
+            }
+            4 => {
+                if tex0.cbp_bytes != self.clut_cbp0 {
+                    self.clut_cbp0 = tex0.cbp_bytes;
+                    true
+                } else {
+                    false
+                }
+            }
+            5 if tex0.cbp_bytes != self.clut_cbp1 => {
+                self.clut_cbp1 = tex0.cbp_bytes;
+                true
+            }
+            _ => false,
+        };
+        if !should_load {
             return;
         }
         let is_i4 = matches!(tex0.psm, 0x14 | 0x24 | 0x2C);
@@ -1520,6 +1819,31 @@ impl GsState {
             }
         }
         self.clut_loaded = true;
+        self.clut_dirty = true;
+    }
+
+    fn snapshot_active_clut(&mut self) -> (u16, u64) {
+        if !self.clut_loaded {
+            return (u16::MAX, 0);
+        }
+        if !self.clut_dirty
+            && let Some(pair) = self.current_clut_id
+        {
+            return pair;
+        }
+        if self.clut_snapshots.len() >= (u16::MAX as usize) {
+            return self.current_clut_id.unwrap_or((u16::MAX, 0));
+        }
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for entry in &self.clut_cache {
+            h ^= u32::from_le_bytes(*entry) as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let id = self.clut_snapshots.len() as u16;
+        self.clut_snapshots.push(self.clut_cache);
+        self.current_clut_id = Some((id, h));
+        self.clut_dirty = false;
+        (id, h)
     }
 
     #[inline]
@@ -2093,13 +2417,51 @@ impl GsState {
             let textured = ((attrs >> 4) & 1) != 0;
             let alpha_blend = ((attrs >> 6) & 1) != 0;
             let (fb_base_bytes, _, fb_mask) = self.active_fb();
+            let tex0 = self.active_tex0();
+            let (clut_id, clut_hash) =
+                if textured && matches!(tex0.psm, 0x13 | 0x14 | 0x1B | 0x24 | 0x2C) {
+                    self.snapshot_active_clut()
+                } else {
+                    (u16::MAX, 0)
+                };
+            let dc_idx = self.draw_calls.len() as u32;
+            if textured && !matches!(tex0.psm, 0x30 | 0x31 | 0x32 | 0x3A) {
+                let (t_start, t_end) = Self::tex_vram_range(&tex0);
+                self.mark_tex_pages(t_start, t_end);
+                let key: TexSnapKey = (
+                    tex0.tbp0_bytes,
+                    tex0.psm,
+                    tex0.csa,
+                    tex0.tbw_px,
+                    tex0.width,
+                    tex0.height,
+                    clut_hash,
+                    self.vram_gen,
+                );
+                if let Some(last) = self.live_tex_runs.last_mut()
+                    && !last.snapped
+                    && last.key == key
+                    && last.last_dc + 1 == dc_idx
+                {
+                    last.last_dc = dc_idx;
+                } else {
+                    self.live_tex_runs.push(LiveTexRun {
+                        key,
+                        t_start,
+                        t_end,
+                        first_dc: dc_idx,
+                        last_dc: dc_idx,
+                        snapped: false,
+                    });
+                }
+            }
             self.draw_calls.push(DrawCallRecord {
                 index: self.stats.draw_calls,
                 prim,
                 gouraud,
                 textured,
                 alpha_blend,
-                tex0: self.active_tex0(),
+                tex0,
                 tex1: self.active_tex1(),
                 clamp_1: self.active_clamp(),
                 alpha_1: self.active_alpha(),
@@ -2109,6 +2471,9 @@ impl GsState {
                 fb_base_bytes,
                 fb_mask,
                 vram_gen: self.vram_gen,
+                clut_id,
+                clut_hash,
+                tex_snap_id: u16::MAX,
                 vertex_count,
                 vertices,
                 pixels_written,

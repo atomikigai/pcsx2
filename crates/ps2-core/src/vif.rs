@@ -48,7 +48,10 @@ enum VifTransfer {
 #[derive(Debug, Clone)]
 pub struct VifUnit {
     pub stat: u32,
+    pub fbrst: u32,
+    pub err: u32,
     pub mark: u32,
+    pub last_code: u32,
     pub cycle: u32,
     pub mode: u32,
     pub base: u16,
@@ -64,6 +67,8 @@ pub struct VifUnit {
     pub packets_processed: u64,
     pub mscal_launches: u64,
     pub unpack_qwords: u64,
+    pub irq_pending: bool,
+    pending_irq_on_idle: bool,
     transfer: VifTransfer,
 }
 
@@ -77,7 +82,10 @@ impl VifUnit {
     pub fn new() -> Self {
         Self {
             stat: 0,
+            fbrst: 0,
+            err: 0,
             mark: 0,
+            last_code: 0,
             cycle: 0x0101,
             mode: 0,
             base: 0,
@@ -91,12 +99,84 @@ impl VifUnit {
             packets_processed: 0,
             mscal_launches: 0,
             unpack_qwords: 0,
+            irq_pending: false,
+            pending_irq_on_idle: false,
             transfer: VifTransfer::Idle,
         }
     }
 
     pub fn reset(&mut self) {
         *self = Self::new();
+    }
+
+    /// Consumes and returns any pending VIF interrupt triggered by a `VIFcode` with bit 31 (`i=1`).
+    #[inline]
+    pub fn take_irq(&mut self) -> bool {
+        let pending = self.irq_pending;
+        self.irq_pending = false;
+        pending
+    }
+
+    /// Reads a 32-bit VIF0/VIF1 MMIO register (`offset` relative to `0x1000_3800` or `0x1000_3C00`).
+    pub fn read32(&self, offset: usize) -> u32 {
+        match offset & 0x1F0 {
+            0x000 => self.stat,
+            0x020 => self.err,
+            0x030 => self.mark,
+            0x040 => self.cycle,
+            0x050 => self.mode,
+            0x070 => self.mask,
+            0x080 => self.last_code,
+            0x090 | 0x0D0 => self.itop as u32,
+            0x0A0 => self.base as u32,
+            0x0B0 => self.offset as u32,
+            0x0C0 => self.tops as u32,
+            0x0E0 => self.top as u32,
+            0x100 => self.row[0],
+            0x110 => self.row[1],
+            0x120 => self.row[2],
+            0x130 => self.row[3],
+            0x140 => self.col[0],
+            0x150 => self.col[1],
+            0x160 => self.col[2],
+            0x170 => self.col[3],
+            _ => 0,
+        }
+    }
+
+    /// Writes a 32-bit VIF0/VIF1 MMIO register (`offset` relative to `0x1000_3800` or `0x1000_3C00`).
+    pub fn write32(&mut self, offset: usize, val: u32) {
+        match offset & 0x1F0 {
+            0x010 => {
+                // FBRST: bit 0 = RST, bit 1 = FBK, bit 2 = STP, bit 3 = STC (clear INT/MRK/stall)
+                self.fbrst = val;
+                if (val & 1) != 0 {
+                    self.stat = 0;
+                    self.transfer = VifTransfer::Idle;
+                    self.irq_pending = false;
+                    self.pending_irq_on_idle = false;
+                }
+                if (val & 8) != 0 {
+                    self.stat &= !((1 << 6) | (1 << 11) | (1 << 12) | (1 << 13));
+                }
+            }
+            0x020 => self.err = val,
+            0x030 => {
+                self.mark = val & 0xFFFF;
+                self.stat &= !(1 << 6); // Clear MRK flag
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn finish_transfer(&mut self) {
+        self.transfer = VifTransfer::Idle;
+        if self.pending_irq_on_idle {
+            self.pending_irq_on_idle = false;
+            self.stat |= 1 << 11; // INT
+            self.irq_pending = true;
+        }
     }
 
     /// Feeds one 128-bit qword (4 × 32-bit VIF words) from EE DMAC into the VIF unit.
@@ -116,35 +196,30 @@ impl VifUnit {
                 dest_byte,
                 words_remaining,
             } => {
-                let code = vu.code_mem_mut();
-                let mask = code.len() - 1;
-                let off = *dest_byte & mask;
-                if off + 4 <= code.len() {
-                    code[off..off + 4].copy_from_slice(&word.to_le_bytes());
-                }
+                vu.write_code_word(*dest_byte, word);
                 *dest_byte = dest_byte.wrapping_add(4);
                 *words_remaining = words_remaining.saturating_sub(1);
                 if *words_remaining == 0 {
-                    self.transfer = VifTransfer::Idle;
+                    self.finish_transfer();
                 }
             }
             VifTransfer::StRow { idx } => {
                 self.row[*idx] = word;
                 *idx += 1;
                 if *idx >= 4 {
-                    self.transfer = VifTransfer::Idle;
+                    self.finish_transfer();
                 }
             }
             VifTransfer::StCol { idx } => {
                 self.col[*idx] = word;
                 *idx += 1;
                 if *idx >= 4 {
-                    self.transfer = VifTransfer::Idle;
+                    self.finish_transfer();
                 }
             }
             VifTransfer::StMask => {
                 self.mask = word;
-                self.transfer = VifTransfer::Idle;
+                self.finish_transfer();
             }
             VifTransfer::Direct {
                 qwords_remaining,
@@ -164,7 +239,7 @@ impl VifUnit {
                     *word_idx = 0;
                     *qwords_remaining = qwords_remaining.saturating_sub(1);
                     if *qwords_remaining == 0 {
-                        self.transfer = VifTransfer::Idle;
+                        self.finish_transfer();
                     }
                 }
             }
@@ -259,7 +334,7 @@ impl VifUnit {
             *byte_len = 0;
             *qwords_remaining = qwords_remaining.saturating_sub(1);
             if *qwords_remaining == 0 {
-                self.transfer = VifTransfer::Idle;
+                self.finish_transfer();
                 break;
             }
         }
@@ -282,9 +357,11 @@ impl VifUnit {
     }
 
     fn decode_vifcode(&mut self, word: u32, vu: &mut VuUnit, gs: Option<&mut GsState>) {
+        let irq_bit = (word & 0x8000_0000) != 0;
         let cmd = ((word >> 24) & 0x7F) as u8;
         let num = ((word >> 16) & 0xFF) as usize;
         let imm = (word & 0xFFFF) as u16;
+        self.last_code = word;
         self.packets_processed += 1;
 
         match cmd {
@@ -297,7 +374,10 @@ impl VifUnit {
             }
             0x04 => self.itop = imm & 0x3FF,
             0x05 => self.mode = (imm & 3) as u32,
-            0x07 => self.mark = imm as u32,
+            0x07 => {
+                self.mark = imm as u32;
+                self.stat |= 1 << 6; // MRK
+            }
             0x10 | 0x11 | 0x13 => {} // FLUSHE / FLUSH / FLUSHA
             0x14 | 0x15 => self.launch_vu(imm, vu, gs), // MSCAL / MSCALF
             0x17 => {
@@ -363,6 +443,15 @@ impl VifUnit {
                 };
             }
             _ => {}
+        }
+
+        if irq_bit {
+            if matches!(self.transfer, VifTransfer::Idle) {
+                self.stat |= 1 << 11; // INT
+                self.irq_pending = true;
+            } else {
+                self.pending_irq_on_idle = true;
+            }
         }
     }
 }

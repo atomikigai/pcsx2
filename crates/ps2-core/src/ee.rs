@@ -613,7 +613,7 @@ impl EeCpu {
             0x1A => {
                 let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
                 let shift = (7 - (addr & 7)) * 8;
-                let mem_v = self.bus_read64(addr & !7, mem, dmac, hw, gs);
+                let mem_v = self.bus_read64(addr & !7, mem, dmac, hw, gs, vif0, vif1);
                 let reg_v = self.gpr_u64(rt);
                 let mask = if shift == 0 {
                     0
@@ -625,7 +625,7 @@ impl EeCpu {
             0x1B => {
                 let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
                 let shift = (addr & 7) * 8;
-                let mem_v = self.bus_read64(addr & !7, mem, dmac, hw, gs);
+                let mem_v = self.bus_read64(addr & !7, mem, dmac, hw, gs, vif0, vif1);
                 let reg_v = self.gpr_u64(rt);
                 let mask = if shift == 0 {
                     0
@@ -665,7 +665,7 @@ impl EeCpu {
             0x22 => {
                 let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
                 let shift = (3 - (addr & 3)) * 8;
-                let mem_v = self.bus_read32(addr & !3, mem, dmac, hw, gs);
+                let mem_v = self.bus_read32(addr & !3, mem, dmac, hw, gs, vif0, vif1);
                 let reg_v = self.gpr_u32(rt);
                 let mask = if shift == 0 {
                     0
@@ -676,7 +676,7 @@ impl EeCpu {
             }
             0x23 => {
                 let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
-                let v = self.bus_read32(addr, mem, dmac, hw, gs) as i32;
+                let v = self.bus_read32(addr, mem, dmac, hw, gs, vif0, vif1) as i32;
                 self.set_gpr_i32(rt, v);
             }
             0x24 => {
@@ -693,7 +693,7 @@ impl EeCpu {
             0x26 => {
                 let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
                 let shift = (addr & 3) * 8;
-                let mem_v = self.bus_read32(addr & !3, mem, dmac, hw, gs);
+                let mem_v = self.bus_read32(addr & !3, mem, dmac, hw, gs, vif0, vif1);
                 let reg_v = self.gpr_u32(rt);
                 let mask = if shift == 0 {
                     0
@@ -704,7 +704,7 @@ impl EeCpu {
             }
             0x27 => {
                 let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
-                let v = self.bus_read32(addr, mem, dmac, hw, gs) as u64;
+                let v = self.bus_read32(addr, mem, dmac, hw, gs, vif0, vif1) as u64;
                 self.set_gpr_u64(rt, v);
             }
             // Stores
@@ -721,7 +721,7 @@ impl EeCpu {
                 let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
                 let aligned = addr & !3;
                 let shift = (3 - (addr & 3)) * 8;
-                let mem_v = self.bus_read32(aligned, mem, dmac, hw, gs);
+                let mem_v = self.bus_read32(aligned, mem, dmac, hw, gs, vif0, vif1);
                 let reg_v = self.gpr_u32(rt);
                 let mask = if shift == 0 {
                     0
@@ -761,7 +761,7 @@ impl EeCpu {
                 let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
                 let aligned = addr & !7;
                 let shift = (7 - (addr & 7)) * 8;
-                let mem_v = self.bus_read64(aligned, mem, dmac, hw, gs);
+                let mem_v = self.bus_read64(aligned, mem, dmac, hw, gs, vif0, vif1);
                 let reg_v = self.gpr_u64(rt);
                 let mask = if shift == 0 {
                     0
@@ -785,7 +785,7 @@ impl EeCpu {
                 let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
                 let aligned = addr & !7;
                 let shift = (addr & 7) * 8;
-                let mem_v = self.bus_read64(aligned, mem, dmac, hw, gs);
+                let mem_v = self.bus_read64(aligned, mem, dmac, hw, gs, vif0, vif1);
                 let reg_v = self.gpr_u64(rt);
                 let mask = if shift == 0 {
                     0
@@ -810,7 +810,7 @@ impl EeCpu {
                 let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
                 let aligned = addr & !3;
                 let shift = (addr & 3) * 8;
-                let mem_v = self.bus_read32(aligned, mem, dmac, hw, gs);
+                let mem_v = self.bus_read32(aligned, mem, dmac, hw, gs, vif0, vif1);
                 let reg_v = self.gpr_u32(rt);
                 let mask = if shift == 0 {
                     0
@@ -841,7 +841,7 @@ impl EeCpu {
             // LWC1 / SWC1
             0x31 => {
                 let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
-                self.fpr[rt] = f32::from_bits(self.bus_read32(addr, mem, dmac, hw, gs));
+                self.fpr[rt] = f32::from_bits(self.bus_read32(addr, mem, dmac, hw, gs, vif0, vif1));
             }
             // LQC2 / SQC2 (128-bit VU0 vector load/store)
             0x36 => {
@@ -872,7 +872,7 @@ impl EeCpu {
             // LD / SD
             0x37 => {
                 let addr = self.gpr_u32(rs).wrapping_add(simm16 as i32 as u32);
-                let v = self.bus_read64(addr, mem, dmac, hw, gs);
+                let v = self.bus_read64(addr, mem, dmac, hw, gs, vif0, vif1);
                 self.set_gpr_u64(rt, v);
             }
             0x3F => {
@@ -1692,6 +1692,7 @@ impl EeCpu {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn bus_read32(
         &mut self,
         addr: u32,
@@ -1699,12 +1700,18 @@ impl EeCpu {
         dmac: &Dmac,
         hw: &mut EeHw,
         gs: &GsState,
+        vif0: &VifUnit,
+        vif1: &VifUnit,
     ) -> u32 {
         let resolved = self.translate_vaddr(addr, false);
         match resolved.region {
             MemRegion::EeIo => {
                 if (0x8000..=0xE070).contains(&resolved.offset) {
                     dmac.read32(resolved.offset)
+                } else if (0x3800..0x3A00).contains(&resolved.offset) {
+                    vif0.read32(resolved.offset - 0x3800)
+                } else if (0x3C00..0x3E00).contains(&resolved.offset) {
+                    vif1.read32(resolved.offset - 0x3C00)
                 } else {
                     hw.read32(resolved.offset)
                 }
@@ -1721,6 +1728,7 @@ impl EeCpu {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn bus_read64(
         &mut self,
         addr: u32,
@@ -1728,14 +1736,17 @@ impl EeCpu {
         dmac: &Dmac,
         hw: &mut EeHw,
         gs: &GsState,
+        vif0: &VifUnit,
+        vif1: &VifUnit,
     ) -> u64 {
         let resolved = self.translate_vaddr(addr, false);
         match resolved.region {
             MemRegion::GsPriv => gs.read_priv(resolved.offset as u32),
             MemRegion::EeIo => {
-                let lo = self.bus_read32(addr, mem, dmac, hw, gs) as u64;
+                let lo = self.bus_read32(addr, mem, dmac, hw, gs, vif0, vif1) as u64;
                 if matches!(resolved.offset, 0x2000 | 0x2030) {
-                    let hi = self.bus_read32(addr.wrapping_add(4), mem, dmac, hw, gs) as u64;
+                    let hi =
+                        self.bus_read32(addr.wrapping_add(4), mem, dmac, hw, gs, vif0, vif1) as u64;
                     lo | (hi << 32)
                 } else {
                     lo
@@ -1820,6 +1831,16 @@ impl EeCpu {
                     if !hw.ipu.out_qwords.is_empty() {
                         dmac.pump_from_ipu_dma(mem, Some(&mut hw.ipu));
                     }
+                    if vif0.take_irq() {
+                        hw.intc.raise(crate::hw::Intc::IRQ_VIF0);
+                    }
+                    if vif1.take_irq() {
+                        hw.intc.raise(crate::hw::Intc::IRQ_VIF1);
+                    }
+                } else if (0x3800..0x3A00).contains(&resolved.offset) {
+                    vif0.write32(resolved.offset - 0x3800, val);
+                } else if (0x3C00..0x3E00).contains(&resolved.offset) {
+                    vif1.write32(resolved.offset - 0x3C00, val);
                 } else if resolved.offset == 0x2000 {
                     hw.ipu
                         .exec_cmd_with_refill(val, &mut |dev| dmac.pull_one_to_ipu_qword(mem, dev));
@@ -1880,10 +1901,16 @@ impl EeCpu {
         if resolved.region == MemRegion::EeIo {
             if (0x4000..0x5000).contains(&resolved.offset) {
                 vif0.push_qword(val, vu0, None);
+                if vif0.take_irq() {
+                    hw.intc.raise(crate::hw::Intc::IRQ_VIF0);
+                }
                 return;
             }
             if (0x5000..0x6000).contains(&resolved.offset) {
                 vif1.push_qword(val, vu1, Some(gs));
+                if vif1.take_irq() {
+                    hw.intc.raise(crate::hw::Intc::IRQ_VIF1);
+                }
                 return;
             }
             if (0x6000..0x7000).contains(&resolved.offset) {

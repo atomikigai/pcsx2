@@ -25,9 +25,9 @@ static VK_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 const VERT_SPV: &[u8] = include_bytes!("../shaders/gs_prim.vert.spv");
 const FRAG_SPV: &[u8] = include_bytes!("../shaders/gs_prim.frag.spv");
-const MAX_GPU_VERTICES: usize = 131_072;
+const MAX_GPU_VERTICES: usize = 262_144;
 /// Maximum simultaneous GPU texture slots (slot 0 = default/manual; slots 1..128 = LRU VRAM cache).
-const MAX_TEX_SLOTS: usize = 128;
+const MAX_TEX_SLOTS: usize = 512;
 /// 8 hardware sampler combinations: `(NEAREST|LINEAR) × (CLAMP_U|REPEAT_U) × (CLAMP_V|REPEAT_V)`.
 const SAMPLER_VARIANTS: usize = 8;
 /// 12 hardware pipelines: `(DepthRW|DepthRO|NoDepth) × (Opaque|Alpha|Additive|ReverseSubtract)`.
@@ -35,7 +35,7 @@ const PIPELINE_VARIANTS: usize = 12;
 /// Persistently mapped texture upload staging ring buffer (8 MiB = 2× 1024×1024 or 32× 256×256 per submit).
 const TEX_STAGING_BYTES: usize = 8 * 1024 * 1024;
 
-type FrameTexKey = (usize, usize, u8, u8, u8, u8, u32, u32, u32, u64);
+type FrameTexKey = (usize, usize, u8, u8, u8, u8, u32, u32, u32, u64, u64);
 
 struct TexSlotImage {
     width: u32,
@@ -1183,16 +1183,70 @@ impl VulkanGsRenderer {
             None
         };
 
+        // When `skip_main_fb_sw_raster` is active, the primary swap buffers live only in the GPU
+        // VkImage (never rasterized back into CPU `gs.vram`), so any post-process Sprite that
+        // samples `fb` (or a chained bloom/blur RT populated from `fb`) would composite stale
+        // VRAM (e.g. a prior FMV) over the live 3D scene. Skip those stale-RTT feedback sprites
+        // while keeping true 3D offscreen RTs (e.g. reflections) and all UI/HUD textures intact.
+        let mut stale_rtt_ranges: [(usize, usize); 16] = [(usize::MAX, 0); 16];
+        let mut stale_rtt_len = 0usize;
+        if gs.skip_main_fb_sw_raster
+            && let Some(fb) = target_fb
+        {
+            let main_fb_bytes = ((gs.fb_width as usize) * (gs.fb_height as usize) * 4).max(0x10000);
+            stale_rtt_ranges[0] = (fb, fb.saturating_add(main_fb_bytes));
+            stale_rtt_len = 1;
+            if let Some(d) = gs.disp_base_bytes
+                && d != fb
+            {
+                stale_rtt_ranges[stale_rtt_len] = (d, d.saturating_add(main_fb_bytes));
+                stale_rtt_len += 1;
+            }
+            for _ in 0..4 {
+                let before = stale_rtt_len;
+                for dc in raw_calls {
+                    if dc.textured
+                        && dc.fb_base_bytes != fb
+                        && stale_rtt_len < stale_rtt_ranges.len()
+                        && stale_rtt_ranges[..stale_rtt_len]
+                            .iter()
+                            .any(|&(lo, hi)| dc.tex0.tbp0_bytes >= lo && dc.tex0.tbp0_bytes < hi)
+                        && !stale_rtt_ranges[..stale_rtt_len]
+                            .iter()
+                            .any(|&(lo, _)| lo == dc.fb_base_bytes)
+                    {
+                        stale_rtt_ranges[stale_rtt_len] =
+                            (dc.fb_base_bytes, dc.fb_base_bytes.saturating_add(0x4000));
+                        stale_rtt_len += 1;
+                    }
+                }
+                if stale_rtt_len == before {
+                    break;
+                }
+            }
+        }
+
         let mut filtered = std::mem::take(&mut self.filtered_calls_scratch);
         filtered.clear();
         match target_fb {
             Some(fb) => {
-                filtered.extend(
-                    raw_calls
-                        .iter()
-                        .copied()
-                        .filter(|dc| dc.fb_base_bytes == fb),
-                );
+                filtered.extend(raw_calls.iter().copied().filter(|dc| {
+                    if dc.fb_base_bytes != fb {
+                        return false;
+                    }
+                    if stale_rtt_len > 0
+                        && dc.textured
+                        && dc.prim == PrimKind::Sprite
+                        && (matches!(dc.tex0.psm, 0x30 | 0x31 | 0x32 | 0x3A)
+                            || (dc.tex_snap_id == u16::MAX
+                                && stale_rtt_ranges[..stale_rtt_len].iter().any(|&(lo, hi)| {
+                                    dc.tex0.tbp0_bytes >= lo && dc.tex0.tbp0_bytes < hi
+                                })))
+                    {
+                        return false;
+                    }
+                    true
+                }));
             }
             None => {
                 filtered.extend_from_slice(raw_calls);
@@ -1206,7 +1260,7 @@ impl VulkanGsRenderer {
         pending.clear();
         // Keep `frame_tex_map` across frames (its key includes `dc.vram_gen`), skipping
         // redundant VRAM hashing when VRAM hasn't been written since the previous frame!
-        if self.frame_tex_map.len() > 256 {
+        if self.frame_tex_map.len() > 1024 {
             self.frame_tex_map.clear();
         }
 
@@ -1218,6 +1272,8 @@ impl VulkanGsRenderer {
             if !dc.textured {
                 continue;
             }
+            let tex_snap = gs.presentable_tex_snapshot(dc.tex_snap_id);
+            let snap_key_hash = tex_snap.map_or(dc.clut_hash, |(h, _)| h ^ 0x9E37_79B9_7F4A_7C15);
             let key: FrameTexKey = (
                 dc.tex0.tbp0_bytes,
                 dc.tex0.cbp_bytes,
@@ -1229,6 +1285,7 @@ impl VulkanGsRenderer {
                 dc.tex0.width,
                 dc.tex0.height,
                 dc.vram_gen,
+                snap_key_hash,
             );
             if let Some(&slot_idx) = self.frame_tex_map.get(&key) {
                 if !frame_seen_slots[slot_idx] {
@@ -1244,7 +1301,12 @@ impl VulkanGsRenderer {
             }
 
             unique_tex_count += 1;
-            let hash = gs.texture_content_hash(&dc.tex0);
+            let clut_snap = gs.presentable_clut(dc.clut_id);
+            let hash = if let Some((snap_hash, _)) = tex_snap {
+                snap_hash
+            } else {
+                gs.texture_content_hash_with_clut(&dc.tex0, clut_snap)
+            };
             if let Some(&slot_idx) = self.tex_hash_map.get(&hash) {
                 self.tex_slots[slot_idx].last_used_frame = frame_id;
                 frame_seen_slots[slot_idx] = true;
@@ -1284,17 +1346,28 @@ impl VulkanGsRenderer {
                 return Err(e);
             }
 
-            let mut decode_buf = std::mem::take(&mut self.tex_decode_scratch);
-            gs.decode_texture_rgba_into(&dc.tex0, &mut decode_buf);
-            // SAFETY: `buf_offset + byte_len <= TEX_STAGING_BYTES` and GPU is idle.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    decode_buf.as_ptr(),
-                    self.tex_staging_mapped.add(buf_offset),
-                    byte_len.min(decode_buf.len()),
-                );
+            if let Some((_, snap_rgba)) = tex_snap {
+                // SAFETY: `buf_offset + byte_len <= TEX_STAGING_BYTES` and GPU is idle.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        snap_rgba.as_ptr(),
+                        self.tex_staging_mapped.add(buf_offset),
+                        byte_len.min(snap_rgba.len()),
+                    );
+                }
+            } else {
+                let mut decode_buf = std::mem::take(&mut self.tex_decode_scratch);
+                gs.decode_texture_rgba_into_with_clut(&dc.tex0, clut_snap, &mut decode_buf);
+                // SAFETY: `buf_offset + byte_len <= TEX_STAGING_BYTES` and GPU is idle.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        decode_buf.as_ptr(),
+                        self.tex_staging_mapped.add(buf_offset),
+                        byte_len.min(decode_buf.len()),
+                    );
+                }
+                self.tex_decode_scratch = decode_buf;
             }
-            self.tex_decode_scratch = decode_buf;
 
             pending.push(PendingTexUpload {
                 slot_idx,
@@ -1548,38 +1621,41 @@ impl VulkanGsRenderer {
                     push_tri(&mut vert_count, g_tl, g_br, g_bl);
                 }
                 PrimKind::Triangle | PrimKind::TriStrip | PrimKind::TriFan => {
-                    let flat_color = if dc.gouraud {
-                        None
-                    } else {
-                        Some(dc.vertices[2].rgba)
-                    };
-                    push_tri(
-                        &mut vert_count,
-                        to_gpu_vert(
-                            dc.vertices[0],
-                            flat_color,
-                            map_z(dc.vertices[0].z),
-                            tex_mode,
-                            dc.alpha_blend,
-                            fix_alpha_opt,
-                        ),
-                        to_gpu_vert(
-                            dc.vertices[1],
-                            flat_color,
-                            map_z(dc.vertices[1].z),
-                            tex_mode,
-                            dc.alpha_blend,
-                            fix_alpha_opt,
-                        ),
-                        to_gpu_vert(
-                            dc.vertices[2],
-                            flat_color,
-                            map_z(dc.vertices[2].z),
-                            tex_mode,
-                            dc.alpha_blend,
-                            fix_alpha_opt,
-                        ),
-                    );
+                    // PS2 GS hardware primitive guard: cull degenerate triangles spanning beyond
+                    // the GS rasterizer's 2048-pixel scissoring guard window (e.g. near-plane clip).
+                    let [v0, v1, v2] = dc.vertices;
+                    let span_x = v0.fx.max(v1.fx).max(v2.fx) - v0.fx.min(v1.fx).min(v2.fx);
+                    let span_y = v0.fy.max(v1.fy).max(v2.fy) - v0.fy.min(v1.fy).min(v2.fy);
+                    if span_x <= 2048.0 && span_y <= 2048.0 {
+                        let flat_color = if dc.gouraud { None } else { Some(v2.rgba) };
+                        push_tri(
+                            &mut vert_count,
+                            to_gpu_vert(
+                                v0,
+                                flat_color,
+                                map_z(v0.z),
+                                tex_mode,
+                                dc.alpha_blend,
+                                fix_alpha_opt,
+                            ),
+                            to_gpu_vert(
+                                v1,
+                                flat_color,
+                                map_z(v1.z),
+                                tex_mode,
+                                dc.alpha_blend,
+                                fix_alpha_opt,
+                            ),
+                            to_gpu_vert(
+                                v2,
+                                flat_color,
+                                map_z(v2.z),
+                                tex_mode,
+                                dc.alpha_blend,
+                                fix_alpha_opt,
+                            ),
+                        );
+                    }
                 }
                 PrimKind::Line | PrimKind::LineStrip => {
                     let v0 = dc.vertices[0];

@@ -987,4 +987,104 @@ impl X86Emitter {
         self.emit(0xF7);
         self.modrm(3, 6, src.lo());
     }
+
+    // === Additional SSE2 / 16-bit helpers for full Native VU1 VLIW JIT ===
+
+    /// `movaps xmm_dst, xmm_src`
+    pub fn movaps_rr(&mut self, dst: u8, src: u8) {
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F);
+        self.emit(0x28);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `movlps [base + disp32], xmm` (stores low 2 FP32 lanes `.xy`)
+    pub fn movlps_store(&mut self, base: Reg64, disp: i32, xmm: u8) {
+        self.rex(false, (xmm >> 3) & 1, 0, base.hi());
+        self.emit(0x0F);
+        self.emit(0x13);
+        self.emit_mem_disp32(xmm & 7, base, disp);
+    }
+
+    /// `movhps [base + disp32], xmm` (stores high 2 FP32 lanes `.zw`)
+    pub fn movhps_store(&mut self, base: Reg64, disp: i32, xmm: u8) {
+        self.rex(false, (xmm >> 3) & 1, 0, base.hi());
+        self.emit(0x0F);
+        self.emit(0x17);
+        self.emit_mem_disp32(xmm & 7, base, disp);
+    }
+
+    /// `movhlps xmm_dst, xmm_src` (moves lanes 2,3 of `src` into lanes 0,1 of `dst`)
+    pub fn movhlps_rr(&mut self, dst: u8, src: u8) {
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F);
+        self.emit(0x12);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `maxps xmm_dst, xmm_src` (4×FP32 lane-wise maximum)
+    pub fn maxps_rr(&mut self, dst: u8, src: u8) {
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F);
+        self.emit(0x5F);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `minps xmm_dst, xmm_src` (4×FP32 lane-wise minimum)
+    pub fn minps_rr(&mut self, dst: u8, src: u8) {
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F);
+        self.emit(0x5D);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `andps xmm_dst, xmm_src` (bitwise AND across 4 lanes — e.g. `ABS` sign-bit clear)
+    pub fn andps_rr(&mut self, dst: u8, src: u8) {
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F);
+        self.emit(0x54);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `cvttps2dq xmm_dst, xmm_src` (4×FP32 -> 4×i32 truncate, PS2 `FTOI0/4/12/15`)
+    pub fn cvttps2dq_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0xF3);
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F);
+        self.emit(0x5B);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `cvtdq2ps xmm_dst, xmm_src` (4×i32 -> 4×FP32, PS2 `ITOF0/4/12/15`)
+    pub fn cvtdq2ps_rr(&mut self, dst: u8, src: u8) {
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F);
+        self.emit(0x5B);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `movd dst32, xmm` (extracts lane 0 bits into GP register — PS2 `MTIR`)
+    pub fn movd_r32_xmm(&mut self, dst: Reg64, xmm: u8) {
+        self.emit(0x66);
+        self.rex(false, (xmm >> 3) & 1, 0, dst.hi());
+        self.emit(0x0F);
+        self.emit(0x7E);
+        self.modrm(3, xmm & 7, dst.lo());
+    }
+
+    /// `movsx dst32, word ptr [base + disp32]` (loads sign-extended 16-bit VU VI register)
+    pub fn load16_sx(&mut self, dst: Reg64, base: Reg64, disp: i32) {
+        self.rex(false, dst.hi(), 0, base.hi());
+        self.emit(0x0F);
+        self.emit(0xBF);
+        self.emit_mem_disp32(dst.lo(), base, disp);
+    }
+
+    /// `xorps xmm_dst, xmm_src`
+    pub fn xorps_rr(&mut self, dst: u8, src: u8) {
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F);
+        self.emit(0x57);
+        self.modrm(3, dst & 7, src & 7);
+    }
 }

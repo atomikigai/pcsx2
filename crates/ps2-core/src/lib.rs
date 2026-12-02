@@ -45,6 +45,7 @@ pub use memory::{
     BIOS_ROM_SIZE, IOP_RAM_SIZE, MAIN_RAM_SIZE, MemRegion, MemoryMap, SCRATCHPAD_SIZE,
     resolve_ee_addr,
 };
+pub use ps2_gs::GsState;
 pub use savestate::{SAVESTATE_MAGIC, SAVESTATE_VERSION, decode_machine, encode_machine};
 pub use scheduler::{
     CYCLES_PER_FRAME_NTSC, CYCLES_PER_FRAME_PAL, EE_CLOCK_HZ, EventKind, Scheduler, VideoStandard,
@@ -61,4 +62,4 @@ pub use spu2::{
 };
 pub use tlb::{TLB_ENTRY_COUNT, Tlb, TlbEntry, TlbLookup};
 pub use vif::VifUnit;
-pub use vu::{VU0_CODE_SIZE, VU0_DATA_SIZE, VU1_CODE_SIZE, VU1_DATA_SIZE, VuUnit};
+pub use vu::{VU0_CODE_SIZE, VU0_DATA_SIZE, VU1_CODE_SIZE, VU1_DATA_SIZE, VuMicroExecutor, VuUnit};

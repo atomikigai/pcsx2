@@ -127,6 +127,12 @@ enum Command {
         /// Optional path to save a PS2S state snapshot after the probe finishes.
         #[arg(long)]
         save_state: Option<PathBuf>,
+        /// Print a detailed subsystem CPU timing breakdown (EE, IOP, VIF1, VU1, XGKICK, GIF, GS).
+        #[arg(long, default_value_t = false)]
+        profile: bool,
+        /// Dump a compact breakdown of captured GS Sprite/post-process draw calls on the final frame.
+        #[arg(long, default_value_t = false)]
+        inspect_draws: bool,
     },
     /// Deterministic fast (~2-5 s) regression gate: 480i diff==0, NTSC/PAL pacing, SPU2 audio, emu_ms < budget, DMA-BUF probe.
     RegressionCheck {
@@ -551,6 +557,8 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             press_seq,
             load_state,
             save_state,
+            profile,
+            inspect_draws,
         } => {
             let (mut machine, report) = load_machine_and_report(file.as_ref())?;
             if let Some(iso_path) = &iso {
@@ -628,13 +636,22 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             if dump_vulkan_ppm.is_some() && dump_ppm.is_none() {
                 machine.gs.skip_main_fb_sw_raster = true;
             }
+            if profile {
+                machine.dmac.prof_enabled = true;
+                machine.vu1.prof_enabled = true;
+                machine.gs.prof_enabled = true;
+            }
             let t0 = Instant::now();
             #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-            let jit_report = if interp {
+            let (jit_report, prof_iop_ns, prof_sync_ns) = if interp {
                 machine.run_cycles(cycles);
-                None
+                (None, 0u64, 0u64)
             } else {
                 let mut jit = NativeJit::new(16 * 1024 * 1024)?;
+                if let Ok(vu1_jit) = ps2_jit::Vu1NativeJit::new(4 * 1024 * 1024) {
+                    machine.vu1.set_jit_executor(Some(Box::new(vu1_jit)));
+                }
+                jit.prof_enabled = profile;
                 let mut ran = 0u64;
                 while ran < cycles && !machine.ee.halted {
                     if !seq_events.is_empty() {
@@ -657,15 +674,137 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     }
                     ran += step;
                 }
-                Some(jit.stats)
+                (Some(jit.stats), jit.prof_iop_ns, jit.prof_sync_ns)
             };
             #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
-            let jit_report: Option<()> = {
+            let (jit_report, prof_iop_ns, prof_sync_ns): (Option<()>, u64, u64) = {
                 machine.run_cycles(cycles);
-                None
+                (None, 0, 0)
             };
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             println!("=== PS2 Boot Probe ===");
+            if profile {
+                let vif1_ms = machine.dmac.prof_vif1_ns as f64 / 1e6;
+                let vu1_tot_ms = machine.vu1.prof_exec_ns as f64 / 1e6;
+                let xgkick_ms = machine.vu1.prof_xgkick_ns as f64 / 1e6;
+                let vu1_pure_ms = (vu1_tot_ms - xgkick_ms).max(0.0);
+                let vif1_unpack_ms = (vif1_ms - vu1_tot_ms).max(0.0);
+                let gif_ms = machine.dmac.prof_gif_ns as f64 / 1e6;
+                let iop_ms = prof_iop_ns as f64 / 1e6;
+                let sync_other_ms = ((prof_sync_ns.saturating_sub(prof_iop_ns)) as f64) / 1e6;
+                let tex_snap_ms = machine.gs.prof_tex_snap_ns as f64 / 1e6;
+                let ee_other_ms =
+                    (elapsed_ms - vif1_ms - gif_ms - (prof_sync_ns as f64 / 1e6)).max(0.0);
+                println!(
+                    "PROFILE ({elapsed_ms:.1} ms): EE+other={ee_other_ms:.1}ms ({:.1}%) · VIF1_unpack={vif1_unpack_ms:.1}ms ({:.1}%) · VU1_exec={vu1_pure_ms:.1}ms ({:.1}%) · VU1_XGKICK_GS={xgkick_ms:.1}ms ({:.1}%) · GIF_DMA_GS={gif_ms:.1}ms ({:.1}%) · IOP={iop_ms:.1}ms ({:.1}%) · SyncOther={sync_other_ms:.1}ms · GS_tex_snap={tex_snap_ms:.1}ms ({} snaps)",
+                    ee_other_ms * 100.0 / elapsed_ms.max(0.001),
+                    vif1_unpack_ms * 100.0 / elapsed_ms.max(0.001),
+                    vu1_pure_ms * 100.0 / elapsed_ms.max(0.001),
+                    xgkick_ms * 100.0 / elapsed_ms.max(0.001),
+                    gif_ms * 100.0 / elapsed_ms.max(0.001),
+                    iop_ms * 100.0 / elapsed_ms.max(0.001),
+                    machine.gs.prof_tex_snaps,
+                );
+                if let Some(vu_stats) = machine.vu1.jit_stats_summary() {
+                    println!("VU1 JIT (code_gen={}): {vu_stats}", machine.vu1.code_gen);
+                }
+            }
+            if inspect_draws {
+                let dcs = machine.gs.presentable_draw_calls();
+                type SpriteKey = (usize, u32, bool, bool, usize, u8, u32, u32, bool);
+                type SpriteSummary = (usize, f32, f32, f32, f32, [u8; 4], u8, u8, u8, u8, u8);
+                let mut sprite_groups: std::collections::BTreeMap<SpriteKey, SpriteSummary> =
+                    std::collections::BTreeMap::new();
+                for dc in dcs {
+                    if dc.prim == ps2_gs::PrimKind::Sprite {
+                        let key = (
+                            dc.fb_base_bytes,
+                            dc.fb_mask,
+                            dc.textured,
+                            dc.alpha_blend,
+                            dc.tex0.tbp0_bytes,
+                            dc.tex0.psm,
+                            dc.tex0.width,
+                            dc.tex0.height,
+                            dc.tex_snap_id != u16::MAX,
+                        );
+                        let e = sprite_groups.entry(key).or_insert((
+                            0,
+                            dc.vertices[0].x as f32 / 16.0,
+                            dc.vertices[0].y as f32 / 16.0,
+                            dc.vertices[1].x as f32 / 16.0,
+                            dc.vertices[1].y as f32 / 16.0,
+                            dc.vertices[0].rgba,
+                            dc.alpha_1.a,
+                            dc.alpha_1.b,
+                            dc.alpha_1.c,
+                            dc.alpha_1.d,
+                            dc.alpha_1.fix,
+                        ));
+                        e.0 += 1;
+                    }
+                }
+                println!(
+                    "INSPECT SPRITES ({} groups across {} total draws):",
+                    sprite_groups.len(),
+                    dcs.len()
+                );
+                for (
+                    (fb, fbmsk, tex, abe, tbp, psm, tw, th, snapped),
+                    (cnt, x0, y0, x1, y1, rgba, a, b, c, d, fix),
+                ) in sprite_groups.iter().take(40)
+                {
+                    println!(
+                        "  cnt={cnt:4} fb=0x{fb:06X} fbmsk=0x{fbmsk:08X} tex={:<5} abe={:<5} tbp=0x{tbp:06X} psm=0x{psm:02X} {tw}x{th} snap={:<5} box=({x0:.0},{y0:.0})-({x1:.0},{y1:.0}) rgba={rgba:?} alpha=({a},{b},{c},{d},fix={fix})",
+                        tex, abe, snapped
+                    );
+                }
+                // Also print last 25 draws on primary FB!
+                let primary_fb = machine
+                    .gs
+                    .disp_base_bytes
+                    .unwrap_or(machine.gs.fb_base_bytes);
+                let prim_dcs: Vec<_> = dcs
+                    .iter()
+                    .filter(|d| d.fb_base_bytes == primary_fb)
+                    .collect();
+                println!(
+                    "LAST 25 DRAWS on primary fb=0x{primary_fb:06X} (total={}):",
+                    prim_dcs.len()
+                );
+                for dc in prim_dcs.iter().rev().take(25).rev() {
+                    println!(
+                        "  #{:<6} {:?} tex={} abe={} fbmsk=0x{:08X} zte={} ztst={} zmsk={} ate={} atst={} tbp=0x{:06X} psm=0x{:02X} {}x{} snap={} v0=({:.1},{:.1},{}) v1=({:.1},{:.1},{}) rgba={:?} alpha=({},{},{},{},fix={})",
+                        dc.index,
+                        dc.prim,
+                        u8::from(dc.textured),
+                        u8::from(dc.alpha_blend),
+                        dc.fb_mask,
+                        u8::from(dc.test_1.zte),
+                        dc.test_1.ztst,
+                        u8::from(dc.zbuf_1.zmsk),
+                        u8::from(dc.test_1.ate),
+                        dc.test_1.atst,
+                        dc.tex0.tbp0_bytes,
+                        dc.tex0.psm,
+                        dc.tex0.width,
+                        dc.tex0.height,
+                        u8::from(dc.tex_snap_id != u16::MAX),
+                        dc.vertices[0].x as f32 / 16.0,
+                        dc.vertices[0].y as f32 / 16.0,
+                        dc.vertices[0].z,
+                        dc.vertices[1].x as f32 / 16.0,
+                        dc.vertices[1].y as f32 / 16.0,
+                        dc.vertices[1].z,
+                        dc.vertices[0].rgba,
+                        dc.alpha_1.a,
+                        dc.alpha_1.b,
+                        dc.alpha_1.c,
+                        dc.alpha_1.d,
+                        dc.alpha_1.fix,
+                    );
+                }
+            }
             println!(
                 "Elapsed: {elapsed_ms:.2} ms · EE PC=0x{:08X} · EE insns={} · IOP PC=0x{:08X} · IOP insns={}",
                 machine.ee.pc,
@@ -797,7 +936,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 );
             }
             println!(
-                "GS: fb={}x{} fbp=0x{:X} disp={:?} pmode=0x{:X} dispfb1=0x{:X} dispfb2=0x{:X} scissor={:?} xyoff={:?} draws={} pixels={} gif_qwords={} vu1_mscal={} vu1_xgkicks={} vu1_insns={} frames={} · SIO2 pkts={} pad_polls={} · CDVD sectors={} n_cmds={:02X?} s_cmds={:02X?}",
+                "GS: fb={}x{} fbp=0x{:X} disp={:?} pmode=0x{:X} dispfb1=0x{:X} dispfb2=0x{:X} scissor={:?} xyoff={:?} draws={} pixels={} gif_qwords={} vu1_mscal={} vu1_xgkicks={} vu1_insns={} frames={} · SIO2 pkts={} pad_polls={} pad0(an={} pr={} cfg={} btn=0x{:04X}) mc0(r={} w={}) · CDVD sectors={} n_cmds={:02X?} s_cmds={:02X?}",
                 machine.gs.fb_width,
                 machine.gs.fb_height,
                 machine.gs.fb_base_bytes,
@@ -816,6 +955,12 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 machine.gs.stats.frames_presented,
                 machine.sio2.packets_processed,
                 machine.sio2.pad0.poll_count,
+                u8::from(machine.sio2.pad0.analog_mode),
+                u8::from(machine.sio2.pad0.pressure_mode),
+                u8::from(machine.sio2.pad0.config_mode),
+                machine.sio2.pad0.buttons,
+                machine.sio2.memcard0.reads,
+                machine.sio2.memcard0.writes,
                 machine.cdvd.sectors_read,
                 machine.cdvd.last_n_cmds,
                 machine.cdvd.last_s_cmds,
