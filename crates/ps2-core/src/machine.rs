@@ -220,6 +220,12 @@ impl Ps2Machine {
 
     /// Patches `EELOAD`'s default `"rom0:OSDSYS"` string in EE RAM with `fast_boot_elf`
     /// the first time `EELOAD` (`0x0008_2000`) is loaded by the BIOS kernel.
+    /// Fast inline check whether `EELOAD` FastBoot patching is still armed.
+    #[inline(always)]
+    pub const fn needs_fast_boot_patch(&self) -> bool {
+        !self.fast_boot_patched && self.fast_boot_elf.is_some()
+    }
+
     #[inline]
     pub fn maybe_apply_eeload_fast_boot(&mut self) {
         if self.fast_boot_patched {
@@ -368,7 +374,9 @@ impl Ps2Machine {
         }
 
         self.hw.tick_timers(cycles as u32);
-        self.iop.pump_sif1_dma(&mut self.mem, &mut self.hw.sif);
+        if self.iop.needs_sif1_pump(&self.hw.sif) {
+            self.iop.pump_sif1_dma(&mut self.mem, &mut self.hw.sif);
+        }
         self.iop.sync_ee_cycles(
             cycles,
             &mut self.mem,
@@ -377,9 +385,13 @@ impl Ps2Machine {
             &mut self.sio2,
             &mut self.cdvd,
         );
-        self.dmac.pump_sif0_dma(&mut self.mem, &mut self.hw.sif);
+        if self.dmac.needs_sif0_pump(&self.hw.sif) {
+            self.dmac.pump_sif0_dma(&mut self.mem, &mut self.hw.sif);
+        }
         self.scheduler.advance(cycles);
-        self.process_due_events();
+        if self.scheduler.cycle() >= self.scheduler.next_event_cycle() {
+            self.process_due_events();
+        }
 
         if self.ee.halted {
             StopReason::Halted
@@ -388,13 +400,14 @@ impl Ps2Machine {
         }
     }
 
-    /// Executes one EE instruction on the JIT slow-path without taking asynchronous external IRQs mid-block.
+    /// Executes one EE instruction on the JIT slow-path without taking asynchronous external IRQs
+    /// mid-block. Peripheral timers, IOP JIT, SIF DMA, and scheduler events are synced by `NativeJit`
+    /// at block/slice boundaries to avoid redundant per-instruction overhead.
     pub fn step_jit_slow(&mut self) -> StopReason {
         if self.ee.halted {
             return StopReason::Halted;
         }
-        self.maybe_apply_eeload_fast_boot();
-        let cycles = self.ee.step_no_irq(
+        self.ee.step_no_irq(
             &mut self.mem,
             &mut self.dmac,
             &mut self.hw,
@@ -410,19 +423,6 @@ impl Ps2Machine {
             }
             self.syscall_log.push(ev);
         }
-        self.hw.tick_timers(cycles as u32);
-        self.iop.pump_sif1_dma(&mut self.mem, &mut self.hw.sif);
-        self.iop.sync_ee_cycles(
-            cycles,
-            &mut self.mem,
-            &mut self.hw.sif,
-            &mut self.spu2,
-            &mut self.sio2,
-            &mut self.cdvd,
-        );
-        self.dmac.pump_sif0_dma(&mut self.mem, &mut self.hw.sif);
-        self.scheduler.advance(cycles);
-        self.process_due_events();
         if self.ee.halted {
             StopReason::Halted
         } else {
@@ -498,7 +498,9 @@ impl Ps2Machine {
             };
 
             self.hw.tick_timers(cycles as u32);
-            self.iop.pump_sif1_dma(&mut self.mem, &mut self.hw.sif);
+            if self.iop.needs_sif1_pump(&self.hw.sif) {
+                self.iop.pump_sif1_dma(&mut self.mem, &mut self.hw.sif);
+            }
             self.iop.sync_ee_cycles(
                 cycles,
                 &mut self.mem,
@@ -507,9 +509,13 @@ impl Ps2Machine {
                 &mut self.sio2,
                 &mut self.cdvd,
             );
-            self.dmac.pump_sif0_dma(&mut self.mem, &mut self.hw.sif);
+            if self.dmac.needs_sif0_pump(&self.hw.sif) {
+                self.dmac.pump_sif0_dma(&mut self.mem, &mut self.hw.sif);
+            }
             self.scheduler.advance(advance);
-            self.process_due_events();
+            if self.scheduler.cycle() >= self.scheduler.next_event_cycle() {
+                self.process_due_events();
+            }
             steps += 1;
         }
 
@@ -523,10 +529,17 @@ impl Ps2Machine {
     }
 
     /// Fires any scheduler events (HBlank, VBlank) and pumps armed EE↔IOP SIF DMA channels.
+    #[inline]
     pub fn pump_events(&mut self) {
-        self.iop.pump_sif1_dma(&mut self.mem, &mut self.hw.sif);
-        self.dmac.pump_sif0_dma(&mut self.mem, &mut self.hw.sif);
-        self.process_due_events();
+        if self.iop.needs_sif1_pump(&self.hw.sif) {
+            self.iop.pump_sif1_dma(&mut self.mem, &mut self.hw.sif);
+        }
+        if self.dmac.needs_sif0_pump(&self.hw.sif) {
+            self.dmac.pump_sif0_dma(&mut self.mem, &mut self.hw.sif);
+        }
+        if self.scheduler.cycle() >= self.scheduler.next_event_cycle() {
+            self.process_due_events();
+        }
     }
 
     fn process_due_events(&mut self) {

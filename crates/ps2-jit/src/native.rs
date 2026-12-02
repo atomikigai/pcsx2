@@ -321,22 +321,69 @@ impl NativeJit {
 
     /// Executes a single native block (budget = 1 block, ideal for stepping / differential tests).
     pub fn execute_block(&mut self, machine: &mut Ps2Machine) -> u32 {
-        self.execute_native_slice(machine, 1)
+        machine.ee.check_interrupts(&machine.dmac, &machine.hw);
+        machine.maybe_apply_eeload_fast_boot();
+        let ran = self.execute_native_slice(machine, 1);
+        if ran > 0 {
+            self.sync_peripherals(machine, ran as u64);
+        }
+        ran
     }
 
     /// Runs native Tier-2 x86_64 code (including tight self-loop chaining inside W^X memory!)
     /// until at least `instruction_budget` guest instructions have executed or CPU halts.
+    /// Batches peripheral timer/IOP/scheduler syncs across small blocks (up to 256 EE cycles)
+    /// while flushing immediately on scheduler events, SIF DMA activity, IRQs, or I-cache flushes.
     pub fn execute_budget(&mut self, machine: &mut Ps2Machine, instruction_budget: u32) -> u32 {
+        const PERIPH_SYNC_QUANTUM: u64 = 256;
         let mut total = 0u32;
+        let mut pending_sync = 0u64;
+        machine.ee.check_interrupts(&machine.dmac, &machine.hw);
+        machine.maybe_apply_eeload_fast_boot();
+
         while total < instruction_budget && !machine.ee.halted {
+            if machine.needs_fast_boot_patch() {
+                machine.maybe_apply_eeload_fast_boot();
+            }
             let rem = instruction_budget.saturating_sub(total);
             let ran = self.execute_native_slice(machine, rem);
             if ran == 0 {
                 break;
             }
             total = total.saturating_add(ran);
+            pending_sync += ran as u64;
+
+            let dmac_irq =
+                ((machine.dmac.d_stat & 0x3FF) & ((machine.dmac.d_stat >> 16) & 0x3FF)) != 0;
+            let need_sync = pending_sync >= PERIPH_SYNC_QUANTUM
+                || machine.scheduler.cycle().wrapping_add(pending_sync)
+                    >= machine.scheduler.next_event_cycle()
+                || machine.iop.needs_sif1_pump(&machine.hw.sif)
+                || machine.dmac.needs_sif0_pump(&machine.hw.sif)
+                || machine.hw.intc.pending()
+                || dmac_irq
+                || machine.ee.icache_invalidated
+                || machine.ee.halted;
+
+            if need_sync {
+                self.sync_peripherals(machine, pending_sync);
+                pending_sync = 0;
+                machine.ee.check_interrupts(&machine.dmac, &machine.hw);
+                machine.maybe_apply_eeload_fast_boot();
+            }
+        }
+        if pending_sync > 0 {
+            self.sync_peripherals(machine, pending_sync);
         }
         total
+    }
+
+    #[inline]
+    fn sync_peripherals(&mut self, machine: &mut Ps2Machine, cycles: u64) {
+        machine.hw.tick_timers(cycles as u32);
+        self.iop_jit.sync_ee_cycles(machine, cycles);
+        machine.scheduler.advance(cycles);
+        machine.pump_events();
     }
 
     fn execute_native_slice(&mut self, machine: &mut Ps2Machine, budget: u32) -> u32 {
@@ -348,10 +395,6 @@ impl NativeJit {
             self.l1_lut.fill(None);
             self.code_cache.reset();
         }
-
-        // Check pending EE INTC / DMAC hardware interrupts cleanly at block boundary.
-        machine.ee.check_interrupts(&machine.dmac, &machine.hw);
-        machine.maybe_apply_eeload_fast_boot();
 
         let start_pc = machine.ee.pc & !3;
         let entry = self.lookup_or_compile(machine, start_pc);
@@ -393,10 +436,6 @@ impl NativeJit {
         if native_insns > 0 {
             machine.ee.insns_executed += native_insns;
             machine.ee.cop0[9] = machine.ee.cop0[9].wrapping_add(native_insns as u32);
-            machine.hw.tick_timers(native_insns as u32);
-            self.iop_jit.sync_ee_cycles(machine, native_insns);
-            machine.scheduler.advance(native_insns);
-            machine.pump_events();
         }
 
         if entry.uses_native_next_pc {

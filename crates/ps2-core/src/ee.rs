@@ -997,6 +997,16 @@ impl EeCpu {
 
     #[inline]
     fn translate_vaddr(&mut self, addr: u32, is_write: bool) -> ResolvedAddr {
+        // O(1) fast path: identity-mapped KUSEG Main RAM (< 32 MiB) & unmapped KSEG0/KSEG1
+        if addr < crate::MAIN_RAM_SIZE as u32 && self.tlb.is_identity_main_ram() {
+            return ResolvedAddr {
+                region: MemRegion::MainRam,
+                offset: addr as usize,
+            };
+        }
+        if (0x8000_0000..0xC000_0000).contains(&addr) {
+            return resolve_ee_addr(addr);
+        }
         let asid = (self.cop0[cop0::ENTRYHI] & 0xFF) as u8;
         if let Some(lookup) = self.tlb.try_translate(addr, asid, is_write) {
             match lookup {

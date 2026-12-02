@@ -859,6 +859,12 @@ impl Dmac {
     }
 
     /// Pumps an armed EE DMAC ch5 (`SIF0`) destination-chain receiver whenever IOP writes to `sif0_fifo`.
+    /// Fast inline check whether `SIF0` DMA has queued words or an end-tag completion pending.
+    #[inline(always)]
+    pub fn needs_sif0_pump(&self, sif: &SifBridge) -> bool {
+        !sif.sif0_fifo.is_empty() || self.sif0_end
+    }
+
     pub fn pump_sif0_dma(&mut self, mem: &mut MemoryMap, sif: &mut SifBridge) {
         let idx = DmaChannelId::Sif0 as usize;
         if (self.channels[idx].chcr & (1 << 8)) == 0 || ((self.channels[idx].chcr >> 2) & 3) != 1 {

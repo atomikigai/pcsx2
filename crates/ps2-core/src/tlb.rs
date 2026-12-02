@@ -102,6 +102,8 @@ pub struct Tlb {
     entries: [TlbEntry; TLB_ENTRY_COUNT],
     active_count: u8,
     identity_main_ram: bool,
+    /// 4-entry MRU index cache avoiding 48-entry scans for hot Scratchpad/MMIO/Uncached pages.
+    mru: [u8; 4],
     pub lookups: u64,
     pub hits: u64,
     pub misses: u64,
@@ -119,6 +121,7 @@ impl Tlb {
             entries: [TlbEntry::default(); TLB_ENTRY_COUNT],
             active_count: 0,
             identity_main_ram: true,
+            mru: [0, 1, 2, 3],
             lookups: 0,
             hits: 0,
             misses: 0,
@@ -129,6 +132,7 @@ impl Tlb {
         self.entries = [TlbEntry::default(); TLB_ENTRY_COUNT];
         self.active_count = 0;
         self.identity_main_ram = true;
+        self.mru = [0, 1, 2, 3];
         self.lookups = 0;
         self.hits = 0;
         self.misses = 0;
@@ -250,9 +254,29 @@ impl Tlb {
         }
 
         self.lookups += 1;
-        for entry in &self.entries {
+        // Fast path: check 4 most-recently-used TLB slots (Scratchpad, Uncached RAM, MMIO)
+        for pos in 0..4 {
+            let idx = self.mru[pos] as usize;
+            let entry = &self.entries[idx];
             if entry.matches(vaddr, asid) {
                 let res = entry.translate_matched(vaddr, is_write);
+                if pos > 0 {
+                    self.mru.copy_within(0..pos, 1);
+                    self.mru[0] = idx as u8;
+                }
+                if matches!(res, TlbLookup::Hit(_)) {
+                    self.hits += 1;
+                } else {
+                    self.misses += 1;
+                }
+                return Some(res);
+            }
+        }
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if entry.matches(vaddr, asid) {
+                let res = entry.translate_matched(vaddr, is_write);
+                self.mru.copy_within(0..3, 1);
+                self.mru[0] = idx as u8;
                 if matches!(res, TlbLookup::Hit(_)) {
                     self.hits += 1;
                 } else {

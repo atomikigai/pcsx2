@@ -1344,6 +1344,12 @@ impl IopCpu {
         self.raise_dma_irq2(3);
     }
 
+    /// Fast inline check whether `SIF1` DMA has queued words or an end-tag completion pending.
+    #[inline(always)]
+    pub fn needs_sif1_pump(&self, sif: &SifBridge) -> bool {
+        !sif.sif1_fifo.is_empty() || self.sif1_end
+    }
+
     /// Pumps an armed IOP DMA ch10 (`SIF1`) chain receiver whenever EE pushes data into `sif1_fifo`.
     pub fn pump_sif1_dma(&mut self, mem: &mut MemoryMap, sif: &mut SifBridge) {
         if (self.dma_sif1.chcr & (1 << 24)) == 0 || (self.dma_sif1.chcr & 0x4000_0400) == 0 {

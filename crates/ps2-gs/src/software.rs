@@ -1276,6 +1276,13 @@ impl GsState {
                 let y0 = ((value >> 32) & 0x7FF) as i32;
                 let y1 = ((value >> 48) & 0x7FF) as i32;
                 self.scissor = (x0, y0, x1, y1);
+                if self.priv_regs.display1 == 0
+                    && self.priv_regs.display2 == 0
+                    && y0 == 0
+                    && (223..=639).contains(&y1)
+                {
+                    self.fb_height = (y1 + 1) as u32;
+                }
             }
             reg::SCISSOR_2 => {
                 let x0 = (value & 0x7FF) as i32;
@@ -1827,17 +1834,9 @@ impl GsState {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn should_skip_sw_raster(&self) -> bool {
-        if !self.skip_main_fb_sw_raster {
-            return false;
-        }
-        let (fb_base, _, _) = self.active_fb();
-        if self.seen_disp_fbs[0].is_some() {
-            self.seen_disp_fbs[0] == Some(fb_base) || self.seen_disp_fbs[1] == Some(fb_base)
-        } else {
-            fb_base == self.fb_base_bytes
-        }
+        self.skip_main_fb_sw_raster
     }
 
     fn push_vertex(&mut self, raw_x_fixed: i32, raw_y_fixed: i32, z: u32, kick: bool) {
@@ -2262,9 +2261,12 @@ impl GsState {
             let write_z = test.zte && !zbuf.zmsk;
             let write_c = fb_mask == 0;
             if write_c || fb_mask == 0xFFFF_FFFF {
-                let z_bytes = v1.z.to_le_bytes();
-                let mut total = 0u32;
                 let span = (x_max - x_min) as u32;
+                let total = span * ((y_max - y_min) as u32);
+                if !write_z && !write_c {
+                    return total;
+                }
+                let z_bytes = v1.z.to_le_bytes();
                 for y in y_min..y_max {
                     let yu = y as usize;
                     let fb_row = Psmct32Row::new(fbp_blk, fbw_pages, yu);
@@ -2285,7 +2287,6 @@ impl GsState {
                             self.vram[off..off + 4].copy_from_slice(&color);
                         }
                     }
-                    total += span;
                 }
                 return total;
             }
@@ -2316,6 +2317,92 @@ impl GsState {
         let tex_tbp = tex0.tbp0_bytes >> 8;
         let tex_tbw = (tex0.tbw_px >> 6).max(1) as usize;
         let tex_is_32_or_24 = tex0.psm == 0x00 || tex0.psm == 0x01;
+
+        // Fast Path 2: Hoisted fixed-point 16.16 PSMCT32 textured span (offscreen RTT blur/bloom passes)
+        if textured
+            && tex0.psm == 0x00
+            && !test.ate
+            && (!test.zte || (test.ztst == 1 && zbuf.zmsk))
+            && fb_mask == 0
+            && clamp.wms <= 1
+            && clamp.wmt <= 1
+            && tex_w.is_power_of_two()
+            && tex0.tfx <= 1
+        {
+            let u_mask = tex_w - 1;
+            let u_max_i = (tex_w - 1) as i32;
+            let u_repeat = clamp.wms == 0;
+            let du_fp = ((du * tex_wf) * 65536.0) as i32;
+            let u_start_fp = ((u_start * tex_wf) * 65536.0) as i32;
+            let dv_fp = ((dv * tex_hf) * 65536.0) as i32;
+            let mut v_fp = ((v_coord * tex_hf) * 65536.0) as i32;
+            let span = (x_max - x_min) as u32;
+            let total = span * ((y_max - y_min) as u32);
+            let is_decal = tex0.tfx == 1;
+            let tcc = tex0.tcc;
+            let c0 = color[0] as u32;
+            let c1 = color[1] as u32;
+            let c2 = color[2] as u32;
+            let c3 = color[3] as u32;
+
+            for y in y_min..y_max {
+                let yu = y as usize;
+                let fb_row = Psmct32Row::new(fbp_blk, fbw_pages, yu);
+                let ty = clamp.wrap_v(v_fp >> 16, tex_h) as usize;
+                let tex_row = Psmct32Row::new(tex_tbp, tex_tbw, ty);
+                let mut u_fp = u_start_fp;
+                for x in x_min..x_max {
+                    let xu = x as usize;
+                    let tx = if u_repeat {
+                        ((u_fp >> 16) as u32 & u_mask) as usize
+                    } else {
+                        (u_fp >> 16).clamp(0, u_max_i) as usize
+                    };
+                    let toff = tex_row.offset(tx);
+                    let texel = [
+                        self.vram[toff],
+                        self.vram[toff + 1],
+                        self.vram[toff + 2],
+                        self.vram[toff + 3],
+                    ];
+                    let src = if is_decal {
+                        [
+                            texel[0],
+                            texel[1],
+                            texel[2],
+                            if tcc { texel[3] } else { color[3] },
+                        ]
+                    } else {
+                        [
+                            (((texel[0] as u32) * c0) >> 7).min(255) as u8,
+                            (((texel[1] as u32) * c1) >> 7).min(255) as u8,
+                            (((texel[2] as u32) * c2) >> 7).min(255) as u8,
+                            if tcc {
+                                (((texel[3] as u32) * c3) >> 7).min(255) as u8
+                            } else {
+                                color[3]
+                            },
+                        ]
+                    };
+                    let foff = fb_row.offset(xu);
+                    let out_px = if alpha_blend {
+                        let dst = [
+                            self.vram[foff],
+                            self.vram[foff + 1],
+                            self.vram[foff + 2],
+                            self.vram[foff + 3],
+                        ];
+                        alpha.blend(src, dst)
+                    } else {
+                        src
+                    };
+                    self.vram[foff..foff + 4].copy_from_slice(&out_px);
+                    u_fp = u_fp.wrapping_add(du_fp);
+                }
+                v_fp = v_fp.wrapping_add(dv_fp);
+            }
+            return total;
+        }
         let mut total = 0u32;
         for y in y_min..y_max {
             let yu = y as usize;
