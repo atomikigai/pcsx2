@@ -2,6 +2,10 @@
 
 layout(set = 0, binding = 0) uniform sampler2D u_tex;
 
+layout(push_constant) uniform PushConstants {
+    float alpha_ref;
+} pc;
+
 layout(location = 0) in vec4 frag_color;
 layout(location = 1) in vec2 frag_uv;
 layout(location = 2) in float frag_tex_enable;
@@ -35,5 +39,8 @@ void main() {
             vec3 c = clamp(texel.rgb * frag_color.rgb + vec3(frag_color.a), 0.0, 1.0);
             out_color = vec4(c, frag_color.a);
         }
+    }
+    if (pc.alpha_ref >= 0.0 && out_color.a < pc.alpha_ref) {
+        discard;
     }
 }

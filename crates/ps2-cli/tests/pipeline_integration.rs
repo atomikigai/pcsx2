@@ -3950,3 +3950,270 @@ fn vu1_native_block_jit_loops_q_pipeline_ftoi4_war_hazard_matches_interpreter_an
         );
     }
 }
+
+#[test]
+fn path3_mskpath3_interleaved_texture_streaming_and_vulkan_alpha_modes() {
+    use ps2_core::Ps2Machine;
+    use ps2_gs::{GsState, VulkanGsRenderer, probe_vulkan, software::reg as gs_reg};
+
+    // Helper: pack an A+D GIFtag + register/data pairs + optional IMAGE transfer into qwords.
+    let gif_tag = |nloop: u64, eop: bool, flg: u64, nreg: u64, regs: u64| -> u128 {
+        let lo =
+            (nloop & 0x7FFF) | (u64::from(eop) << 15) | ((flg & 3) << 58) | ((nreg & 0xF) << 60);
+        (lo as u128) | ((regs as u128) << 64)
+    };
+    let ad_pair = |reg: u8, val: u64| -> u128 { (val as u128) | ((reg as u128) << 64) };
+    let dma_tag_end = |qwc: u32| -> u128 { (qwc as u128) | (7u128 << 28) };
+
+    // 1. Test VIF1 MSKPATH3(0/1) <-> GIF Path 3 lockstep streaming through a shared VRAM slot!
+    //    GIF chain holds TWO EOP=1 texture upload packets writing to the SAME scratch TBP=2048:
+    //    - Packet 1 uploads an 8x8 RED (#E02020) PSMCT32 texture (EOP=1)
+    //    - Packet 2 uploads an 8x8 BLUE (#2040E0) PSMCT32 texture (EOP=1)
+    //    VIF1 unmasks Path 3 -> masks Path 3 -> draws left half -> unmasks -> masks -> draws right half.
+    let mut m = Ps2Machine::new();
+    m.gs.fb_width = 320;
+    m.gs.fb_height = 224;
+    m.vif1.path3_masked = true; // Armed masked (same steady state as end of previous frame)
+
+    let make_tex_upload_pkt = |r: u8, g: u8, b: u8| -> Vec<u128> {
+        let mut qws = Vec::new();
+        // A+D setup (4 regs, EOP=0): BITBLTBUF (DBP=2048, DBW=1, DPSM=0), TRXPOS(0), TRXREG(8x8), TRXDIR(0)
+        qws.push(gif_tag(4, false, 0, 1, 0xE));
+        let bitblt = (2048u64 << 32) | (1u64 << 48);
+        qws.push(ad_pair(gs_reg::BITBLTBUF, bitblt));
+        qws.push(ad_pair(gs_reg::TRXPOS, 0));
+        qws.push(ad_pair(gs_reg::TRXREG, 8 | (8u64 << 32)));
+        qws.push(ad_pair(gs_reg::TRXDIR, 0));
+        // IMAGE transfer (8x8 = 64 pixels = 16 qwords, EOP=1!)
+        qws.push(gif_tag(16, true, 2, 0, 0));
+        let px = u32::from_le_bytes([r, g, b, 0x80]) as u128;
+        let qw = px | (px << 32) | (px << 64) | (px << 96);
+        for _ in 0..16 {
+            qws.push(qw);
+        }
+        qws
+    };
+
+    let mut gif_stream = Vec::new();
+    gif_stream.extend(make_tex_upload_pkt(0xE0, 0x20, 0x20)); // Batch 1: RED
+    gif_stream.extend(make_tex_upload_pkt(0x20, 0x40, 0xE0)); // Batch 2: BLUE
+
+    let gif_chain_addr = 0x0010_0000usize;
+    let write_qw = |ram: &mut [u8], addr: usize, qw: u128| {
+        ram[addr..addr + 16].copy_from_slice(&qw.to_le_bytes());
+    };
+    write_qw(
+        m.mem.ram_mut(),
+        gif_chain_addr,
+        dma_tag_end(gif_stream.len() as u32),
+    );
+    for (i, &qw) in gif_stream.iter().enumerate() {
+        write_qw(m.mem.ram_mut(), gif_chain_addr + 16 + i * 16, qw);
+    }
+
+    // Build VIF1 packet: MSKPATH3(0), MSKPATH3(1), DIRECT(draw left), FLUSHA, MSKPATH3(0), MSKPATH3(1), DIRECT(draw right)
+    let make_direct_draw = |x0: u64, x1: u64| -> Vec<u128> {
+        let mut qws = Vec::new();
+        qws.push(gif_tag(6, true, 0, 1, 0xE));
+        // TEX0_1: TBP0=2048, TBW=1, PSM=0 (PSMCT32), TW=3 (8px), TH=3 (8px), TCC=1
+        let tex0 = 2048u64 | (1u64 << 14) | (3u64 << 26) | (3u64 << 30) | (1u64 << 34);
+        qws.push(ad_pair(gs_reg::TEX0_1, tex0));
+        qws.push(ad_pair(gs_reg::PRIM, 6 | (1 << 4) | (1 << 8))); // SPRITE | TME | FST
+        qws.push(ad_pair(gs_reg::RGBAQ, 0x8080_8080));
+        qws.push(ad_pair(gs_reg::UV, 0));
+        qws.push(ad_pair(gs_reg::XYZ2, (x0 * 16) | ((20 * 16) << 16)));
+        qws.push(ad_pair(gs_reg::UV, (8 * 16) | ((8 * 16) << 16)));
+        qws.push(ad_pair(gs_reg::XYZ2, (x1 * 16) | ((120 * 16) << 16)));
+        // Fix nloop = 7 pairs
+        qws[0] = gif_tag(7, true, 0, 1, 0xE);
+        qws
+    };
+    let left_draw = make_direct_draw(10, 140);
+    let right_draw = make_direct_draw(180, 310);
+
+    let pack_vif_words = |w0: u32, w1: u32, w2: u32, w3: u32| -> u128 {
+        (w0 as u128) | ((w1 as u128) << 32) | ((w2 as u128) << 64) | ((w3 as u128) << 96)
+    };
+    let msk_off = 0x0600_0000u32;
+    let msk_on = 0x0600_8000u32;
+    let flusha = 0x1300_0000u32;
+    let direct_hdr = |qwc: usize| -> u32 { 0x5000_0000u32 | (qwc as u32 & 0xFFFF) };
+
+    let mut vif_qws = Vec::new();
+    vif_qws.push(pack_vif_words(
+        msk_off,
+        msk_on,
+        0,
+        direct_hdr(left_draw.len()),
+    ));
+    vif_qws.extend_from_slice(&left_draw);
+    vif_qws.push(pack_vif_words(
+        flusha,
+        msk_off,
+        msk_on,
+        direct_hdr(right_draw.len()),
+    ));
+    vif_qws.extend_from_slice(&right_draw);
+
+    let vif_chain_addr = 0x0011_0000usize;
+    write_qw(
+        m.mem.ram_mut(),
+        vif_chain_addr,
+        dma_tag_end(vif_qws.len() as u32),
+    );
+    for (i, &qw) in vif_qws.iter().enumerate() {
+        write_qw(m.mem.ram_mut(), vif_chain_addr + 16 + i * 16, qw);
+    }
+
+    // Kick ch=GIF FIRST (stays armed while path3_masked=true!), then ch=VIF1 SECOND!
+    m.dmac.write32(
+        0xA030,
+        gif_chain_addr as u32,
+        &mut m.mem,
+        &mut m.gs,
+        &mut m.hw.sif,
+        &mut m.vif0,
+        &mut m.vif1,
+        &mut m.vu0,
+        &mut m.vu1,
+    );
+    m.dmac.write32(
+        0xA000,
+        0x0105, // STR=1, MOD=1 (Chain)
+        &mut m.mem,
+        &mut m.gs,
+        &mut m.hw.sif,
+        &mut m.vif0,
+        &mut m.vif1,
+        &mut m.vu0,
+        &mut m.vu1,
+    );
+    assert_ne!(
+        m.dmac.channels[2].chcr & (1 << 8),
+        0,
+        "ch=GIF must stay armed while VIF1 Path 3 is masked"
+    );
+
+    m.dmac.write32(
+        0x9030,
+        vif_chain_addr as u32,
+        &mut m.mem,
+        &mut m.gs,
+        &mut m.hw.sif,
+        &mut m.vif0,
+        &mut m.vif1,
+        &mut m.vu0,
+        &mut m.vu1,
+    );
+    m.dmac.write32(
+        0x9000,
+        0x0105, // STR=1, MOD=1 (Chain)
+        &mut m.mem,
+        &mut m.gs,
+        &mut m.hw.sif,
+        &mut m.vif0,
+        &mut m.vif1,
+        &mut m.vu0,
+        &mut m.vu1,
+    );
+
+    assert_eq!(
+        m.dmac.channels[1].chcr & (1 << 8),
+        0,
+        "VIF1 DMA must finish"
+    );
+    assert_eq!(m.dmac.channels[2].chcr & (1 << 8), 0, "GIF DMA must finish");
+    assert_eq!(m.vif1.mskpath3_unmask_count, 2);
+    assert_eq!(m.vif1.mskpath3_mask_count, 2);
+    assert!(m.vif1.path3_masked);
+
+    // SW framebuffer must have RED on left (x=70, y=70) and BLUE on right (x=240, y=70)!
+    let mut sw_rgba = Vec::new();
+    m.gs.scanout_rgba(&mut sw_rgba);
+    let left_px = (70 * 320 + 70) * 4;
+    let right_px = (70 * 320 + 240) * 4;
+    assert_eq!(
+        &sw_rgba[left_px..left_px + 3],
+        &[0xE0, 0x20, 0x20],
+        "left quad must sample Batch 1 RED before Batch 2 overwrote TBP=2048"
+    );
+    assert_eq!(
+        &sw_rgba[right_px..right_px + 3],
+        &[0x20, 0x40, 0xE0],
+        "right quad must sample Batch 2 BLUE after second MSKPATH3(0)"
+    );
+
+    // Vulkan GPU must ALSO match (Batch 1 preserved via mid-frame tex_snapshot!)
+    if probe_vulkan().available {
+        let mut vk = VulkanGsRenderer::new(320, 224).expect("Vulkan init");
+        let mut gpu_rgba = Vec::new();
+        vk.render_scene(&m.gs, Some(&mut gpu_rgba))
+            .expect("Vulkan Path 3 interleaved render");
+        assert_eq!(&gpu_rgba[left_px..left_px + 3], &[0xE0, 0x20, 0x20]);
+        assert_eq!(&gpu_rgba[right_px..right_px + 3], &[0x20, 0x40, 0xE0]);
+
+        // 2. Verify PSMCT16 live offscreen RTT under `skip_main_fb_sw_raster=true` +
+        //    ALPHA_1=(2,2,0,0) opaque replace + DST_ALPHA=(0,1,1,1) mask + ATE discard!
+        let mut gs = GsState::new();
+        gs.fb_width = 320;
+        gs.fb_height = 224;
+        gs.skip_main_fb_sw_raster = true;
+
+        // Render a solid teal (#10C8A0) quad into an offscreen PSMCT16 (psm=0x02) RT at FBP=384 (0x300000)
+        // FRAME_1: FBP=384, FBW=4 (256px), PSM=0x02 (PSMCT16)
+        gs.write_internal_reg(gs_reg::FRAME_1, 384 | (4 << 16) | (0x02 << 24));
+        gs.write_internal_reg(gs_reg::PRIM, 6);
+        gs.write_internal_reg(gs_reg::RGBAQ, 0x80A0_C810);
+        gs.write_internal_reg(gs_reg::XYZ2, 0);
+        gs.write_internal_reg(gs_reg::XYZ2, (64 * 16) | ((64 * 16) << 16));
+
+        // Switch back to main 32-bit FB (FBP=0, FBW=5 -> 320px, PSM=0)
+        gs.write_internal_reg(gs_reg::FRAME_1, 5 << 16);
+        // Draw opaque orange (#F08020) quad with ABE=1, ALPHA_1=(2,2,0,0) and vertex alpha=0x00!
+        // On PS2 GS, (0-0)*As + Cs = Cs (must stay 100% opaque AND write DST_ALPHA=0x00!).
+        let alpha_opaque_replace = 2u64 | (2u64 << 2); // a=2, b=2, c=0, d=0
+        gs.write_internal_reg(gs_reg::ALPHA_1, alpha_opaque_replace);
+        gs.write_internal_reg(gs_reg::PRIM, 6 | (1 << 6)); // SPRITE | ABE
+        gs.write_internal_reg(gs_reg::RGBAQ, 0x0020_80F0); // A=0x00, R=0xF0, G=0x80, B=0x20
+        gs.write_internal_reg(gs_reg::XYZ2, 0);
+        gs.write_internal_reg(gs_reg::XYZ2, (320 * 16) | ((224 * 16) << 16));
+
+        // Write DST_ALPHA = 0x80 (1.0) ONLY in x=160..320 via FBMSK=0x00FFFFFF (alpha-only!)
+        gs.write_internal_reg(gs_reg::FRAME_1, (5 << 16) | (0x00FF_FFFFu64 << 32));
+        gs.write_internal_reg(gs_reg::PRIM, 6);
+        gs.write_internal_reg(gs_reg::RGBAQ, 0x8000_0000);
+        gs.write_internal_reg(gs_reg::XYZ2, 160 * 16);
+        gs.write_internal_reg(gs_reg::XYZ2, (320 * 16) | ((224 * 16) << 16));
+
+        // Composite the live PSMCT16 offscreen RT (tbp0 = 384*32 = 12288) across the full screen
+        // using ALPHA_1=(0,1,1,1) (Cs*Ad + Cd*(1-Ad)): left half (Ad=0) stays orange, right half (Ad=1) becomes teal!
+        gs.write_internal_reg(gs_reg::FRAME_1, 5 << 16);
+        let alpha_dst_mix = (1u64 << 2) | (1u64 << 4) | (1u64 << 6); // a=0, b=1, c=1, d=1
+        gs.write_internal_reg(gs_reg::ALPHA_1, alpha_dst_mix);
+        let tex0_rtt16 =
+            12288u64 | (4u64 << 14) | (0x02u64 << 20) | (6u64 << 26) | (6u64 << 30) | (1u64 << 34);
+        gs.write_internal_reg(gs_reg::TEX0_1, tex0_rtt16);
+        gs.write_internal_reg(gs_reg::PRIM, 6 | (1 << 4) | (1 << 6) | (1 << 8));
+        gs.write_internal_reg(gs_reg::RGBAQ, 0x8080_8080);
+        gs.write_internal_reg(gs_reg::UV, 0);
+        gs.write_internal_reg(gs_reg::XYZ2, 0);
+        gs.write_internal_reg(gs_reg::UV, (64 * 16) | ((64 * 16) << 16));
+        gs.write_internal_reg(gs_reg::XYZ2, (320 * 16) | ((224 * 16) << 16));
+
+        let mut gpu2 = Vec::new();
+        vk.render_scene(&gs, Some(&mut gpu2))
+            .expect("Vulkan PSMCT16 RTT + DST_ALPHA render");
+        let p_left = (112 * 320 + 80) * 4;
+        let p_right = (112 * 320 + 240) * 4;
+        assert_eq!(
+            &gpu2[p_left..p_left + 4],
+            &[0xF0, 0x80, 0x20, 0xFF],
+            "left half (Ad=0) must remain opaque orange from ALPHA_1=(2,2,0,0) with opaque scanout alpha"
+        );
+        assert!(
+            gpu2[p_right] <= 0x20 && gpu2[p_right + 1] >= 0xB8 && gpu2[p_right + 2] >= 0x90,
+            "right half (Ad=1) must sample live PSMCT16 teal offscreen RTT: got {:?}",
+            &gpu2[p_right..p_right + 4]
+        );
+    }
+}

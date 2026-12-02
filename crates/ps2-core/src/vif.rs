@@ -67,6 +67,11 @@ pub struct VifUnit {
     pub packets_processed: u64,
     pub mscal_launches: u64,
     pub unpack_qwords: u64,
+    pub path3_masked: bool,
+    pub path3_unmask_event: bool,
+    pub mskpath3_mask_count: u64,
+    pub mskpath3_unmask_count: u64,
+    pub flusha_count: u64,
     pub irq_pending: bool,
     pending_irq_on_idle: bool,
     transfer: VifTransfer,
@@ -99,6 +104,11 @@ impl VifUnit {
             packets_processed: 0,
             mscal_launches: 0,
             unpack_qwords: 0,
+            path3_masked: false,
+            path3_unmask_event: false,
+            mskpath3_mask_count: 0,
+            mskpath3_unmask_count: 0,
+            flusha_count: 0,
             irq_pending: false,
             pending_irq_on_idle: false,
             transfer: VifTransfer::Idle,
@@ -115,6 +125,13 @@ impl VifUnit {
         let pending = self.irq_pending;
         self.irq_pending = false;
         pending
+    }
+
+    #[inline]
+    pub fn take_path3_unmask_event(&mut self) -> bool {
+        let ev = self.path3_unmask_event;
+        self.path3_unmask_event = false;
+        ev
     }
 
     /// Reads a 32-bit VIF0/VIF1 MMIO register (`offset` relative to `0x1000_3800` or `0x1000_3C00`).
@@ -155,6 +172,8 @@ impl VifUnit {
                     self.transfer = VifTransfer::Idle;
                     self.irq_pending = false;
                     self.pending_irq_on_idle = false;
+                    self.path3_masked = false;
+                    self.path3_unmask_event = false;
                 }
                 if (val & 8) != 0 {
                     self.stat &= !((1 << 6) | (1 << 11) | (1 << 12) | (1 << 13));
@@ -374,11 +393,25 @@ impl VifUnit {
             }
             0x04 => self.itop = imm & 0x3FF,
             0x05 => self.mode = (imm & 3) as u32,
+            0x06 => {
+                // MSKPATH3: bit 15 of imm masks/unmasks GIF Path 3!
+                let mask = (imm & 0x8000) != 0;
+                self.path3_masked = mask;
+                if mask {
+                    self.mskpath3_mask_count += 1;
+                } else {
+                    self.mskpath3_unmask_count += 1;
+                    self.path3_unmask_event = true;
+                }
+            }
             0x07 => {
                 self.mark = imm as u32;
                 self.stat |= 1 << 6; // MRK
             }
-            0x10 | 0x11 | 0x13 => {} // FLUSHE / FLUSH / FLUSHA
+            0x10 | 0x11 => {} // FLUSHE / FLUSH
+            0x13 => {
+                self.flusha_count += 1; // FLUSHA
+            }
             0x14 | 0x15 => self.launch_vu(imm, vu, gs), // MSCAL / MSCALF
             0x17 => {
                 // MSCNT: continue VU microprogram from current PC

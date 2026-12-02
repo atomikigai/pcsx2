@@ -930,11 +930,7 @@ impl GsState {
             for x in 0..w {
                 let dst = row_dst + x * 4;
                 let mut rgba = self.read_texel_at(tex0, x, y);
-                if tex0.psm == 0x02 {
-                    rgba[3] = if rgba[3] != 0 { 0xFF } else { 0x80 };
-                } else {
-                    rgba[3] = norm_alpha(rgba[3]);
-                }
+                rgba[3] = norm_alpha(rgba[3]);
                 out[dst..dst + 4].copy_from_slice(&rgba);
             }
         }
@@ -1105,7 +1101,7 @@ impl GsState {
             std::mem::swap(&mut self.last_completed_tex_snaps, &mut self.tex_snapshots);
             for (_, mut buf) in self.tex_snapshots.drain(..) {
                 buf.clear();
-                if self.tex_snap_pool.len() < 256 {
+                if self.tex_snap_pool.len() < 512 {
                     self.tex_snap_pool.push(buf);
                 }
             }
@@ -1248,6 +1244,12 @@ impl GsState {
 
     /// Feeds a 128-bit qword into the GIF stream (Path 3 DMA or FIFO).
     pub fn push_gif_qword(&mut self, qword: u128) {
+        let _ = self.push_gif_qword_is_eop(qword);
+    }
+
+    /// Feeds a 128-bit qword into the GIF stream and returns `true` when this qword
+    /// completes a GIF packet whose `GIFtag.EOP` bit is set (used by Path 3 arbitration).
+    pub fn push_gif_qword_is_eop(&mut self, qword: u128) -> bool {
         self.stats.qwords_received += 1;
 
         let Some(tag) = self.gif_state.active_tag else {
@@ -1262,8 +1264,9 @@ impl GsState {
                     loops_remaining: tag.nloop,
                     reg_index: 0,
                 };
+                return false;
             }
-            return;
+            return tag.eop;
         };
 
         match tag.format {
@@ -1277,6 +1280,7 @@ impl GsState {
                         self.gif_state.loops_remaining.saturating_sub(1);
                     if self.gif_state.loops_remaining == 0 {
                         self.gif_state.active_tag = None;
+                        return tag.eop;
                     }
                 }
             }
@@ -1297,6 +1301,7 @@ impl GsState {
                 }
                 if self.gif_state.loops_remaining == 0 {
                     self.gif_state.active_tag = None;
+                    return tag.eop;
                 }
             }
             GifFormat::Image | GifFormat::Disable => {
@@ -1305,9 +1310,11 @@ impl GsState {
                 self.gif_state.loops_remaining = self.gif_state.loops_remaining.saturating_sub(1);
                 if self.gif_state.loops_remaining == 0 {
                     self.gif_state.active_tag = None;
+                    return tag.eop;
                 }
             }
         }
+        false
     }
 
     fn handle_packed_qword(&mut self, desc: u8, qword: u128) {
@@ -1684,7 +1691,7 @@ impl GsState {
                 self.tex_snap_index.iter().find(|(k, _)| *k == run.key)
             {
                 existing
-            } else if self.tex_snapshots.len() < 256 {
+            } else if self.tex_snapshots.len() < 1024 {
                 let clut = if dc.clut_id != u16::MAX {
                     self.clut_snapshots.get(dc.clut_id as usize)
                 } else {
@@ -1710,11 +1717,17 @@ impl GsState {
             }
         }
 
-        // Clear the overwritten pages from `tex_read_pages`; future draws re-mark them.
+        // Only clear a 4 KiB page bit when `dst_start..dst_end` fully covers that page;
+        // partial-page writes (e.g. packed 256B CLUTs / small PSMT4 textures sharing a 4 KiB
+        // page) must leave the bit set so other textures on the same page remain protected!
         let first = dst_start >> 12;
         let last = ((dst_end - 1) >> 12).min(1023);
         for page in first..=last {
-            self.tex_read_pages[page >> 6] &= !(1u64 << (page & 63));
+            let page_start = page << 12;
+            let page_end = page_start + 4096;
+            if dst_start <= page_start && dst_end >= page_end {
+                self.tex_read_pages[page >> 6] &= !(1u64 << (page & 63));
+            }
         }
         if let Some(t) = t0 {
             self.prof_tex_snap_ns = self
@@ -2085,6 +2098,15 @@ impl GsState {
         }
     }
 
+    #[inline]
+    fn active_fb_psm(&self) -> u8 {
+        if self.is_ctxt2() {
+            self.ctx2.fb_psm
+        } else {
+            self.fb_psm
+        }
+    }
+
     fn write_hwreg_u64(&mut self, value: u64) {
         if !self.trx_active {
             return;
@@ -2237,8 +2259,28 @@ impl GsState {
     }
 
     #[inline(always)]
-    fn should_skip_sw_raster(&self) -> bool {
-        self.skip_main_fb_sw_raster
+    fn should_skip_sw_raster_prim(&self, prim: PrimKind) -> bool {
+        if !self.skip_main_fb_sw_raster {
+            return false;
+        }
+        // Keep lightweight 16-bit offscreen RTTs (256x256 PSMCT16/PSMCT16S car reflections and
+        // shadow maps) AND full-screen Z-buffer clears live in CPU VRAM so offscreen 16-bit RTTs
+        // test against a clean Z-buffer instead of stale depth blocks from prior frames.
+        let psm = self.active_fb_psm();
+        if psm == 0x02 || psm == 0x0A {
+            return false;
+        }
+        if prim == PrimKind::Sprite {
+            let attrs = self.active_prim_attrs();
+            let textured = ((attrs >> 4) & 1) != 0;
+            let alpha_blend = ((attrs >> 6) & 1) != 0;
+            let test = self.active_test();
+            let zbuf = self.active_zbuf();
+            if !textured && !alpha_blend && test.zte && test.ztst == 1 && !zbuf.zmsk {
+                return false;
+            }
+        }
+        true
     }
 
     fn push_vertex(&mut self, raw_x_fixed: i32, raw_y_fixed: i32, z: u32, kick: bool) {
@@ -2295,7 +2337,7 @@ impl GsState {
 
         let kind = PrimKind::from_bits(self.prim_raw as u8);
         let gouraud = ((attrs >> 3) & 1) != 0;
-        let skip_sw = self.should_skip_sw_raster();
+        let skip_sw = self.should_skip_sw_raster_prim(kind);
 
         match kind {
             PrimKind::Point => {
@@ -2571,12 +2613,52 @@ impl GsState {
         if !write_fb {
             return false;
         }
-        let offset = addr_psmct32_blk(fb_base >> 8, (fb_w >> 6).max(1) as usize, xu, yu);
+        let fb_psm = self.active_fb_psm();
+        let fbp_blk = fb_base >> 8;
+        let fbw_pages = (fb_w >> 6).max(1) as usize;
         if fb_mask == 0xFFFF_FFFF {
             return true;
         }
         let attrs = self.active_prim_attrs();
         let abe = ((attrs >> 6) & 1) != 0;
+        if fb_psm == 0x02 || fb_psm == 0x0A {
+            let off16 = if fb_psm == 0x0A {
+                addr_psmct16s_blk(fbp_blk, fbw_pages, xu, yu)
+            } else {
+                addr_psmct16_blk(fbp_blk, fbw_pages, xu, yu)
+            };
+            let dst_p = u16::from_le_bytes([self.vram[off16], self.vram[off16 + 1]]);
+            let dst = [
+                ((dst_p & 0x1F) as u8) << 3,
+                (((dst_p >> 5) & 0x1F) as u8) << 3,
+                (((dst_p >> 10) & 0x1F) as u8) << 3,
+                if (dst_p & 0x8000) != 0 { 0x80 } else { 0 },
+            ];
+            let blended = if abe {
+                self.active_alpha().blend(rgba, dst)
+            } else {
+                rgba
+            };
+            let src_p = ((blended[0] >> 3) as u16)
+                | (((blended[1] >> 3) as u16) << 5)
+                | (((blended[2] >> 3) as u16) << 10)
+                | if !alpha_ok && test.afail == 3 {
+                    dst_p & 0x8000
+                } else if blended[3] >= 0x80 {
+                    0x8000
+                } else {
+                    0
+                };
+            let out_p = if fb_mask != 0 {
+                let m16 = fb_mask_to_u16(fb_mask);
+                (dst_p & m16) | (src_p & !m16)
+            } else {
+                src_p
+            };
+            self.vram[off16..off16 + 2].copy_from_slice(&out_p.to_le_bytes());
+            return true;
+        }
+        let offset = addr_psmct32_blk(fbp_blk, fbw_pages, xu, yu);
         let dst = [
             self.vram[offset],
             self.vram[offset + 1],
@@ -2618,6 +2700,10 @@ impl GsState {
     fn write_pixel_hoisted(
         &mut self,
         xu: usize,
+        yu: usize,
+        fbp_blk: usize,
+        fbw_pages: usize,
+        fb_psm: u8,
         z_shadow_row: usize,
         fb_row: &Psmct32Row,
         z_row: &Psmct32Row,
@@ -2667,6 +2753,43 @@ impl GsState {
             return false;
         }
         if fb_mask == 0xFFFF_FFFF {
+            return true;
+        }
+        if fb_psm == 0x02 || fb_psm == 0x0A {
+            let off16 = if fb_psm == 0x0A {
+                addr_psmct16s_blk(fbp_blk, fbw_pages, xu, yu)
+            } else {
+                addr_psmct16_blk(fbp_blk, fbw_pages, xu, yu)
+            };
+            let dst_p = u16::from_le_bytes([self.vram[off16], self.vram[off16 + 1]]);
+            let blended = if abe {
+                let dst = [
+                    ((dst_p & 0x1F) as u8) << 3,
+                    (((dst_p >> 5) & 0x1F) as u8) << 3,
+                    (((dst_p >> 10) & 0x1F) as u8) << 3,
+                    if (dst_p & 0x8000) != 0 { 0x80 } else { 0 },
+                ];
+                alpha.blend(rgba, dst)
+            } else {
+                rgba
+            };
+            let src_p = ((blended[0] >> 3) as u16)
+                | (((blended[1] >> 3) as u16) << 5)
+                | (((blended[2] >> 3) as u16) << 10)
+                | if !alpha_ok && test.afail == 3 {
+                    dst_p & 0x8000
+                } else if blended[3] >= 0x80 {
+                    0x8000
+                } else {
+                    0
+                };
+            let out_p = if fb_mask != 0 {
+                let m16 = fb_mask_to_u16(fb_mask);
+                (dst_p & m16) | (src_p & !m16)
+            } else {
+                src_p
+            };
+            self.vram[off16..off16 + 2].copy_from_slice(&out_p.to_le_bytes());
             return true;
         }
         let offset = fb_row.offset(xu);
@@ -2730,8 +2853,11 @@ impl GsState {
             }
         }
 
+        let fb_psm = self.active_fb_psm();
+        let fb_is_16 = fb_psm == 0x02 || fb_psm == 0x0A;
+
         // Fast Path 1: Opaque flat sprite / full-screen color clear (+ optional Z-always clear!)
-        if !test.ate && !textured && !alpha_blend && (!test.zte || test.ztst == 1) {
+        if !fb_is_16 && !test.ate && !textured && !alpha_blend && (!test.zte || test.ztst == 1) {
             let write_z = test.zte && !zbuf.zmsk;
             let write_c = fb_mask == 0;
             if write_c || fb_mask == 0xFFFF_FFFF {
@@ -2793,7 +2919,8 @@ impl GsState {
         let tex_is_32_or_24 = tex0.psm == 0x00 || tex0.psm == 0x01;
 
         // Fast Path 2: Hoisted fixed-point 16.16 PSMCT32 textured span (offscreen RTT blur/bloom passes)
-        if textured
+        if !fb_is_16
+            && textured
             && tex0.psm == 0x00
             && !test.ate
             && (!test.zte || (test.ztst == 1 && zbuf.zmsk))
@@ -2922,6 +3049,10 @@ impl GsState {
                 };
                 if self.write_pixel_hoisted(
                     xu,
+                    yu,
+                    fbp_blk,
+                    fbw_pages,
+                    fb_psm,
                     z_shadow_row,
                     &fb_row,
                     &z_row,
@@ -3016,6 +3147,29 @@ impl GsState {
         let dy01 = (v1.y - v0.y) as i64;
         let dx01 = (v0.x - v1.x) as i64;
 
+        // Top-left fill rule (PS2 GS / D3D tie-breaking): prevents double-rasterizing shared
+        // edges on adjacent alpha-blended triangles (which otherwise produces grid/seam artifacts).
+        let is_top_left = |ax: i32, ay: i32, bx: i32, by: i32| -> bool {
+            let dy = by - ay;
+            let dx = bx - ax;
+            dy > 0 || (dy == 0 && dx < 0)
+        };
+        let bias0 = if is_top_left(v1.x, v1.y, v2.x, v2.y) {
+            0i64
+        } else {
+            -1i64
+        };
+        let bias1 = if is_top_left(v2.x, v2.y, v0.x, v0.y) {
+            0i64
+        } else {
+            -1i64
+        };
+        let bias2 = if is_top_left(v0.x, v0.y, v1.x, v1.y) {
+            0i64
+        } else {
+            -1i64
+        };
+
         let mut w0_row = edge(v1.x, v1.y, v2.x, v2.y, min_x, min_y);
         let mut w1_row = edge(v2.x, v2.y, v0.x, v0.y, min_x, min_y);
         let mut w2_row = edge(v0.x, v0.y, v1.x, v1.y, min_x, min_y);
@@ -3031,10 +3185,17 @@ impl GsState {
                 self.zbuf_shadow.resize(needed, 0);
             }
         }
+        let fb_psm = self.active_fb_psm();
         let attrs = self.active_prim_attrs();
         let textured = ((attrs >> 4) & 1) != 0;
         let alpha_blend = ((attrs >> 6) & 1) != 0;
-        let use_slow_pixel = test.zte || test.ate || textured || alpha_blend || fb_mask != 0;
+        let use_slow_pixel = fb_psm == 0x02
+            || fb_psm == 0x0A
+            || test.zte
+            || test.ate
+            || textured
+            || alpha_blend
+            || fb_mask != 0;
         let alpha = self.active_alpha();
         let tex0 = self.active_tex0();
         let clamp = self.active_clamp();
@@ -3075,7 +3236,7 @@ impl GsState {
             let mut w1 = w1_row;
             let mut w2 = w2_row;
             for x in min_x..=max_x {
-                if (w0 | w1 | w2) >= 0 {
+                if ((w0 + bias0) | (w1 + bias1) | (w2 + bias2)) >= 0 {
                     let xu = x as usize;
                     let f0 = (w0 as f32) * inv_area;
                     let f1 = (w1 as f32) * inv_area;
@@ -3104,6 +3265,10 @@ impl GsState {
                         let z = (f0 * v0_z + f1 * v1_z + f2 * v2_z).max(0.0) as u32;
                         if self.write_pixel_hoisted(
                             xu,
+                            yu,
+                            fbp_blk,
+                            fbw_pages,
+                            fb_psm,
                             z_shadow_row,
                             &fb_row,
                             &z_row,
@@ -3181,4 +3346,14 @@ impl GsState {
             }
         }
     }
+}
+
+/// Converts a 32-bit GS `FRAME.FBMSK` (`RGBA8888` bitmask) into a 16-bit `PSMCT16`/`PSMCT16S` (`RGB5A1`) bitmask.
+#[inline]
+const fn fb_mask_to_u16(fb_mask: u32) -> u16 {
+    let r = ((fb_mask >> 3) & 0x1F) as u16;
+    let g = (((fb_mask >> 11) & 0x1F) as u16) << 5;
+    let b = (((fb_mask >> 19) & 0x1F) as u16) << 10;
+    let a = (((fb_mask >> 31) & 1) as u16) << 15;
+    r | g | b | a
 }

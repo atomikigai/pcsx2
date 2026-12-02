@@ -710,6 +710,14 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 }
             }
             if inspect_draws {
+                println!(
+                    "PATH3 SYNC: gif_mode=0x{:X} vif1(path3_masked={} msk_on={} msk_off={} flusha={})",
+                    machine.hw.gif_mode,
+                    u8::from(machine.vif1.path3_masked),
+                    machine.vif1.mskpath3_mask_count,
+                    machine.vif1.mskpath3_unmask_count,
+                    machine.vif1.flusha_count,
+                );
                 let dcs = machine.gs.presentable_draw_calls();
                 type SpriteKey = (usize, u32, bool, bool, usize, u8, u32, u32, bool);
                 type SpriteSummary = (usize, f32, f32, f32, f32, [u8; 4], u8, u8, u8, u8, u8);
@@ -759,7 +767,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                         tex, abe, snapped
                     );
                 }
-                // Also print last 25 draws on primary FB!
+                // Also print 3D texture descriptor stats + last 25 draws on primary FB!
                 let primary_fb = machine
                     .gs
                     .disp_base_bytes
@@ -768,6 +776,156 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     .iter()
                     .filter(|d| d.fb_base_bytes == primary_fb)
                     .collect();
+                #[derive(PartialEq, Eq, PartialOrd, Ord)]
+                struct Tex3dKey {
+                    psm: u8,
+                    cpsm: u8,
+                    csm: bool,
+                    csa: u8,
+                    cld: u8,
+                    tfx: u8,
+                    tcc: bool,
+                    wms: u8,
+                    wmt: u8,
+                    tbp: usize,
+                    cbp: usize,
+                    tbw: u32,
+                    tw: u32,
+                    th: u32,
+                    snap: bool,
+                }
+                let mut tex3d: std::collections::BTreeMap<Tex3dKey, usize> =
+                    std::collections::BTreeMap::new();
+                let mut psm_counts: std::collections::BTreeMap<(u8, u8, bool, u8, u8), usize> =
+                    std::collections::BTreeMap::new();
+                for dc in &prim_dcs {
+                    if dc.textured {
+                        *psm_counts
+                            .entry((
+                                dc.tex0.psm,
+                                dc.tex0.cpsm,
+                                dc.tex0.csm,
+                                dc.tex0.cld,
+                                dc.tex0.tfx,
+                            ))
+                            .or_insert(0) += 1;
+                        *tex3d
+                            .entry(Tex3dKey {
+                                psm: dc.tex0.psm,
+                                cpsm: dc.tex0.cpsm,
+                                csm: dc.tex0.csm,
+                                csa: dc.tex0.csa,
+                                cld: dc.tex0.cld,
+                                tfx: dc.tex0.tfx,
+                                tcc: dc.tex0.tcc,
+                                wms: dc.clamp_1.wms,
+                                wmt: dc.clamp_1.wmt,
+                                tbp: dc.tex0.tbp0_bytes,
+                                cbp: dc.tex0.cbp_bytes,
+                                tbw: dc.tex0.tbw_px,
+                                tw: dc.tex0.width,
+                                th: dc.tex0.height,
+                                snap: dc.tex_snap_id != u16::MAX,
+                            })
+                            .or_insert(0) += 1;
+                    }
+                }
+                println!("3D TEX FORMATS (psm, cpsm, csm, cld, tfx) -> draw_count:");
+                for ((psm, cpsm, csm, cld, tfx), cnt) in &psm_counts {
+                    println!(
+                        "  psm=0x{psm:02X} cpsm=0x{cpsm:02X} csm={} cld={cld} tfx={tfx} -> {cnt}",
+                        u8::from(*csm)
+                    );
+                }
+                let mut tex3d_sorted: Vec<_> = tex3d.into_iter().collect();
+                tex3d_sorted.sort_by_key(|a| std::cmp::Reverse(a.1));
+                println!("TOP 25 3D TEXTURES on fb=0x{primary_fb:06X}:");
+                for (k, cnt) in tex3d_sorted.iter().take(25) {
+                    println!(
+                        "  cnt={cnt:5} psm=0x{:02X} cpsm=0x{:02X} csm={} csa={:2} cld={} tfx={} tcc={} clamp=({},{}) tbp=0x{:06X} cbp=0x{:06X} tbw={} {}x{} snap={}",
+                        k.psm,
+                        k.cpsm,
+                        u8::from(k.csm),
+                        k.csa,
+                        k.cld,
+                        k.tfx,
+                        u8::from(k.tcc),
+                        k.wms,
+                        k.wmt,
+                        k.tbp,
+                        k.cbp,
+                        k.tbw,
+                        k.tw,
+                        k.th,
+                        k.snap
+                    );
+                }
+                // Dump actual CLUT entries & sample texels of top 5 paletted 3D textures!
+                println!("SAMPLE PALETTES OF TOP 5 PALETTED 3D TEXTURES:");
+                for (k, cnt) in tex3d_sorted
+                    .iter()
+                    .filter(|(k, _)| matches!(k.psm, 0x13 | 0x14))
+                    .take(5)
+                {
+                    if let Some(dc) = prim_dcs.iter().find(|d| {
+                        d.textured && d.tex0.tbp0_bytes == k.tbp && d.tex0.cbp_bytes == k.cbp
+                    }) {
+                        let clut = machine.gs.presentable_clut(dc.clut_id);
+                        let mut rgba = Vec::new();
+                        machine
+                            .gs
+                            .decode_texture_rgba_into_with_clut(&dc.tex0, clut, &mut rgba);
+                        let snap = machine.gs.presentable_tex_snapshot(dc.tex_snap_id);
+                        let pal_preview: Vec<[u8; 4]> = if let Some(p) = clut {
+                            p[..8].to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        let raw_cbp = &machine.gs.vram()[k.cbp..k.cbp + 32];
+                        println!(
+                            "  cnt={cnt} psm=0x{:02X} tbp=0x{:06X} cbp=0x{:06X} clut_id={} snap={} pal[0..8]={:?} raw_cbp[0..16]={:02X?}",
+                            k.psm,
+                            k.tbp,
+                            k.cbp,
+                            dc.clut_id,
+                            snap.is_some(),
+                            pal_preview,
+                            &raw_cbp[..16]
+                        );
+                    }
+                }
+                // Histogram of (abe, alpha_1, fb_mask, ate, atst, afail, aref) on primary FB
+                let mut blend_hist = std::collections::BTreeMap::<
+                    (bool, u8, u8, u8, u8, u32, bool, u8, u8, u8),
+                    usize,
+                >::new();
+                for dc in &prim_dcs {
+                    let k = (
+                        dc.alpha_blend,
+                        dc.alpha_1.a,
+                        dc.alpha_1.b,
+                        dc.alpha_1.c,
+                        dc.alpha_1.d,
+                        dc.fb_mask,
+                        dc.test_1.ate,
+                        dc.test_1.atst,
+                        dc.test_1.afail,
+                        dc.test_1.aref,
+                    );
+                    *blend_hist.entry(k).or_default() += 1;
+                }
+                let mut blend_sorted: Vec<_> = blend_hist.into_iter().collect();
+                blend_sorted.sort_by_key(|a| std::cmp::Reverse(a.1));
+                println!("ALPHA/MASK/ATE HISTOGRAM on primary fb=0x{primary_fb:06X}:");
+                for ((abe, a, b, c, d, fbmsk, ate, atst, afail, aref), cnt) in
+                    blend_sorted.iter().take(20)
+                {
+                    println!(
+                        "  cnt={cnt:5} abe={} alpha=({a},{b},{c},{d}) fbmsk=0x{fbmsk:08X} ate={} atst={atst} afail={afail} aref={aref}",
+                        u8::from(*abe),
+                        u8::from(*ate)
+                    );
+                }
                 println!(
                     "LAST 25 DRAWS on primary fb=0x{primary_fb:06X} (total={}):",
                     prim_dcs.len()

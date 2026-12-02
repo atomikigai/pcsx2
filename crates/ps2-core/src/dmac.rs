@@ -102,6 +102,18 @@ pub struct Dmac {
     pub prof_gif_ns: u64,
     sif0_end: bool,
     to_ipu_end: bool,
+    // Streaming state for VIF1 <-> GIF Path 3 interleaved texture streaming (`MSKPATH3`).
+    vif1_end: bool,
+    vif1_mode: u8,
+    vif1_start_addr: u32,
+    vif1_total_qwc: u32,
+    vif1_word_buf: [u32; 4],
+    vif1_word_idx: u8,
+    vif1_word_len: u8,
+    gif_end: bool,
+    gif_mode: u8,
+    gif_start_addr: u32,
+    gif_total_qwc: u32,
     log: Vec<DmaTransferEvent>,
 }
 
@@ -130,6 +142,17 @@ impl Dmac {
             prof_gif_ns: 0,
             sif0_end: false,
             to_ipu_end: false,
+            vif1_end: false,
+            vif1_mode: 0,
+            vif1_start_addr: 0,
+            vif1_total_qwc: 0,
+            vif1_word_buf: [0; 4],
+            vif1_word_idx: 0,
+            vif1_word_len: 0,
+            gif_end: false,
+            gif_mode: 0,
+            gif_start_addr: 0,
+            gif_total_qwc: 0,
             log: Vec::with_capacity(MAX_DMA_LOG),
         }
     }
@@ -272,6 +295,24 @@ impl Dmac {
         }
         if ch_id == DmaChannelId::FromIpu {
             self.pump_from_ipu_dma(mem, ipu);
+            return;
+        }
+        if ch_id == DmaChannelId::Vif1 {
+            self.vif1_end = false;
+            self.vif1_mode = mode;
+            self.vif1_start_addr = start_addr;
+            self.vif1_total_qwc = 0;
+            self.vif1_word_idx = 0;
+            self.vif1_word_len = 0;
+            self.pump_vif1_gif_interleaved(mem, gs, vif1, vu1);
+            return;
+        }
+        if ch_id == DmaChannelId::Gif {
+            self.gif_end = false;
+            self.gif_mode = mode;
+            self.gif_start_addr = start_addr;
+            self.gif_total_qwc = 0;
+            self.pump_vif1_gif_interleaved(mem, gs, vif1, vu1);
             return;
         }
 
@@ -691,6 +732,347 @@ impl Dmac {
         }
         ch.chcr = (ch.chcr & !(3 << 4)) | ((asp as u32) << 4);
         total_qwc
+    }
+
+    /// Arbitrates concurrent `VIF1` (Path 1/2) and `GIF` (Path 3) DMA channels using PS2
+    /// `VIF1 MSKPATH3(0/1)` lockstep streaming so games like *NFS Most Wanted* stream multi-MiB
+    /// textures & CLUTs through a small scratch VRAM region without overwriting active textures.
+    fn pump_vif1_gif_interleaved(
+        &mut self,
+        mem: &MemoryMap,
+        gs: &mut GsState,
+        vif1: &mut VifUnit,
+        vu1: &mut VuUnit,
+    ) {
+        let mut guard = 0u32;
+        while guard < 16_384 {
+            guard += 1;
+            let vif1_active = (self.channels[DmaChannelId::Vif1 as usize].chcr & (1 << 8)) != 0;
+            let gif_active = (self.channels[DmaChannelId::Gif as usize].chcr & (1 << 8)) != 0;
+            if !vif1_active && !gif_active {
+                break;
+            }
+            if gif_active && !vif1.path3_masked {
+                let t0 = self.prof_enabled.then(std::time::Instant::now);
+                self.pump_gif_one_eop_packet(mem, gs);
+                if let Some(t) = t0 {
+                    self.prof_gif_ns = self.prof_gif_ns.wrapping_add(t.elapsed().as_nanos() as u64);
+                }
+                if !vif1_active {
+                    continue;
+                }
+            }
+            if !vif1_active {
+                // GIF is armed while VIF1 left Path 3 masked: wait for next VIF1 kick.
+                break;
+            }
+            let t0 = self.prof_enabled.then(std::time::Instant::now);
+            let _hit_unmask = self.pump_vif1_until_path3_unmask(mem, vif1, vu1, gs);
+            if let Some(t) = t0 {
+                self.prof_vif1_ns = self
+                    .prof_vif1_ns
+                    .wrapping_add(t.elapsed().as_nanos() as u64);
+            }
+        }
+    }
+
+    /// Pulls qwords from `ch=GIF` (Path 3) into `gs` until a `GIFtag` with `EOP=1` completes
+    /// or the GIF DMA transfer ends.
+    fn pump_gif_one_eop_packet(&mut self, mem: &MemoryMap, gs: &mut GsState) {
+        while let Some(qw) = self.pull_one_gif_qword(mem) {
+            if gs.push_gif_qword_is_eop(qw) {
+                break;
+            }
+        }
+    }
+
+    fn pull_one_gif_qword(&mut self, mem: &MemoryMap) -> Option<u128> {
+        let idx = DmaChannelId::Gif as usize;
+        if (self.channels[idx].chcr & (1 << 8)) == 0 {
+            return None;
+        }
+        let mode = self.gif_mode;
+        if mode == 0 {
+            if self.channels[idx].qwc == 0 {
+                let qwc = self.gif_total_qwc;
+                self.finish_streaming_channel(DmaChannelId::Gif, mode, self.gif_start_addr, qwc);
+                return None;
+            }
+            let addr = Self::dma_addr_to_vaddr(self.channels[idx].madr);
+            let qw = mem.read_u128_raw(resolve_ee_addr(addr));
+            self.channels[idx].madr = self.channels[idx].madr.wrapping_add(16);
+            self.channels[idx].qwc -= 1;
+            self.gif_total_qwc += 1;
+            self.total_qwords += 1;
+            if self.channels[idx].qwc == 0 {
+                let qwc = self.gif_total_qwc;
+                self.finish_streaming_channel(DmaChannelId::Gif, mode, self.gif_start_addr, qwc);
+            }
+            return Some(qw);
+        }
+
+        // Chain mode (`MOD == 1`)
+        let mut tag_steps = 0u32;
+        while self.channels[idx].qwc == 0 && tag_steps < 4096 {
+            tag_steps += 1;
+            if self.gif_end {
+                self.gif_end = false;
+                let qwc = self.gif_total_qwc;
+                self.finish_streaming_channel(DmaChannelId::Gif, mode, self.gif_start_addr, qwc);
+                return None;
+            }
+            let ch = &mut self.channels[idx];
+            let mut asp = ((ch.chcr >> 4) & 3) as u8;
+            let tag_vaddr = Self::dma_addr_to_vaddr(ch.tadr);
+            let tag_qw = mem.read_u128_raw(resolve_ee_addr(tag_vaddr));
+            let tag_lo = tag_qw as u64;
+            let qwc = (tag_lo & 0xFFFF) as u32;
+            let id = ((tag_lo >> 28) & 0x7) as u8;
+            let irq = ((tag_lo >> 31) & 1) != 0;
+            let next_addr = ((tag_lo >> 32) & 0xFFFF_FFF0) as u32;
+            ch.chcr = (ch.chcr & 0xFFFF) | (((tag_lo >> 16) as u32) << 16);
+
+            let (data_src, next_tadr, end_chain) = match id {
+                0 => (next_addr, ch.tadr.wrapping_add(16), true), // REFE
+                1 => (
+                    ch.tadr.wrapping_add(16),
+                    ch.tadr.wrapping_add(16 + qwc * 16),
+                    false,
+                ), // CNT
+                2 => (ch.tadr.wrapping_add(16), next_addr, false), // NEXT
+                3 | 4 => (next_addr, ch.tadr.wrapping_add(16), false), // REF / REFS
+                5 => {
+                    let ret = ch.tadr.wrapping_add(16 + qwc * 16);
+                    if asp == 0 {
+                        ch.asr0 = ret;
+                        asp = 1;
+                    } else if asp == 1 {
+                        ch.asr1 = ret;
+                        asp = 2;
+                    }
+                    (ch.tadr.wrapping_add(16), next_addr, false)
+                }
+                6 => {
+                    let (ret_addr, done) = match asp {
+                        2 => {
+                            asp = 1;
+                            (ch.asr1, false)
+                        }
+                        1 => {
+                            asp = 0;
+                            (ch.asr0, false)
+                        }
+                        _ => (ch.tadr.wrapping_add(16 + qwc * 16), true),
+                    };
+                    (ch.tadr.wrapping_add(16), ret_addr, done)
+                }
+                _ => (
+                    ch.tadr.wrapping_add(16),
+                    ch.tadr.wrapping_add(16 + qwc * 16),
+                    true,
+                ), // END
+            };
+            ch.chcr = (ch.chcr & !(3 << 4)) | ((asp as u32) << 4);
+            ch.madr = data_src;
+            ch.tadr = next_tadr;
+            ch.qwc = qwc;
+            let tie = ((ch.chcr >> 7) & 1) != 0;
+            self.gif_end = end_chain || (tie && irq);
+            if qwc == 0 && self.gif_end {
+                self.gif_end = false;
+                let total = self.gif_total_qwc;
+                self.finish_streaming_channel(DmaChannelId::Gif, mode, self.gif_start_addr, total);
+                return None;
+            }
+        }
+        if self.channels[idx].qwc == 0 {
+            let total = self.gif_total_qwc;
+            self.finish_streaming_channel(DmaChannelId::Gif, mode, self.gif_start_addr, total);
+            return None;
+        }
+        let addr = Self::dma_addr_to_vaddr(self.channels[idx].madr);
+        let qw = mem.read_u128_raw(resolve_ee_addr(addr));
+        self.channels[idx].madr = self.channels[idx].madr.wrapping_add(16);
+        self.channels[idx].qwc -= 1;
+        self.gif_total_qwc += 1;
+        self.total_qwords += 1;
+        if self.channels[idx].qwc == 0 && self.gif_end {
+            self.gif_end = false;
+            let total = self.gif_total_qwc;
+            self.finish_streaming_channel(DmaChannelId::Gif, mode, self.gif_start_addr, total);
+        }
+        Some(qw)
+    }
+
+    /// Streams `ch=VIF1` words into `vif1` until it executes `MSKPATH3(0)` (returns `true`)
+    /// or finishes the VIF1 DMA transfer (returns `false`).
+    fn pump_vif1_until_path3_unmask(
+        &mut self,
+        mem: &MemoryMap,
+        vif1: &mut VifUnit,
+        vu1: &mut VuUnit,
+        gs: &mut GsState,
+    ) -> bool {
+        while let Some(word) = self.pull_one_vif1_word(mem) {
+            vif1.push_word(word, vu1, Some(gs));
+            if vif1.take_path3_unmask_event() {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn pull_one_vif1_word(&mut self, mem: &MemoryMap) -> Option<u32> {
+        if self.vif1_word_idx < self.vif1_word_len {
+            let w = self.vif1_word_buf[self.vif1_word_idx as usize];
+            self.vif1_word_idx += 1;
+            return Some(w);
+        }
+        let idx = DmaChannelId::Vif1 as usize;
+        if (self.channels[idx].chcr & (1 << 8)) == 0 {
+            return None;
+        }
+        let mode = self.vif1_mode;
+        if mode == 0 {
+            if self.channels[idx].qwc == 0 {
+                let total = self.vif1_total_qwc;
+                self.finish_streaming_channel(
+                    DmaChannelId::Vif1,
+                    mode,
+                    self.vif1_start_addr,
+                    total,
+                );
+                return None;
+            }
+            let addr = Self::dma_addr_to_vaddr(self.channels[idx].madr);
+            let qw = mem.read_u128_raw(resolve_ee_addr(addr));
+            self.channels[idx].madr = self.channels[idx].madr.wrapping_add(16);
+            self.channels[idx].qwc -= 1;
+            self.vif1_total_qwc += 1;
+            self.total_qwords += 1;
+            self.vif1_word_buf = [
+                qw as u32,
+                (qw >> 32) as u32,
+                (qw >> 64) as u32,
+                (qw >> 96) as u32,
+            ];
+            self.vif1_word_idx = 1;
+            self.vif1_word_len = 4;
+            return Some(self.vif1_word_buf[0]);
+        }
+
+        // Chain mode (`MOD == 1`) with optional TTE (2 upper tag words pushed before data qwords)
+        let mut tag_steps = 0u32;
+        while self.channels[idx].qwc == 0 && tag_steps < 16_384 {
+            tag_steps += 1;
+            if self.vif1_end {
+                self.vif1_end = false;
+                let total = self.vif1_total_qwc;
+                self.finish_streaming_channel(
+                    DmaChannelId::Vif1,
+                    mode,
+                    self.vif1_start_addr,
+                    total,
+                );
+                return None;
+            }
+            let ch = &mut self.channels[idx];
+            let tte = ((ch.chcr >> 6) & 1) != 0;
+            let mut asp = ((ch.chcr >> 4) & 3) as u8;
+            let tag_qw = mem.read_u128_raw(resolve_ee_addr(Self::dma_addr_to_vaddr(ch.tadr)));
+            let tag_lo = tag_qw as u64;
+            let qwc = (tag_lo & 0xFFFF) as u32;
+            let id = ((tag_lo >> 28) & 0x7) as u8;
+            let irq = ((tag_lo >> 31) & 1) != 0;
+            let next_addr = ((tag_lo >> 32) & 0xFFFF_FFF0) as u32;
+            ch.chcr = (ch.chcr & 0xFFFF) | (((tag_lo >> 16) as u32) << 16);
+
+            let (data_src, next_tadr, end_chain) = match id {
+                0 => (next_addr, ch.tadr.wrapping_add(16), true), // REFE
+                1 => (
+                    ch.tadr.wrapping_add(16),
+                    ch.tadr.wrapping_add(16 + qwc * 16),
+                    false,
+                ), // CNT
+                2 => (ch.tadr.wrapping_add(16), next_addr, false), // NEXT
+                3 | 4 => (next_addr, ch.tadr.wrapping_add(16), false), // REF / REFS
+                5 => {
+                    let ret = ch.tadr.wrapping_add(16 + qwc * 16);
+                    if asp == 0 {
+                        ch.asr0 = ret;
+                        asp = 1;
+                    } else if asp == 1 {
+                        ch.asr1 = ret;
+                        asp = 2;
+                    }
+                    (ch.tadr.wrapping_add(16), next_addr, false)
+                }
+                6 => {
+                    let (ret_addr, done) = match asp {
+                        2 => {
+                            asp = 1;
+                            (ch.asr1, false)
+                        }
+                        1 => {
+                            asp = 0;
+                            (ch.asr0, false)
+                        }
+                        _ => (ch.tadr.wrapping_add(16 + qwc * 16), true),
+                    };
+                    (ch.tadr.wrapping_add(16), ret_addr, done)
+                }
+                _ => (
+                    ch.tadr.wrapping_add(16),
+                    ch.tadr.wrapping_add(16 + qwc * 16),
+                    true,
+                ), // END
+            };
+            ch.chcr = (ch.chcr & !(3 << 4)) | ((asp as u32) << 4);
+            ch.madr = data_src;
+            ch.tadr = next_tadr;
+            ch.qwc = qwc;
+            let tie = ((ch.chcr >> 7) & 1) != 0;
+            self.vif1_end = end_chain || (tie && irq);
+            if tte {
+                let hi = (tag_qw >> 64) as u64;
+                self.vif1_word_buf[0] = hi as u32;
+                self.vif1_word_buf[1] = (hi >> 32) as u32;
+                self.vif1_word_idx = 1;
+                self.vif1_word_len = 2;
+                return Some(self.vif1_word_buf[0]);
+            }
+            if qwc == 0 && self.vif1_end {
+                self.vif1_end = false;
+                let total = self.vif1_total_qwc;
+                self.finish_streaming_channel(
+                    DmaChannelId::Vif1,
+                    mode,
+                    self.vif1_start_addr,
+                    total,
+                );
+                return None;
+            }
+        }
+        if self.channels[idx].qwc == 0 {
+            let total = self.vif1_total_qwc;
+            self.finish_streaming_channel(DmaChannelId::Vif1, mode, self.vif1_start_addr, total);
+            return None;
+        }
+        let addr = Self::dma_addr_to_vaddr(self.channels[idx].madr);
+        let qw = mem.read_u128_raw(resolve_ee_addr(addr));
+        self.channels[idx].madr = self.channels[idx].madr.wrapping_add(16);
+        self.channels[idx].qwc -= 1;
+        self.vif1_total_qwc += 1;
+        self.total_qwords += 1;
+        self.vif1_word_buf = [
+            qw as u32,
+            (qw >> 32) as u32,
+            (qw >> 64) as u32,
+            (qw >> 96) as u32,
+        ];
+        self.vif1_word_idx = 1;
+        self.vif1_word_len = 4;
+        Some(self.vif1_word_buf[0])
     }
 
     fn finish_streaming_channel(

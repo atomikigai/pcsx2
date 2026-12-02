@@ -30,8 +30,9 @@ const MAX_GPU_VERTICES: usize = 262_144;
 const MAX_TEX_SLOTS: usize = 512;
 /// 8 hardware sampler combinations: `(NEAREST|LINEAR) × (CLAMP_U|REPEAT_U) × (CLAMP_V|REPEAT_V)`.
 const SAMPLER_VARIANTS: usize = 8;
-/// 12 hardware pipelines: `(DepthRW|DepthRO|NoDepth) × (Opaque|Alpha|Additive|ReverseSubtract)`.
-const PIPELINE_VARIANTS: usize = 12;
+/// 36 hardware pipelines: `(DepthRW|DepthRO|NoDepth) × 12 PS2 GS blend/mask modes`.
+const BLEND_VARIANTS: usize = 12;
+const PIPELINE_VARIANTS: usize = 3 * BLEND_VARIANTS;
 /// Persistently mapped texture upload staging ring buffer (8 MiB = 2× 1024×1024 or 32× 256×256 per submit).
 const TEX_STAGING_BYTES: usize = 8 * 1024 * 1024;
 
@@ -541,16 +542,34 @@ impl VulkanGsRenderer {
                 .depth_write_enable(false)
                 .depth_compare_op(vk::CompareOp::ALWAYS),
         ];
-        // Display scanout is always opaque (alpha cleared to 1.0); masking alpha writes
-        // prevents PS2 textures/sprites with texel.a == 0 from turning invisible in BGRA compositors.
+        // Full PS2 GS hardware blend + destination-alpha (`Ad`) pipeline variants.
+        // PS2 GS ALPHA_1 only blends RGB; framebuffer alpha receives `src.a` directly unless
+        // masked by `FRAME.FBMSK` upper byte (`0xFF00_0000`). A final 1-triangle alpha=1.0
+        // pass guarantees opaque scanout for Wayland/GPUI compositors and DMA-BUF export.
         let rgb_mask =
             vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B;
+        let rgba_mask = rgb_mask | vk::ColorComponentFlags::A;
+        let a_mask = vk::ColorComponentFlags::A;
         let blend_atts = [
-            // 0: Opaque (ABE=0)
+            // 0: Opaque RGBA (ABE=0, alpha unmasked)
+            [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(rgba_mask)
+                .blend_enable(false)],
+            // 1: Opaque RGB-only (ABE=0, FBMSK masks alpha -> preserves DST_ALPHA)
             [vk::PipelineColorBlendAttachmentState::default()
                 .color_write_mask(rgb_mask)
                 .blend_enable(false)],
-            // 1: Alpha blend (Cs*As + Cd*(1-As))
+            // 2: SrcAlpha Mix RGBA (Cs*As + Cd*(1-As), writes src.a to DST_ALPHA)
+            [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(rgba_mask)
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .alpha_blend_op(vk::BlendOp::ADD)],
+            // 3: SrcAlpha Mix RGB-only (preserves DST_ALPHA)
             [vk::PipelineColorBlendAttachmentState::default()
                 .color_write_mask(rgb_mask)
                 .blend_enable(true)
@@ -560,17 +579,17 @@ impl VulkanGsRenderer {
                 .src_alpha_blend_factor(vk::BlendFactor::ONE)
                 .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
                 .alpha_blend_op(vk::BlendOp::ADD)],
-            // 2: Additive blend (Cs*As + Cd) for PS2 glow/orb/particle passes
+            // 4: SrcAlpha Additive (Cs*As + Cd, writes src.a to DST_ALPHA for HUD mask passes!)
             [vk::PipelineColorBlendAttachmentState::default()
-                .color_write_mask(rgb_mask)
+                .color_write_mask(rgba_mask)
                 .blend_enable(true)
                 .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
                 .dst_color_blend_factor(vk::BlendFactor::ONE)
                 .color_blend_op(vk::BlendOp::ADD)
                 .src_alpha_blend_factor(vk::BlendFactor::ONE)
-                .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
                 .alpha_blend_op(vk::BlendOp::ADD)],
-            // 3: Reverse-subtract blend (Cd - Cs*As) for PS2 ALPHA_1 (a=2, b=0, d=1) letterbox/darkening
+            // 5: SrcAlpha Reverse-Subtract (Cd - Cs*As, RGB-only) for ALPHA_1 (a=2, b=0, d=1)
             [vk::PipelineColorBlendAttachmentState::default()
                 .color_write_mask(rgb_mask)
                 .blend_enable(true)
@@ -580,21 +599,80 @@ impl VulkanGsRenderer {
                 .src_alpha_blend_factor(vk::BlendFactor::ONE)
                 .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
                 .alpha_blend_op(vk::BlendOp::ADD)],
+            // 6: DstAlpha Additive (Cs*Ad + Cd, RGB-only) for ALPHA_1 (a=0, b=2, c=1, d=1) reflections
+            [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(rgb_mask)
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::DST_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .alpha_blend_op(vk::BlendOp::ADD)],
+            // 7: DstAlpha Mix (Cs*Ad + Cd*(1-Ad), RGB-only) for ALPHA_1 (a=0, b=1, c=1, d=1) circular masks
+            [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(rgb_mask)
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::DST_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_DST_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .alpha_blend_op(vk::BlendOp::ADD)],
+            // 8: DstAlpha InvMix (Cs*(1-Ad) + Cd*Ad, RGB-only) for ALPHA_1 (a=1, b=0, c=1, d=0)
+            [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(rgb_mask)
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::ONE_MINUS_DST_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::DST_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .alpha_blend_op(vk::BlendOp::ADD)],
+            // 9: Multiplicative SrcAlpha (Cd*As, RGB-only) for ALPHA_1 (a=1, b=2, c=0|2, d=2)
+            [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(rgb_mask)
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::ZERO)
+                .dst_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .alpha_blend_op(vk::BlendOp::ADD)],
+            // 10: Multiplicative InvSrcAlpha (Cd*(1-As), RGB-only) for ALPHA_1 (a=2, b=1, c=0|2, d=1)
+            [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(rgb_mask)
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::ZERO)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .alpha_blend_op(vk::BlendOp::ADD)],
+            // 11: Alpha-only write (FBMSK=0x00FFFFFF stencil/mask passes & final scanout opaque pass)
+            [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(a_mask)
+                .blend_enable(false)],
         ];
-        let color_blend_states = [
-            vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_atts[0]),
-            vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_atts[1]),
-            vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_atts[2]),
-            vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_atts[3]),
-        ];
+        let color_blend_states: [vk::PipelineColorBlendStateCreateInfo<'_>; BLEND_VARIANTS] =
+            std::array::from_fn(|i| {
+                vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_atts[i])
+            });
 
         let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
         let dynamic_state =
             vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
+        let push_ranges = [vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::FRAGMENT,
+            offset: 0,
+            size: 4,
+        }];
         let pipeline_layout = unsafe {
             device.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts),
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&layouts)
+                    .push_constant_ranges(&push_ranges),
                 None,
             )
         }
@@ -1185,9 +1263,9 @@ impl VulkanGsRenderer {
 
         // When `skip_main_fb_sw_raster` is active, the primary swap buffers live only in the GPU
         // VkImage (never rasterized back into CPU `gs.vram`), so any post-process Sprite that
-        // samples `fb` (or a chained bloom/blur RT populated from `fb`) would composite stale
-        // VRAM (e.g. a prior FMV) over the live 3D scene. Skip those stale-RTT feedback sprites
-        // while keeping true 3D offscreen RTs (e.g. reflections) and all UI/HUD textures intact.
+        // samples `fb`, `disp`, or a chained 32-bit bloom/blur RT populated from `fb` would
+        // composite stale VRAM over the live 3D scene. `PSMZ*` depth-buffer sprites are always
+        // skipped since Vulkan maintains its own hardware D32_SFLOAT depth buffer.
         let mut stale_rtt_ranges: [(usize, usize); 16] = [(usize::MAX, 0); 16];
         let mut stale_rtt_len = 0usize;
         if gs.skip_main_fb_sw_raster
@@ -1216,7 +1294,7 @@ impl VulkanGsRenderer {
                             .any(|&(lo, _)| lo == dc.fb_base_bytes)
                     {
                         stale_rtt_ranges[stale_rtt_len] =
-                            (dc.fb_base_bytes, dc.fb_base_bytes.saturating_add(0x4000));
+                            (dc.fb_base_bytes, dc.fb_base_bytes.saturating_add(0x20000));
                         stale_rtt_len += 1;
                     }
                 }
@@ -1234,14 +1312,12 @@ impl VulkanGsRenderer {
                     if dc.fb_base_bytes != fb {
                         return false;
                     }
-                    if stale_rtt_len > 0
-                        && dc.textured
+                    if dc.textured
                         && dc.prim == PrimKind::Sprite
                         && (matches!(dc.tex0.psm, 0x30 | 0x31 | 0x32 | 0x3A)
-                            || (dc.tex_snap_id == u16::MAX
-                                && stale_rtt_ranges[..stale_rtt_len].iter().any(|&(lo, hi)| {
-                                    dc.tex0.tbp0_bytes >= lo && dc.tex0.tbp0_bytes < hi
-                                })))
+                            || stale_rtt_ranges[..stale_rtt_len].iter().any(|&(lo, hi)| {
+                                dc.tex0.tbp0_bytes >= lo && dc.tex0.tbp0_bytes < hi
+                            }))
                     {
                         return false;
                     }
@@ -1420,16 +1496,14 @@ impl VulkanGsRenderer {
          -> GpuVertex {
             let c = override_rgba.unwrap_or(v.rgba);
             // PS2 GS alpha range is 0x00..=0x80 (0x80 == 1.0 opaque!); ALPHA_1.C==2 uses FIX.
+            // Preserve real vertex alpha even when ABE=0 so framebuffer DST_ALPHA (`Ad`) stores
+            // accurate glossiness/reflection weights and circular UI stencil masks!
             let raw_a = if alpha_blend {
                 fix_alpha_opt.unwrap_or(c[3])
             } else {
-                0x80
+                c[3]
             };
-            let alpha = if alpha_blend {
-                ((raw_a as f32) / 128.0).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
+            let alpha = ((raw_a as f32) / 128.0).clamp(0.0, 1.0);
             // PS2 GS MODULATE/HIGHLIGHT multiplies (Ct * Cf) >> 7, so 0x80 == 1.0 brightness.
             let rgb_div = if tex_mode >= 0.5 && !(2.5..4.5).contains(&tex_mode) {
                 128.0
@@ -1452,7 +1526,7 @@ impl VulkanGsRenderer {
         let mut vert_count = 0usize;
         let vbuf_mapped = self.vbuf_mapped;
         let push_tri = |vc: &mut usize, a: GpuVertex, b: GpuVertex, c: GpuVertex| {
-            if *vc + 3 <= MAX_GPU_VERTICES {
+            if *vc + 3 <= MAX_GPU_VERTICES - 3 {
                 unsafe {
                     *vbuf_mapped.add(*vc) = a;
                     *vbuf_mapped.add(*vc + 1) = b;
@@ -1467,6 +1541,7 @@ impl VulkanGsRenderer {
             slot_idx: usize,
             sampler_idx: usize,
             pipe_idx: usize,
+            alpha_ref_bits: u32,
             first_vertex: u32,
             vertex_count: u32,
         }
@@ -1489,8 +1564,10 @@ impl VulkanGsRenderer {
 
         let total = draw_calls.len().max(1) as f32;
         for (idx, dc) in draw_calls.iter().enumerate() {
-            // Skip color-masked Z/alpha-only clear passes (FBMSK masks all RGB channels)
-            if (dc.fb_mask & 0x00FF_FFFF) == 0x00FF_FFFF {
+            let rgb_masked = (dc.fb_mask & 0x00FF_FFFF) == 0x00FF_FFFF;
+            let alpha_masked = (dc.fb_mask & 0xFF00_0000) == 0xFF00_0000;
+            // Skip Z-only passes where all 4 RGBA channels are masked
+            if rgb_masked && alpha_masked {
                 continue;
             }
             // Honour TEST_1 ZTST=NEVER and flat alpha test rejection
@@ -1537,7 +1614,7 @@ impl VulkanGsRenderer {
                 }
             };
 
-            // Select hardware depth + blend pipeline variant
+            // Select hardware depth + PS2 GS blend/mask pipeline variant
             let depth_mode = if !z_active {
                 2 // NoDepth (2D HUD / painter's order)
             } else if dc.zbuf_1.zmsk {
@@ -1545,31 +1622,63 @@ impl VulkanGsRenderer {
             } else {
                 0 // DepthRW
             };
-            let cutout_alpha = !dc.alpha_blend
-                && dc.textured
-                && dc.tex0.tcc
-                && dc.test_1.ate
-                && dc.test_1.afail == 0
-                && matches!(dc.test_1.atst, 5..=7);
-            let blend_mode = if dc.alpha_blend {
-                if dc.alpha_1.a == 2 && dc.alpha_1.b == 0 && dc.alpha_1.d == 1 {
-                    3 // Reverse subtract (Cd - Cs*As)
-                } else if dc.alpha_1.a == 0 && dc.alpha_1.b == 2 && dc.alpha_1.d == 1 {
-                    2 // Additive (Cs*As + Cd)
-                } else {
-                    1 // Standard alpha blend
+            // Hardware fragment-shader alpha test (`TEST_1.ATE` with `AFAIL=KEEP`)
+            let alpha_ref: f32 = if dc.test_1.ate && dc.test_1.afail == 0 {
+                match dc.test_1.atst {
+                    5 if dc.test_1.aref > 0 => ((dc.test_1.aref as f32) - 0.5) / 128.0, // GEQUAL
+                    6 => ((dc.test_1.aref as f32) + 0.5) / 128.0,                       // GREATER
+                    7 if dc.test_1.aref == 0 => 0.5 / 128.0, // NOTEQUAL 0
+                    _ => -1.0,
                 }
-            } else if cutout_alpha {
-                1 // Alpha-cutout transparent sprites/fonts
             } else {
-                0 // Opaque
+                -1.0
+            };
+            let alpha_ref_bits = alpha_ref.to_bits();
+            let blend_mode = if rgb_masked {
+                11 // Alpha-only stencil/mask write (FBMSK = 0x00FFFFFF)
+            } else if dc.alpha_blend {
+                let a = dc.alpha_1.a;
+                let b = dc.alpha_1.b;
+                let c = dc.alpha_1.c;
+                let d = dc.alpha_1.d;
+                match (a, b, c, d) {
+                    // (2 - 2) * C + Cs = Cs (opaque replace, e.g. NFS MW 3D world alpha=(2,2,0,0);
+                    // keep unprogrammed default ALPHA_1=0 falling through to standard SrcAlpha blend)
+                    (2, 2, _, 0) | (1, 1, _, 0) => {
+                        if alpha_masked {
+                            1
+                        } else {
+                            0
+                        }
+                    }
+                    // (X - X) * C + Cd = Cd (RGB untouched; writes DST_ALPHA only if unmasked!)
+                    (x, y, _, 1) if x == y => {
+                        if alpha_masked {
+                            continue;
+                        }
+                        11
+                    }
+                    (0, 2, 1, 1) => 6, // Cs*Ad + Cd (DstAlpha additive reflections)
+                    (0, 1, 1, 1) => 7, // Cs*Ad + Cd*(1-Ad) (DstAlpha circular masks)
+                    (1, 0, 1, 0) => 8, // Cs*(1-Ad) + Cd*Ad (DstAlpha inverse mix)
+                    (1, 2, 0 | 2, 2) => 9, // Cd*As (multiplicative shadow/lightmap)
+                    (2, 1, 0 | 2, 1) => 10, // Cd*(1-As) (inverse multiplicative shadow)
+                    (2, 0, _, 1) => 5, // Cd - Cs*As (reverse subtract)
+                    (0, 2, _, 1) => 4, // Cs*As + Cd (SrcAlpha additive)
+                    _ if alpha_masked => 3, // Cs*As + Cd*(1-As), preserve DST_ALPHA
+                    _ => 2,            // Cs*As + Cd*(1-As), write DST_ALPHA
+                }
+            } else if alpha_masked {
+                1 // Opaque RGB-only (preserve DST_ALPHA)
+            } else {
+                0 // Opaque RGBA (write DST_ALPHA)
             };
             let fix_alpha_opt = if dc.alpha_blend && dc.alpha_1.c == 2 {
                 Some(dc.alpha_1.fix)
             } else {
                 None
             };
-            let pipe_idx = depth_mode * 4 + blend_mode;
+            let pipe_idx = depth_mode * BLEND_VARIANTS + blend_mode;
 
             match dc.prim {
                 PrimKind::Sprite => {
@@ -1745,6 +1854,7 @@ impl VulkanGsRenderer {
                     && last.slot_idx == slot_idx
                     && last.sampler_idx == sampler_idx
                     && last.pipe_idx == pipe_idx
+                    && last.alpha_ref_bits == alpha_ref_bits
                 {
                     last.vertex_count += emitted;
                 } else {
@@ -1753,11 +1863,46 @@ impl VulkanGsRenderer {
                         slot_idx,
                         sampler_idx,
                         pipe_idx,
+                        alpha_ref_bits,
                         first_vertex: batch_start,
                         vertex_count: emitted,
                     });
                 }
             }
+        }
+
+        let scene_vert_count = vert_count;
+        // Force final framebuffer alpha = 1.0 across the full viewport after all DST_ALPHA
+        // draws complete so BGRA compositors (GPUI/Wayland) and DMA-BUF exports stay opaque.
+        if vert_count > 0 && vert_count + 3 <= MAX_GPU_VERTICES {
+            let alpha_start = vert_count as u32;
+            let make_v = |x: f32, y: f32| GpuVertex {
+                pos_ndc: [x, y, 0.0],
+                color: [0.0, 0.0, 0.0, 1.0],
+                uv: [0.0, 0.0],
+                tex_enable: 0.0,
+            };
+            unsafe {
+                *vbuf_mapped.add(vert_count) = make_v(-1.0, -1.0);
+                *vbuf_mapped.add(vert_count + 1) = make_v(3.0, -1.0);
+                *vbuf_mapped.add(vert_count + 2) = make_v(-1.0, 3.0);
+            }
+            vert_count += 3;
+            batches.push(DrawBatch {
+                scissor: vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: vk::Extent2D {
+                        width: fb_w,
+                        height: fb_h,
+                    },
+                },
+                slot_idx: 0,
+                sampler_idx: 0,
+                pipe_idx: 2 * BLEND_VARIANTS + 11, // NoDepth + AlphaOnly
+                alpha_ref_bits: (-1.0f32).to_bits(),
+                first_vertex: alpha_start,
+                vertex_count: 3,
+            });
         }
 
         let clear_values = [
@@ -1838,6 +1983,7 @@ impl VulkanGsRenderer {
                 let mut bound_pipe: Option<usize> = None;
                 let mut bound_ds: Option<(usize, usize)> = None;
                 let mut bound_scissor: Option<vk::Rect2D> = None;
+                let mut bound_aref: Option<u32> = None;
 
                 for batch in &batches {
                     if bound_pipe != Some(batch.pipe_idx) {
@@ -1865,6 +2011,17 @@ impl VulkanGsRenderer {
                         self.device
                             .cmd_set_scissor(self.cmd_buf, 0, &[batch.scissor]);
                         bound_scissor = Some(batch.scissor);
+                    }
+                    if bound_aref != Some(batch.alpha_ref_bits) {
+                        let bytes = batch.alpha_ref_bits.to_le_bytes();
+                        self.device.cmd_push_constants(
+                            self.cmd_buf,
+                            self.pipeline_layout,
+                            vk::ShaderStageFlags::FRAGMENT,
+                            0,
+                            &bytes,
+                        );
+                        bound_aref = Some(batch.alpha_ref_bits);
                     }
                     self.device.cmd_draw(
                         self.cmd_buf,
@@ -1911,7 +2068,7 @@ impl VulkanGsRenderer {
             }
         }
 
-        let tris = (vert_count / 3) as u32;
+        let tris = (scene_vert_count / 3) as u32;
         self.stats.frames_submitted += 1;
         self.stats.gpu_triangles_drawn += tris as u64;
         self.stats.last_submit_us = t0.elapsed().as_micros() as u64;
