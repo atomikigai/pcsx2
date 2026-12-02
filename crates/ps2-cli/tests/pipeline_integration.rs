@@ -3540,3 +3540,92 @@ fn ipu_mpeg2_bclr_fdec_vdec_csc_and_from_ipu_dma_end_to_end() {
         "CSC Y=235 Cb=128 Cr=128 last pixel must be white, got {px_last:?}"
     );
 }
+
+#[test]
+fn video_standard_deinterlace_and_spu2_diagnostics_integration() {
+    use ps2_core::{
+        ADMA_FIFO_CAPACITY, CYCLES_PER_FRAME_NTSC, CYCLES_PER_FRAME_PAL, Ps2Machine, VideoStandard,
+        encode_adpcm_block,
+    };
+    use ps2_gs::DeinterlaceMode;
+
+    // 1. NTSC 59.94 Hz / PAL 50.00 Hz detection & scheduler timing
+    let mut m = Ps2Machine::new();
+    m.gs.crt_mode = 0x02;
+    assert_eq!(m.video_standard(), VideoStandard::Ntsc);
+    assert_eq!(m.video_standard().frame_cycles(), CYCLES_PER_FRAME_NTSC);
+    assert_eq!(m.video_standard().elapsed_ns_for_frames(60), 1_001_000_000);
+
+    m.gs.crt_mode = 0x03;
+    assert_eq!(m.video_standard(), VideoStandard::Pal);
+    assert_eq!(m.video_standard().frame_cycles(), CYCLES_PER_FRAME_PAL);
+    assert_eq!(m.video_standard().elapsed_ns_for_frames(50), 1_000_000_000);
+
+    // 2. GS interlaced mode label + Auto vs Off deinterlacing (0 vertical bounce in Auto)
+    let render_pair = |mode: DeinterlaceMode| -> usize {
+        let mut gs = ps2_gs::GsState::new();
+        gs.fb_width = 320;
+        gs.fb_height = 224;
+        gs.deinterlace_mode = mode;
+        gs.write_priv(0x0020, 0x3); // SMODE2: INT=1, FFMD=1
+        gs.write_priv(0x0080, 447u64 << 44);
+        assert_eq!(gs.video_mode_label(), "480i FRAME");
+        let draw = |gs: &mut ps2_gs::GsState, ofy: i32| -> Vec<u8> {
+            gs.write_internal_reg(0x4C, 5u64 << 16); // FBW=5 (320px)
+            gs.write_internal_reg(0x40, (319u64 << 16) | (223u64 << 48));
+            gs.write_internal_reg(0x18, (ofy as u64) << 32);
+            gs.write_internal_reg(0x00, 6);
+            gs.write_internal_reg(0x01, 0x8010_1010);
+            gs.write_internal_reg(0x05, 0);
+            gs.write_internal_reg(0x05, (320u64 * 16) | ((224u64 * 16) << 16));
+            gs.write_internal_reg(0x00, 3);
+            gs.write_internal_reg(0x01, 0x80FF_FF00);
+            gs.write_internal_reg(0x05, (40u64 * 16) | ((40u64 * 16) << 16));
+            gs.write_internal_reg(0x05, (280u64 * 16) | ((50u64 * 16) << 16));
+            gs.write_internal_reg(0x05, (160u64 * 16) | ((180u64 * 16) << 16));
+            gs.begin_vblank();
+            let mut out = Vec::new();
+            gs.scanout_bgra(&mut out);
+            out
+        };
+        let even = draw(&mut gs, 0);
+        let odd = draw(&mut gs, 8);
+        even.iter().zip(odd.iter()).filter(|&(a, b)| a != b).count()
+    };
+    assert_eq!(
+        render_pair(DeinterlaceMode::Auto),
+        0,
+        "Auto deinterlace must produce 0 even/odd pixel bounce in 480i FRAME"
+    );
+    assert!(
+        render_pair(DeinterlaceMode::Off) > 0,
+        "Off deinterlace must expose native +8 subpixel odd-field shift"
+    );
+
+    // 3. SPU2 diagnostics: 48 voices, stereo L/R peaks, ADMA FIFO tracking
+    let mut spu = ps2_core::Spu2::new();
+    spu.audio_stream_enabled = true;
+    let pcm: [i16; 28] = std::array::from_fn(|i| if i % 2 == 0 { 10_000 } else { -10_000 });
+    let adpcm = encode_adpcm_block(&pcm, 0x06);
+    spu.ram_mut()[0x2000..0x2010].copy_from_slice(&adpcm);
+    spu.write16(0x1C0, 0);
+    spu.write16(0x1C2, (0x2000 >> 1) as u16);
+    spu.write16(0x004, 0x1000);
+    spu.write16(0x1A0, 0x0001); // Core 0 Voice 0 KON
+    spu.write16(0x400 + 0x1B0, 0x0002); // Core 1 ADMA ON
+    let chunk = [0x10u8; 1024];
+    spu.push_adma_chunk(1, &chunk);
+    assert_eq!(spu.adma_fifo_len(1), 256);
+    assert!(spu.adma_fifo_len(1) <= ADMA_FIFO_CAPACITY);
+
+    let mut drained = Vec::new();
+    spu.step_cycles(768 * 128);
+    spu.drain_audio_stream(&mut drained);
+    assert_eq!(drained.len(), 128);
+    let diag = spu.diagnostics();
+    assert_eq!(diag.cores[0].active_voices, 1);
+    assert!(diag.cores[0].voices[0].active);
+    assert!(diag.cores[1].adma_enabled);
+    assert_eq!(diag.cores[1].adma_fifo_len, 128);
+    assert!(diag.peak_l > 0 && diag.peak_r > 0);
+}

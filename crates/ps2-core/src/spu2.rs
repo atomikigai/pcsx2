@@ -9,6 +9,56 @@ use std::collections::VecDeque;
 pub const SPU2_RAM_SIZE: usize = 2 * 1024 * 1024;
 pub const SPU2_SAMPLE_RATE_HZ: u32 = 48_000;
 pub const VOICES_PER_CORE: usize = 24;
+/// Maximum buffered stereo samples per core in the Auto-DMA (ADMA) ring buffer.
+pub const ADMA_FIFO_CAPACITY: usize = 8192;
+
+/// Lightweight per-voice snapshot for live SPU2 diagnostics in `ps2-studio`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Spu2VoiceDiag {
+    pub active: bool,
+    pub releasing: bool,
+    pub pitch: u16,
+    pub vol_l: i16,
+    pub vol_r: i16,
+    pub cur_addr: u32,
+    pub env_level: i32,
+}
+
+/// Lightweight per-core snapshot for live SPU2 diagnostics (24 voices + ADMA FIFO).
+#[derive(Debug, Clone)]
+pub struct Spu2CoreDiag {
+    pub active_voices: usize,
+    pub adma_enabled: bool,
+    pub adma_fifo_len: usize,
+    pub master_vol_l: i16,
+    pub master_vol_r: i16,
+    pub endx: u32,
+    pub voices: [Spu2VoiceDiag; VOICES_PER_CORE],
+}
+
+impl Default for Spu2CoreDiag {
+    fn default() -> Self {
+        Self {
+            active_voices: 0,
+            adma_enabled: false,
+            adma_fifo_len: 0,
+            master_vol_l: 0,
+            master_vol_r: 0,
+            endx: 0,
+            voices: [Spu2VoiceDiag::default(); VOICES_PER_CORE],
+        }
+    }
+}
+
+/// Complete SPU2 diagnostic snapshot (Core 0 + Core 1, stereo peaks, ADMA, counters).
+#[derive(Debug, Clone, Default)]
+pub struct Spu2Diagnostics {
+    pub cores: [Spu2CoreDiag; 2],
+    pub peak_l: u16,
+    pub peak_r: u16,
+    pub samples_generated: u64,
+    pub adpcm_blocks_decoded: u64,
+}
 
 /// Official Sony PS1/PS2 ADPCM IIR prediction filter coefficients (6-bit fixed-point).
 const ADPCM_FILTER_POS: [i32; 5] = [0, 60, 115, 98, 122];
@@ -323,6 +373,10 @@ pub struct Spu2 {
     pub samples_generated: u64,
     pub adpcm_blocks_decoded: u64,
     pub last_peak_level: u16,
+    pub last_peak_l: u16,
+    pub last_peak_r: u16,
+    frame_peak_l: u16,
+    frame_peak_r: u16,
 }
 
 impl Default for Spu2 {
@@ -343,6 +397,10 @@ impl Spu2 {
             samples_generated: 0,
             adpcm_blocks_decoded: 0,
             last_peak_level: 0,
+            last_peak_l: 0,
+            last_peak_r: 0,
+            frame_peak_l: 0,
+            frame_peak_r: 0,
         }
     }
 
@@ -355,13 +413,23 @@ impl Spu2 {
         self.samples_generated = 0;
         self.adpcm_blocks_decoded = 0;
         self.last_peak_level = 0;
+        self.last_peak_l = 0;
+        self.last_peak_r = 0;
+        self.frame_peak_l = 0;
+        self.frame_peak_r = 0;
     }
 
-    /// Drains sample-accurate 48 kHz stereo PCM generated during `step_cycles` into `out`.
+    /// Drains sample-accurate 48 kHz stereo PCM generated during `step_cycles` into `out`
+    /// and latches per-frame L/R peak levels for real-time metering.
     pub fn drain_audio_stream(&mut self, out: &mut Vec<(i16, i16)>) {
         out.clear();
         out.extend_from_slice(&self.stream_buf);
         self.stream_buf.clear();
+        self.last_peak_l = self.frame_peak_l;
+        self.last_peak_r = self.frame_peak_r;
+        self.last_peak_level = self.frame_peak_l.max(self.frame_peak_r);
+        self.frame_peak_l = 0;
+        self.frame_peak_r = 0;
     }
 
     /// Mixes a single 48 kHz stereo sample pair across both SPU2 cores.
@@ -414,15 +482,19 @@ impl Spu2 {
         let samples = self.sample_cycle_accum / IOP_CYCLES_PER_SAMPLE;
         self.sample_cycle_accum %= IOP_CYCLES_PER_SAMPLE;
         if self.audio_stream_enabled {
-            let mut peak = self.last_peak_level;
+            let mut peak_l = self.frame_peak_l;
+            let mut peak_r = self.frame_peak_r;
             for _ in 0..samples {
                 let (l, r) = self.mix_one_sample();
-                peak = peak.max(l.unsigned_abs()).max(r.unsigned_abs());
+                peak_l = peak_l.max(l.unsigned_abs());
+                peak_r = peak_r.max(r.unsigned_abs());
                 if self.stream_buf.len() < MAX_STREAM_SAMPLES {
                     self.stream_buf.push((l, r));
                 }
             }
-            self.last_peak_level = peak;
+            self.frame_peak_l = peak_l;
+            self.frame_peak_r = peak_r;
+            self.last_peak_level = self.last_peak_level.max(peak_l).max(peak_r);
         } else {
             for core in self.cores.iter_mut() {
                 for (v_idx, voice) in core.voices.iter_mut().enumerate() {
@@ -454,14 +526,13 @@ impl Spu2 {
         if !self.audio_stream_enabled || chunk_1024.len() < 1024 {
             return;
         }
-        const MAX_ADMA_SAMPLES: usize = 8192;
         let fifo = &mut self.cores[core_idx & 1].adma_fifo;
         for i in 0..256 {
             let lo = i * 2;
             let ro = 512 + i * 2;
             let l = i16::from_le_bytes([chunk_1024[lo], chunk_1024[lo + 1]]);
             let r = i16::from_le_bytes([chunk_1024[ro], chunk_1024[ro + 1]]);
-            if fifo.len() < MAX_ADMA_SAMPLES {
+            if fifo.len() < ADMA_FIFO_CAPACITY {
                 fifo.push_back((l, r));
             }
         }
@@ -497,6 +568,50 @@ impl Spu2 {
     pub fn is_adma_enabled(&self, core_idx: usize) -> bool {
         let bit = 1u16 << (core_idx & 1);
         (self.cores[core_idx & 1].adma_ctrl & bit) != 0
+    }
+
+    #[inline]
+    pub fn adma_fifo_len(&self, core_idx: usize) -> usize {
+        self.cores[core_idx & 1].adma_fifo.len()
+    }
+
+    /// Captures a live snapshot of all 48 hardware voices, ADMA FIFO depth, and stereo peaks.
+    pub fn diagnostics(&self) -> Spu2Diagnostics {
+        let build_core = |idx: usize| -> Spu2CoreDiag {
+            let c = &self.cores[idx];
+            let mut voices = [Spu2VoiceDiag::default(); VOICES_PER_CORE];
+            let mut active_voices = 0usize;
+            for (dst, v) in voices.iter_mut().zip(c.voices.iter()) {
+                if v.active {
+                    active_voices += 1;
+                }
+                *dst = Spu2VoiceDiag {
+                    active: v.active,
+                    releasing: v.releasing,
+                    pitch: v.pitch,
+                    vol_l: v.vol_l,
+                    vol_r: v.vol_r,
+                    cur_addr: v.cur_addr,
+                    env_level: v.env_level,
+                };
+            }
+            Spu2CoreDiag {
+                active_voices,
+                adma_enabled: self.is_adma_enabled(idx),
+                adma_fifo_len: c.adma_fifo.len(),
+                master_vol_l: c.master_vol_l,
+                master_vol_r: c.master_vol_r,
+                endx: c.endx,
+                voices,
+            }
+        };
+        Spu2Diagnostics {
+            cores: [build_core(0), build_core(1)],
+            peak_l: self.last_peak_l,
+            peak_r: self.last_peak_r,
+            samples_generated: self.samples_generated,
+            adpcm_blocks_decoded: self.adpcm_blocks_decoded,
+        }
     }
 
     /// Reads a 16-bit SPU2 MMIO register (`offset` relative to IOP `0x1F90_0000`).
@@ -676,16 +791,20 @@ impl Spu2 {
     pub fn mix_samples(&mut self, sample_count: usize) -> &[(i16, i16)] {
         self.mix_buf.clear();
         self.mix_buf.reserve(sample_count);
-        let mut peak = 0u16;
+        let mut peak_l = 0u16;
+        let mut peak_r = 0u16;
 
         for _ in 0..sample_count {
             let (out_l, out_r) = self.mix_one_sample();
-            peak = peak.max(out_l.unsigned_abs()).max(out_r.unsigned_abs());
+            peak_l = peak_l.max(out_l.unsigned_abs());
+            peak_r = peak_r.max(out_r.unsigned_abs());
             self.mix_buf.push((out_l, out_r));
         }
 
         self.samples_generated += sample_count as u64;
-        self.last_peak_level = peak;
+        self.last_peak_l = peak_l;
+        self.last_peak_r = peak_r;
+        self.last_peak_level = peak_l.max(peak_r);
         &self.mix_buf
     }
 }

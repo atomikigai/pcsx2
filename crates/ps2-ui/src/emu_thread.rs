@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::RenderImage;
 use image::{Frame, RgbaImage};
-use ps2_core::{CdvdDiscType, Ps2Machine, ee::cop0};
-use ps2_gs::{DrawCallRecord, VulkanBackendInfo, VulkanGsRenderer, probe_vulkan};
+use ps2_core::{CdvdDiscType, Ps2Machine, Spu2Diagnostics, VideoStandard, ee::cop0};
+use ps2_gs::{DeinterlaceMode, DrawCallRecord, VulkanBackendInfo, VulkanGsRenderer, probe_vulkan};
 use ps2_jit::BlockCache;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 use ps2_jit::NativeJit;
@@ -28,11 +28,15 @@ use crate::audio::HostAudioOut;
 /// Maximum draw calls copied into the RE Studio inspector snapshot per frame.
 pub const MAX_INSPECT_DRAWS: usize = 200;
 
-/// Spin-yield window before each exact 60.000 Hz deadline for sub-ms pacing precision.
+/// Number of recent frames retained for the live `F3` performance HUD sparkline.
+pub const HUD_HISTORY_LEN: usize = 120;
+
+/// Spin-yield window before each exact NTSC/PAL deadline for sub-ms pacing precision.
 const PACE_SPIN_WINDOW: Duration = Duration::from_millis(2);
 
-/// Resync deadline origin if the thread falls behind by more than 3 frames (e.g. file load).
-const PACE_RESYNC_THRESHOLD: Duration = Duration::from_millis(50);
+/// Resync deadline origin if the thread falls behind by more than ~1.2 frames (20 ms)
+/// so JIT compilation spikes never trigger sped-up catch-up frame bursts.
+const PACE_RESYNC_THRESHOLD: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReTab {
@@ -40,6 +44,7 @@ pub enum ReTab {
     Decompiler = 1,
     Memory = 2,
     GsDraws = 3,
+    Spu2 = 4,
 }
 
 impl ReTab {
@@ -49,6 +54,7 @@ impl ReTab {
             1 => Self::Decompiler,
             2 => Self::Memory,
             3 => Self::GsDraws,
+            4 => Self::Spu2,
             _ => Self::Disasm,
         }
     }
@@ -91,6 +97,7 @@ pub struct EmuLaunchConfig {
 #[derive(Debug, Clone, Copy)]
 pub struct InspectRequest {
     pub console_mode: bool,
+    pub show_perf_hud: bool,
     pub active_tab: ReTab,
     pub mem_region: MemViewRegion,
     pub disasm_base: u32,
@@ -106,6 +113,7 @@ pub enum EmuCommand {
     SetEngine(EngineMode),
     ToggleVulkan,
     ToggleAudio,
+    SetDeinterlace(DeinterlaceMode),
     SetButton { mask: u16, pressed: bool },
     QuickSave,
     QuickLoad,
@@ -115,6 +123,43 @@ pub enum EmuCommand {
     ToggleBreakpoint(u32),
     SetInspect(InspectRequest),
     Shutdown,
+}
+
+#[derive(Clone)]
+pub struct HudPerfSnapshot {
+    pub cpu_ms_last: f32,
+    pub cpu_ms_p50: f32,
+    pub gfx_ms_last: f32,
+    pub tot_ms_p50: f32,
+    pub tot_ms_p95: f32,
+    pub dt_ms_p50: f32,
+    pub dt_ms_p95: f32,
+    pub vk_submit_us: u64,
+    pub tex_up_per_sec: u64,
+    pub audio_frames_dropped: u64,
+    pub video_std: VideoStandard,
+    pub history_tot_ms: [f32; HUD_HISTORY_LEN],
+    pub history_len: usize,
+}
+
+impl Default for HudPerfSnapshot {
+    fn default() -> Self {
+        Self {
+            cpu_ms_last: 0.0,
+            cpu_ms_p50: 0.0,
+            gfx_ms_last: 0.0,
+            tot_ms_p50: 0.0,
+            tot_ms_p95: 0.0,
+            dt_ms_p50: 0.0,
+            dt_ms_p95: 0.0,
+            vk_submit_us: 0,
+            tex_up_per_sec: 0,
+            audio_frames_dropped: 0,
+            video_std: VideoStandard::Ntsc,
+            history_tot_ms: [0.0; HUD_HISTORY_LEN],
+            history_len: 0,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -149,6 +194,15 @@ pub struct EmuTelemetry {
     pub vk_submit_us: u64,
     pub jit_summary: String,
     pub spu2_active_voices: usize,
+    pub audio_frames_sent: u64,
+    pub audio_frames_dropped: u64,
+    pub smode2: u64,
+    pub xyoffset_1: (i32, i32),
+    pub xyoffset_2: (i32, i32),
+    pub video_mode_label: &'static str,
+    pub deinterlace_mode: DeinterlaceMode,
+    pub field_odd: bool,
+    pub video_std: VideoStandard,
     pub pad0_buttons: u16,
     pub cdvd_disc_type: CdvdDiscType,
     pub rtc_hour: u8,
@@ -171,6 +225,7 @@ pub struct StudioInspectData {
     pub mem_bytes: Vec<u8>,
     pub gs_draws_total: usize,
     pub gs_draws: Vec<DrawCallRecord>,
+    pub spu2_diag: Option<Spu2Diagnostics>,
 }
 
 #[derive(Clone)]
@@ -191,6 +246,7 @@ pub struct PublishedState {
     pub report: Arc<AnalysisReport>,
     pub live_patches: BTreeMap<u32, u32>,
     pub telemetry: EmuTelemetry,
+    pub hud: HudPerfSnapshot,
     pub inspect: StudioInspectData,
 }
 
@@ -291,6 +347,14 @@ struct EmuWorker {
     last_cpu_ms: f32,
     last_gfx_ms: f32,
     prev_tex_uploads: u64,
+    hud_tot_ring: [f32; HUD_HISTORY_LEN],
+    hud_cpu_ring: [f32; HUD_HISTORY_LEN],
+    hud_dt_ring: [f32; HUD_HISTORY_LEN],
+    hud_cursor: usize,
+    hud_count: usize,
+    hud_tex_window_start: Instant,
+    hud_tex_window_base: u64,
+    hud_tex_per_sec: u64,
 }
 
 impl EmuWorker {
@@ -388,6 +452,7 @@ impl EmuWorker {
             frame_image: None,
             inspect_req: InspectRequest {
                 console_mode: config.console_mode,
+                show_perf_hud: false,
                 active_tab: ReTab::Disasm,
                 mem_region: MemViewRegion::EeCode,
                 disasm_base: initial_addr,
@@ -395,7 +460,7 @@ impl EmuWorker {
             },
             last_fps_sample: now,
             frames_in_window: 0,
-            measured_fps: 60.0,
+            measured_fps: 59.94,
             emu_ms_avg: 0.0,
             perf_log_enabled,
             perf_window_emu_ms: Vec::with_capacity(120),
@@ -406,6 +471,14 @@ impl EmuWorker {
             last_cpu_ms: 0.0,
             last_gfx_ms: 0.0,
             prev_tex_uploads: 0,
+            hud_tot_ring: [0.0; HUD_HISTORY_LEN],
+            hud_cpu_ring: [0.0; HUD_HISTORY_LEN],
+            hud_dt_ring: [0.0; HUD_HISTORY_LEN],
+            hud_cursor: 0,
+            hud_count: 0,
+            hud_tex_window_start: now,
+            hud_tex_window_base: 0,
+            hud_tex_per_sec: 0,
         };
         worker.refresh_framebuffer_image();
         worker
@@ -419,6 +492,7 @@ impl EmuWorker {
     ) {
         let mut pacing_origin = Instant::now();
         let mut paced_frames = 0u64;
+        let mut active_video_std = self.machine.video_standard();
 
         loop {
             // Drain queued UI/input commands non-blockingly before every frame.
@@ -432,6 +506,7 @@ impl EmuWorker {
                 if !was_running && self.running {
                     pacing_origin = Instant::now();
                     paced_frames = 0;
+                    active_video_std = self.machine.video_standard();
                 }
                 dirty = true;
             }
@@ -449,6 +524,7 @@ impl EmuWorker {
                         if !was_running && self.running {
                             pacing_origin = Instant::now();
                             paced_frames = 0;
+                            active_video_std = self.machine.video_standard();
                         }
                         self.publish(&shared, &notify_tx);
                     }
@@ -466,11 +542,19 @@ impl EmuWorker {
                 self.emu_ms_avg = self.emu_ms_avg * 0.9 + emu_ms * 0.1;
             }
 
-            // Pace presentation to exact zero-drift 60.000000 Hz (4,915,200 EE cycles / 800 SPU2 samples).
+            // Automatically lock frame pacing to PS2 hardware refresh (59.94 Hz NTSC / 50.00 Hz PAL).
+            let current_video_std = self.machine.video_standard();
+            if current_video_std != active_video_std {
+                active_video_std = current_video_std;
+                pacing_origin = Instant::now();
+                paced_frames = 0;
+            }
+
+            // Pace presentation to exact zero-drift console cadence (16.683 ms NTSC / 20.000 ms PAL).
             // Presenting AT the deadline absorbs per-frame CPU/GPU variance so GPUI + Wayland VSync
-            // receive frames at a metronomic 16.667 ms cadence (< 0.15 ms jitter).
+            // receive frames at a metronomic cadence without catch-up bursts after JIT spikes.
             paced_frames += 1;
-            let target_ns = (paced_frames.saturating_mul(1_000_000_000)) / 60;
+            let target_ns = active_video_std.elapsed_ns_for_frames(paced_frames);
             let next_deadline = pacing_origin + Duration::from_nanos(target_ns);
             let mut now = Instant::now();
 
@@ -518,7 +602,7 @@ impl EmuWorker {
                     continue;
                 }
             } else if now.duration_since(next_deadline) > PACE_RESYNC_THRESHOLD {
-                // Clean resync after heavy stall (e.g. file load) instead of bursting frames.
+                // Clean resync after JIT compile stall or file load instead of bursting catch-up frames.
                 pacing_origin = now;
                 paced_frames = 0;
             }
@@ -529,6 +613,26 @@ impl EmuWorker {
                 .as_secs_f32()
                 * 1000.0;
             self.last_frame_done = frame_done;
+
+            // Record into lock-free fixed ring buffer for the F3 live HUD (zero heap allocation).
+            let slot = self.hud_cursor;
+            self.hud_tot_ring[slot] = emu_ms;
+            self.hud_cpu_ring[slot] = self.last_cpu_ms;
+            self.hud_dt_ring[slot] = dt_ms;
+            self.hud_cursor = (slot + 1) % HUD_HISTORY_LEN;
+            if self.hud_count < HUD_HISTORY_LEN {
+                self.hud_count += 1;
+            }
+            if frame_done.duration_since(self.hud_tex_window_start) >= Duration::from_secs(1) {
+                let total = self
+                    .vulkan_renderer
+                    .as_ref()
+                    .map(|v| v.stats.texture_uploads)
+                    .unwrap_or(0);
+                self.hud_tex_per_sec = total.saturating_sub(self.hud_tex_window_base);
+                self.hud_tex_window_base = total;
+                self.hud_tex_window_start = frame_done;
+            }
 
             if self.perf_log_enabled {
                 self.perf_window_emu_ms.push(emu_ms);
@@ -651,6 +755,10 @@ impl EmuWorker {
             }
             EmuCommand::ToggleAudio => {
                 self.audio_out.muted = !self.audio_out.muted;
+            }
+            EmuCommand::SetDeinterlace(mode) => {
+                self.machine.gs.deinterlace_mode = mode;
+                self.status_note = format!("GS Deinterlace: {}", mode.label());
             }
             EmuCommand::SetButton { mask, pressed } => {
                 self.machine.sio2.pad0.set_button(mask, pressed);
@@ -839,8 +947,9 @@ impl EmuWorker {
                 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
                 if let Some(native) = &mut self.native_jit {
                     if self.machine.loaded_bios.is_some() {
+                        let max_cycles = self.machine.video_standard().frame_cycles() + 300_000;
                         let mut ran = 0u64;
-                        while ran < 5_200_000
+                        while ran < max_cycles
                             && !self.machine.ee.halted
                             && self.machine.gs.stats.frames_presented == start_frame
                         {
@@ -887,7 +996,8 @@ impl EmuWorker {
             if !self.audio_scratch.is_empty() {
                 self.audio_out.push_stereo(&self.audio_scratch);
             } else if self.machine.spu2.active_voice_count() > 0 {
-                let pcm = self.machine.spu2.mix_samples(800);
+                let fallback_samples = self.machine.video_standard().audio_samples_per_frame();
+                let pcm = self.machine.spu2.mix_samples(fallback_samples);
                 self.audio_out.push_stereo(pcm);
             }
         }
@@ -993,6 +1103,17 @@ impl EmuWorker {
         } else {
             self.build_studio_inspect()
         };
+        let video_std = self.machine.video_standard();
+        let hud = if self.inspect_req.show_perf_hud {
+            self.build_hud_snapshot(video_std, sub_us)
+        } else {
+            HudPerfSnapshot {
+                video_std,
+                vk_submit_us: sub_us,
+                audio_frames_dropped: self.audio_out.frames_dropped,
+                ..HudPerfSnapshot::default()
+            }
+        };
 
         PublishedState {
             frame_image: self.frame_image.clone(),
@@ -1042,6 +1163,15 @@ impl EmuWorker {
                 vk_submit_us: sub_us,
                 jit_summary,
                 spu2_active_voices: self.machine.spu2.active_voice_count(),
+                audio_frames_sent: self.audio_out.frames_sent,
+                audio_frames_dropped: self.audio_out.frames_dropped,
+                smode2: gs.priv_regs.smode2,
+                xyoffset_1: gs.xy_offset,
+                xyoffset_2: gs.xy_offset_2(),
+                video_mode_label: gs.video_mode_label(),
+                deinterlace_mode: gs.deinterlace_mode,
+                field_odd: gs.field_odd(),
+                video_std,
                 pad0_buttons: self.machine.sio2.pad0.buttons,
                 cdvd_disc_type: self.machine.cdvd.disc_type,
                 rtc_hour: self.machine.cdvd.rtc.hour,
@@ -1053,7 +1183,62 @@ impl EmuWorker {
                 ee_stdout_lines,
                 bios_header,
             },
+            hud,
             inspect,
+        }
+    }
+
+    fn build_hud_snapshot(&self, video_std: VideoStandard, vk_submit_us: u64) -> HudPerfSnapshot {
+        let n = self.hud_count;
+        let mut history_tot_ms = [0.0f32; HUD_HISTORY_LEN];
+        let mut sorted_tot = [0.0f32; HUD_HISTORY_LEN];
+        let mut sorted_cpu = [0.0f32; HUD_HISTORY_LEN];
+        let mut sorted_dt = [0.0f32; HUD_HISTORY_LEN];
+
+        let start = if n == HUD_HISTORY_LEN {
+            self.hud_cursor
+        } else {
+            0
+        };
+        for i in 0..n {
+            let idx = (start + i) % HUD_HISTORY_LEN;
+            history_tot_ms[i] = self.hud_tot_ring[idx];
+            sorted_tot[i] = self.hud_tot_ring[idx];
+            sorted_cpu[i] = self.hud_cpu_ring[idx];
+            sorted_dt[i] = self.hud_dt_ring[idx];
+        }
+
+        let (tot_p50, tot_p95, cpu_p50, dt_p50, dt_p95) = if n > 0 {
+            sorted_tot[..n].sort_by(f32::total_cmp);
+            sorted_cpu[..n].sort_by(f32::total_cmp);
+            sorted_dt[..n].sort_by(f32::total_cmp);
+            let p50 = n / 2;
+            let p95 = ((n * 95) / 100).min(n - 1);
+            (
+                sorted_tot[p50],
+                sorted_tot[p95],
+                sorted_cpu[p50],
+                sorted_dt[p50],
+                sorted_dt[p95],
+            )
+        } else {
+            (0.0, 0.0, 0.0, 0.0, 0.0)
+        };
+
+        HudPerfSnapshot {
+            cpu_ms_last: self.last_cpu_ms,
+            cpu_ms_p50: cpu_p50,
+            gfx_ms_last: self.last_gfx_ms,
+            tot_ms_p50: tot_p50,
+            tot_ms_p95: tot_p95,
+            dt_ms_p50: dt_p50,
+            dt_ms_p95: dt_p95,
+            vk_submit_us,
+            tex_up_per_sec: self.hud_tex_per_sec,
+            audio_frames_dropped: self.audio_out.frames_dropped,
+            video_std,
+            history_tot_ms,
+            history_len: n,
         }
     }
 
@@ -1117,6 +1302,12 @@ impl EmuWorker {
             (0, Vec::new())
         };
 
+        let spu2_diag = if self.inspect_req.active_tab == ReTab::Spu2 {
+            Some(self.machine.spu2.diagnostics())
+        } else {
+            None
+        };
+
         StudioInspectData {
             syscalls_total: syscalls.len(),
             recent_syscalls,
@@ -1126,6 +1317,7 @@ impl EmuWorker {
             mem_bytes,
             gs_draws_total,
             gs_draws,
+            spu2_diag,
         }
     }
 }

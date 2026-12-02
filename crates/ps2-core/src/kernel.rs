@@ -113,6 +113,7 @@ impl EeKernel {
             0x02 => {
                 // SetGsCrt(interlace, mode, field)
                 gs.priv_regs.smode2 = ((args[0] & 1) as u64) | (((args[2] & 1) as u64) << 1);
+                gs.crt_mode = (args[1] & 0xFF) as u8;
                 0
             }
             0x04 => {

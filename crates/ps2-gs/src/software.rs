@@ -503,11 +503,38 @@ impl Default for GsContext2 {
     }
 }
 
+/// Deinterlacing strategy applied to GS interlaced output on progressive host monitors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeinterlaceMode {
+    /// Automatically cancels the `+8` subpixel odd-field jitter in `SMODE2.INT=1, FFMD=1`
+    /// (480i/576i FRAME mode) for zero vertical bounce.
+    #[default]
+    Auto,
+    /// Raw unmodified PS2 `XYOFFSET` coordinates (useful to inspect native field jitter).
+    Off,
+    /// Applies subpixel bob deinterlacing for all interlaced modes (`INT=1`), including FIELD.
+    Bob,
+}
+
+impl DeinterlaceMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Off => "Off",
+            Self::Bob => "Bob",
+        }
+    }
+}
+
 /// Software GS engine with 4 MiB linear VRAM and live draw-call inspector.
 pub struct GsState {
     vram: Box<[u8]>,
     pub priv_regs: GsPrivilegedRegs,
     pub stats: GsStats,
+    /// Last `SetGsCrt` video mode argument (`0x02` = NTSC, `0x03` = PAL, `0x50` = DTV480p).
+    pub crt_mode: u8,
+    /// Active host deinterlacing strategy for progressive displays.
+    pub deinterlace_mode: DeinterlaceMode,
 
     // Framebuffer geometry
     pub fb_base_bytes: usize,
@@ -589,6 +616,8 @@ impl GsState {
             vram: vec![0u8; GS_VRAM_SIZE].into_boxed_slice(),
             priv_regs: GsPrivilegedRegs::default(),
             stats: GsStats::default(),
+            crt_mode: 0,
+            deinterlace_mode: DeinterlaceMode::Auto,
             fb_base_bytes: 0,
             disp_base_bytes: None,
             seen_disp_fbs: [None, None],
@@ -653,6 +682,7 @@ impl GsState {
         self.vram.fill(0);
         self.priv_regs = GsPrivilegedRegs::default();
         self.stats = GsStats::default();
+        self.crt_mode = 0;
         self.fb_base_bytes = 0;
         self.disp_base_bytes = None;
         self.seen_disp_fbs = [None, None];
@@ -707,6 +737,52 @@ impl GsState {
     pub fn vram_mut(&mut self) -> &mut [u8] {
         self.vram_gen = self.vram_gen.wrapping_add(1);
         &mut self.vram
+    }
+
+    /// Context-2 `XYOFFSET_2` register in 12.4 fixed-point subpixels.
+    #[inline]
+    pub const fn xy_offset_2(&self) -> (i32, i32) {
+        self.ctx2.xy_offset
+    }
+
+    /// Returns `true` when `CSR.FIELD` (bit 13) indicates the odd interlaced field.
+    #[inline]
+    pub const fn field_odd(&self) -> bool {
+        ((self.priv_regs.csr >> 13) & 1) != 0
+    }
+
+    /// Detects a human-readable PS2 video mode string from `SMODE2`, `DISPLAY1/2`, and `SetGsCrt`.
+    pub fn video_mode_label(&self) -> &'static str {
+        let interlaced = (self.priv_regs.smode2 & 1) != 0;
+        let ffmd = ((self.priv_regs.smode2 >> 1) & 1) != 0;
+        let disp = if self.priv_regs.display2 != 0 {
+            self.priv_regs.display2
+        } else {
+            self.priv_regs.display1
+        };
+        let raw_dh = if disp != 0 {
+            (((disp >> 44) & 0x7FF) as u32) + 1
+        } else {
+            self.fb_height
+        };
+        let is_pal = self.crt_mode == 0x03
+            || raw_dh >= 500
+            || self.fb_height == 256
+            || self.fb_height == 512;
+        if interlaced {
+            match (is_pal, ffmd) {
+                (true, true) => "576i FRAME",
+                (true, false) => "576i FIELD",
+                (false, true) => "480i FRAME",
+                (false, false) => "480i FIELD",
+            }
+        } else if self.crt_mode == 0x50 || raw_dh >= 400 || self.fb_height >= 400 {
+            "480p"
+        } else if is_pal {
+            "288p"
+        } else {
+            "240p"
+        }
     }
 
     /// Decodes a swizzled GS VRAM texture described by `tex0` into linear RGBA8888 (`width * height * 4`).
@@ -1857,10 +1933,28 @@ impl GsState {
         // PS2 titles shift XYOFFSET.OFY by +8 subpixels (+0.5 px) on odd fields to cancel
         // CRT 480i scanline interlacing. On progressive host displays, removing that exact
         // 0.5-pixel field jitter locks even/odd fields together (zero vertical screen bounce).
-        let ofy = if (self.priv_regs.smode2 & 0x3) == 0x3 && (xy_off.1 & 0xF) == 8 {
-            xy_off.1 - 8
-        } else {
-            xy_off.1
+        let ofy = match self.deinterlace_mode {
+            DeinterlaceMode::Auto => {
+                if (self.priv_regs.smode2 & 0x3) == 0x3 && (xy_off.1 & 0xF) == 8 {
+                    xy_off.1 - 8
+                } else {
+                    xy_off.1
+                }
+            }
+            DeinterlaceMode::Off => xy_off.1,
+            DeinterlaceMode::Bob => {
+                if (self.priv_regs.smode2 & 1) != 0 {
+                    if (xy_off.1 & 0xF) == 8 {
+                        xy_off.1 - 8
+                    } else if self.field_odd() {
+                        xy_off.1 + 8
+                    } else {
+                        xy_off.1
+                    }
+                } else {
+                    xy_off.1
+                }
+            }
         };
         let rel_x = raw_x_fixed - xy_off.0;
         let rel_y = raw_y_fixed - ofy;

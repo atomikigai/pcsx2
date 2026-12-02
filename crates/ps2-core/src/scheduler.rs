@@ -5,14 +5,105 @@
 /// PS2 Emotion Engine CPU frequency (294.912 MHz).
 pub const EE_CLOCK_HZ: u64 = 294_912_000;
 
-/// NTSC 60 Hz frame duration in EE cycles (~4,915,200 cycles).
-pub const CYCLES_PER_FRAME_NTSC: u64 = EE_CLOCK_HZ / 60;
+/// NTSC 59.94006 Hz (`60000 / 1001` Hz) frame duration in EE cycles (`4,920,115` cycles).
+pub const CYCLES_PER_FRAME_NTSC: u64 = (EE_CLOCK_HZ * 1_001) / 60_000;
+
+/// PAL 50.00 Hz frame duration in EE cycles (`5,898,240` cycles).
+pub const CYCLES_PER_FRAME_PAL: u64 = EE_CLOCK_HZ / 50;
 
 /// Approximate HBlank period in EE cycles (~262.5 scanlines per NTSC field).
 pub const CYCLES_PER_HBLANK: u64 = CYCLES_PER_FRAME_NTSC / 262;
 
-/// VBlank active duration in EE cycles (~22 scanlines per field, ~1.4 ms).
+/// Approximate HBlank period in EE cycles (~312.5 scanlines per PAL field).
+pub const CYCLES_PER_HBLANK_PAL: u64 = CYCLES_PER_FRAME_PAL / 312;
+
+/// VBlank active duration in EE cycles (~22 scanlines per NTSC field, ~1.4 ms).
 pub const CYCLES_VBLANK_DURATION: u64 = CYCLES_PER_HBLANK * 22;
+
+/// VBlank active duration in EE cycles (~26 scanlines per PAL field, ~1.67 ms).
+pub const CYCLES_VBLANK_DURATION_PAL: u64 = CYCLES_PER_HBLANK_PAL * 26;
+
+/// Hardware PS2 television refresh standard (`59.94 Hz` NTSC vs `50.00 Hz` PAL).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoStandard {
+    Ntsc,
+    Pal,
+}
+
+impl VideoStandard {
+    /// Exact EE cycles between consecutive VBlank starts.
+    #[inline]
+    pub const fn frame_cycles(self) -> u64 {
+        match self {
+            Self::Ntsc => CYCLES_PER_FRAME_NTSC,
+            Self::Pal => CYCLES_PER_FRAME_PAL,
+        }
+    }
+
+    /// Approximate EE cycles per horizontal scanline (HBlank).
+    #[inline]
+    pub const fn hblank_cycles(self) -> u64 {
+        match self {
+            Self::Ntsc => CYCLES_PER_HBLANK,
+            Self::Pal => CYCLES_PER_HBLANK_PAL,
+        }
+    }
+
+    /// EE cycles spent in VBlank before `VBlankEnd`.
+    #[inline]
+    pub const fn vblank_duration_cycles(self) -> u64 {
+        match self {
+            Self::Ntsc => CYCLES_VBLANK_DURATION,
+            Self::Pal => CYCLES_VBLANK_DURATION_PAL,
+        }
+    }
+
+    /// Zero-drift cumulative nanoseconds elapsed after `frames` fields.
+    #[inline]
+    pub const fn elapsed_ns_for_frames(self, frames: u64) -> u64 {
+        match self {
+            // 60000 / 1001 Hz => 1_001_000_000 / 60 ns per frame (~16,683,333.33 ns)
+            Self::Ntsc => frames.saturating_mul(1_001_000_000) / 60,
+            // 50.000000 Hz => exact 20,000,000 ns per frame
+            Self::Pal => frames.saturating_mul(20_000_000),
+        }
+    }
+
+    /// Nominal refresh rate in Hz.
+    #[inline]
+    pub const fn target_hz(self) -> f32 {
+        match self {
+            Self::Ntsc => 60_000.0 / 1_001.0,
+            Self::Pal => 50.0,
+        }
+    }
+
+    /// Frame time budget in milliseconds.
+    #[inline]
+    pub const fn frame_budget_ms(self) -> f32 {
+        match self {
+            Self::Ntsc => 1001.0 / 60.0,
+            Self::Pal => 20.0,
+        }
+    }
+
+    /// SPU2 48 kHz stereo samples generated per video field.
+    #[inline]
+    pub const fn audio_samples_per_frame(self) -> usize {
+        match self {
+            Self::Ntsc => 801,
+            Self::Pal => 960,
+        }
+    }
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ntsc => "59.94 Hz NTSC",
+            Self::Pal => "50.00 Hz PAL",
+        }
+    }
+}
 
 /// Maximum simultaneous pending hardware events in the inline queue.
 const MAX_EVENTS: usize = 32;

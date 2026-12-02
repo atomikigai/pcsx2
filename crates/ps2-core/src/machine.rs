@@ -18,9 +18,7 @@ use crate::error::CoreResult;
 use crate::hw::{EeHw, Intc};
 use crate::iop::{IopCpu, iop_irq};
 use crate::memory::MemoryMap;
-use crate::scheduler::{
-    CYCLES_PER_FRAME_NTSC, CYCLES_PER_HBLANK, CYCLES_VBLANK_DURATION, EventKind, Scheduler,
-};
+use crate::scheduler::{EventKind, Scheduler, VideoStandard};
 use crate::sio2::Sio2;
 use crate::spu2::Spu2;
 use crate::vif::VifUnit;
@@ -542,23 +540,58 @@ impl Ps2Machine {
         }
     }
 
+    /// Detects the active PS2 video refresh standard (`59.94 Hz` NTSC vs `50.00 Hz` PAL)
+    /// from GS `SetGsCrt` mode, `DISPLAY1/2` scanline height, and loaded BIOS region.
+    #[inline]
+    pub fn video_standard(&self) -> VideoStandard {
+        match self.gs.crt_mode {
+            0x03 => return VideoStandard::Pal,
+            0x02 | 0x50 | 0x51 | 0x52 | 0x53 => return VideoStandard::Ntsc,
+            _ => {}
+        }
+        let disp = if self.gs.priv_regs.display2 != 0 {
+            self.gs.priv_regs.display2
+        } else {
+            self.gs.priv_regs.display1
+        };
+        if disp != 0 {
+            let dh = (((disp >> 44) & 0x7FF) as u32) + 1;
+            if dh >= 500 {
+                return VideoStandard::Pal;
+            }
+            if (400..500).contains(&dh) {
+                return VideoStandard::Ntsc;
+            }
+        }
+        if self.gs.fb_height == 256 || self.gs.fb_height == 512 {
+            return VideoStandard::Pal;
+        }
+        if let Some(bios) = &self.loaded_bios
+            && bios.region.contains("PAL")
+        {
+            return VideoStandard::Pal;
+        }
+        VideoStandard::Ntsc
+    }
+
     fn process_due_events(&mut self) {
+        let video_std = self.video_standard();
         while let Some(ev) = self.scheduler.pop_due() {
             match ev.kind {
                 EventKind::HBlank => {
                     self.gs.begin_hblank();
                     self.hw.tick_hblank();
                     self.scheduler
-                        .schedule(CYCLES_PER_HBLANK, EventKind::HBlank);
+                        .schedule(video_std.hblank_cycles(), EventKind::HBlank);
                 }
                 EventKind::VBlankStart => {
                     self.gs.begin_vblank();
                     self.hw.intc.raise(Intc::IRQ_VBLANK_START);
                     self.iop.raise_irq(iop_irq::VBLANK_START);
                     self.scheduler
-                        .schedule(CYCLES_VBLANK_DURATION, EventKind::VBlankEnd);
+                        .schedule(video_std.vblank_duration_cycles(), EventKind::VBlankEnd);
                     self.scheduler
-                        .schedule(CYCLES_PER_FRAME_NTSC, EventKind::VBlankStart);
+                        .schedule(video_std.frame_cycles(), EventKind::VBlankStart);
                 }
                 EventKind::VBlankEnd => {
                     self.hw.intc.raise(Intc::IRQ_VBLANK_END);

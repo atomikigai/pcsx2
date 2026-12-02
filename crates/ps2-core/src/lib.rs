@@ -46,14 +46,17 @@ pub use memory::{
     resolve_ee_addr,
 };
 pub use savestate::{SAVESTATE_MAGIC, SAVESTATE_VERSION, decode_machine, encode_machine};
-pub use scheduler::{CYCLES_PER_FRAME_NTSC, EE_CLOCK_HZ, EventKind, Scheduler};
+pub use scheduler::{
+    CYCLES_PER_FRAME_NTSC, CYCLES_PER_FRAME_PAL, EE_CLOCK_HZ, EventKind, Scheduler, VideoStandard,
+};
 pub use sif::SifBridge;
 pub use sio2::{
     DualShock2, MEMCARD_PAGE_DATA_SIZE, MEMCARD_PAGE_RAW_SIZE, MEMCARD_RAW_SIZE, MEMCARD_SIZE,
     McTransferMode, MemoryCard, Sio2, button as pad_button,
 };
 pub use spu2::{
-    SPU2_RAM_SIZE, SPU2_SAMPLE_RATE_HZ, Spu2, Spu2Core, Spu2Voice, decode_adpcm_block,
+    ADMA_FIFO_CAPACITY, SPU2_RAM_SIZE, SPU2_SAMPLE_RATE_HZ, Spu2, Spu2Core, Spu2CoreDiag,
+    Spu2Diagnostics, Spu2Voice, Spu2VoiceDiag, VOICES_PER_CORE, decode_adpcm_block,
     encode_adpcm_block,
 };
 pub use tlb::{TLB_ENTRY_COUNT, Tlb, TlbEntry, TlbLookup};

@@ -8,8 +8,8 @@ mod emu_thread;
 use std::sync::Arc;
 
 use emu_thread::{
-    EmuCommand, EmuHandle, EmuLaunchConfig, EngineMode, InspectRequest, MAX_INSPECT_DRAWS,
-    MemViewRegion, PublishedState, ReTab,
+    EmuCommand, EmuHandle, EmuLaunchConfig, EngineMode, HUD_HISTORY_LEN, InspectRequest,
+    MAX_INSPECT_DRAWS, MemViewRegion, PublishedState, ReTab,
 };
 use gpui_kit::assets::{AllAssets, IconName as LucideIcon};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -19,7 +19,8 @@ use gpui_kit::component::{
     ActiveTheme, Icon, Sizable, StyledExt as _, Theme, ThemeMode, TitleBar, h_flex, v_flex,
 };
 use gpui_kit::{actions, prelude::FluentBuilder as _, *};
-use ps2_core::{CdvdDiscType, GPR_NAMES, pad_button};
+use ps2_core::{ADMA_FIFO_CAPACITY, CdvdDiscType, GPR_NAMES, pad_button};
+use ps2_gs::DeinterlaceMode;
 use ps2_jit::HostCpuCaps;
 use ps2_re::{InsnCategory, decode_insn};
 
@@ -44,6 +45,7 @@ struct Ps2Studio {
     prev_frame_image: Option<Arc<RenderImage>>,
     status_override: Option<String>,
     console_mode: bool,
+    show_perf_hud: bool,
 }
 
 impl Ps2Studio {
@@ -53,6 +55,7 @@ impl Ps2Studio {
         let mut iso_mount: Option<String> = None;
         let mut fast_boot = false;
         let mut console_mode = false;
+        let mut show_perf_hud = false;
         let mut i = 0;
         while i < args.len() {
             match args[i].as_str() {
@@ -70,6 +73,10 @@ impl Ps2Studio {
                 }
                 "--console" => {
                     console_mode = true;
+                    i += 1;
+                }
+                "--hud" => {
+                    show_perf_hud = true;
                     i += 1;
                 }
                 other if !other.starts_with("--") && primary.is_none() => {
@@ -127,7 +134,7 @@ impl Ps2Studio {
         })
         .detach();
 
-        Self {
+        let studio = Self {
             focus_handle,
             emu,
             state,
@@ -142,7 +149,12 @@ impl Ps2Studio {
             prev_frame_image: None,
             status_override: None,
             console_mode,
+            show_perf_hud,
+        };
+        if show_perf_hud {
+            studio.sync_inspect_request();
         }
+        studio
     }
 
     fn apply_published_state(&mut self, window: &mut Window) {
@@ -196,6 +208,7 @@ impl Ps2Studio {
     fn sync_inspect_request(&self) {
         self.emu.send(EmuCommand::SetInspect(InspectRequest {
             console_mode: self.console_mode,
+            show_perf_hud: self.show_perf_hud,
             active_tab: self.active_tab,
             mem_region: self.mem_region,
             disasm_base: self.current_disasm_base(),
@@ -326,23 +339,23 @@ impl Ps2Studio {
         let running = self.state.running;
         let engine_mode = self.state.engine_mode;
         let engine_label = match engine_mode {
-            EngineMode::Interpreter => "Engine: Interpreter",
-            EngineMode::MicroIrJit => "Engine: Micro-IR",
-            EngineMode::NativeX86Jit => "Engine: x86_64 JIT",
+            EngineMode::Interpreter => "Interp",
+            EngineMode::MicroIrJit => "Micro-IR",
+            EngineMode::NativeX86Jit => "x86_64 JIT",
         };
         let fps_badge = if self.state.emu_ms_avg > 0.0 {
             format!(
-                "{:.1} FPS · {:.1} ms",
+                "{:.1} FPS · {:.1}ms [F3]",
                 self.state.measured_fps, self.state.emu_ms_avg
             )
         } else {
-            format!("{:.1} FPS", self.state.measured_fps)
+            format!("{:.1} FPS [F3]", self.state.measured_fps)
         };
 
         h_flex()
             .w_full()
-            .px_3()
-            .py_2()
+            .px_2()
+            .py_1p5()
             .gap_2()
             .items_center()
             .justify_between()
@@ -351,7 +364,7 @@ impl Ps2Studio {
             .border_color(theme.border)
             .child(
                 h_flex()
-                    .gap_2()
+                    .gap_1()
                     .items_center()
                     .child(
                         Button::new("btn-open-file")
@@ -392,7 +405,8 @@ impl Ps2Studio {
                     .child(
                         Button::new("btn-step-100")
                             .small()
-                            .label("Step x100")
+                            .label("x100")
+                            .tooltip("Step 100 EE instructions")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.emu.send(EmuCommand::StepInsns(100));
                                 cx.notify();
@@ -402,7 +416,8 @@ impl Ps2Studio {
                         Button::new("btn-frame")
                             .small()
                             .icon(Icon::new(LucideIcon::SkipForward))
-                            .label("Frame +1")
+                            .label("+1f")
+                            .tooltip("Advance one PS2 frame")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.emu.send(EmuCommand::TickOneFrame);
                                 cx.notify();
@@ -425,6 +440,9 @@ impl Ps2Studio {
                             .ghost()
                             .icon(Icon::new(LucideIcon::Cpu))
                             .label(engine_label)
+                            .tooltip(
+                                "Cycle EE execution engine (x86_64 JIT / Micro-IR / Interpreter)",
+                            )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let next = match this.state.engine_mode {
                                     EngineMode::NativeX86Jit => EngineMode::MicroIrJit,
@@ -441,10 +459,11 @@ impl Ps2Studio {
                             .ghost()
                             .icon(Icon::new(LucideIcon::Layers))
                             .label(if self.state.use_vulkan_submit {
-                                "GS: Vulkan"
+                                "Vulkan"
                             } else {
-                                "GS: SW SIMD"
+                                "SW SIMD"
                             })
+                            .tooltip("Toggle GS Vulkan GPU vs Software SIMD renderer")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this.state.vulkan_available {
                                     this.emu.send(EmuCommand::ToggleVulkan);
@@ -460,7 +479,7 @@ impl Ps2Studio {
                             .label(if self.state.audio_muted {
                                 "Audio: Off"
                             } else {
-                                "Audio: 48kHz"
+                                "48kHz"
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.emu.send(EmuCommand::ToggleAudio);
@@ -473,9 +492,9 @@ impl Ps2Studio {
                             .ghost()
                             .tooltip("Toggle full-window PS2 Console viewport vs RE Studio (F11)")
                             .label(if self.console_mode {
-                                "View: Console"
+                                "Console"
                             } else {
-                                "View: Studio"
+                                "Studio"
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.console_mode = !this.console_mode;
@@ -487,34 +506,46 @@ impl Ps2Studio {
             )
             .child(
                 h_flex()
-                    .gap_3()
+                    .flex_shrink_0()
+                    .gap_1p5()
                     .items_center()
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(
                         div()
+                            .id("btn-fps-hud-toggle")
+                            .flex_shrink_0()
                             .px_2()
                             .py_0p5()
                             .rounded_sm()
-                            .bg(theme.secondary)
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(if self.show_perf_hud {
+                                rgb(0x38BDF8).into()
+                            } else {
+                                theme.border
+                            })
+                            .bg(if self.show_perf_hud {
+                                rgba(0x38BDF824).into()
+                            } else {
+                                theme.secondary
+                            })
                             .text_color(theme.foreground)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_perf_hud = !this.show_perf_hud;
+                                this.sync_inspect_request();
+                                cx.notify();
+                            }))
                             .child(fps_badge),
                     )
                     .child(
                         div()
-                            .px_2()
+                            .flex_shrink_0()
+                            .px_1p5()
                             .py_0p5()
                             .rounded_sm()
                             .bg(theme.secondary)
                             .child(self.cpu_caps.simd_profile()),
-                    )
-                    .child(
-                        div()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(theme.secondary)
-                            .child(self.state.gpu_label.clone()),
                     ),
             )
     }
@@ -670,9 +701,147 @@ impl Ps2Studio {
             )
     }
 
+    fn render_perf_hud_overlay(&self) -> AnyElement {
+        let hud = &self.state.hud;
+        let budget = hud.video_std.frame_budget_ms();
+        let max_ms = (budget * 1.6).max(25.0);
+        let graph_h = 46.0f32;
+        let budget_top = (graph_h * (1.0 - (budget / max_ms).clamp(0.0, 1.0))).max(1.0);
+        let drop_color = if hud.audio_frames_dropped == 0 {
+            rgb(0x34D399)
+        } else {
+            rgb(0xF43F5E)
+        };
+        let n = hud.history_len.min(HUD_HISTORY_LEN);
+        let pad_empty = HUD_HISTORY_LEN.saturating_sub(n);
+
+        v_flex()
+            .id("perf-hud-overlay")
+            .absolute()
+            .top_2()
+            .right_2()
+            .w(px(332.))
+            .p_2()
+            .gap_1()
+            .rounded_md()
+            .bg(rgba(0x090E1AE8))
+            .border_1()
+            .border_color(rgba(0x38BDF870))
+            .font_family("monospace")
+            .text_xs()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .font_semibold()
+                            .text_color(rgb(0x38BDF8))
+                            .child(format!("PERF HUD · {}", hud.video_std.label())),
+                    )
+                    .child(
+                        div()
+                            .font_semibold()
+                            .text_color(rgb(0xE2E8F0))
+                            .child(format!("{:.2} FPS", self.state.measured_fps)),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .justify_between()
+                    .text_color(rgb(0xCBD5E1))
+                    .child(format!(
+                        "CPU {:.2}ms (p50 {:.2})",
+                        hud.cpu_ms_last, hud.cpu_ms_p50
+                    ))
+                    .child(format!(
+                        "GPU {:.2}ms ({}us)",
+                        hud.gfx_ms_last, hud.vk_submit_us
+                    )),
+            )
+            .child(
+                h_flex()
+                    .justify_between()
+                    .text_color(rgb(0x94A3B8))
+                    .child(format!(
+                        "dt p50 {:.2} / p95 {:.2}ms",
+                        hud.dt_ms_p50, hud.dt_ms_p95
+                    ))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(format!("tex_up {}/s", hud.tex_up_per_sec))
+                            .child(
+                                div()
+                                    .text_color(drop_color)
+                                    .child(format!("drop {}", hud.audio_frames_dropped)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w(px(312.))
+                    .h(px(graph_h))
+                    .rounded_xs()
+                    .bg(rgba(0x020617CC))
+                    .border_1()
+                    .border_color(rgba(0x33415599))
+                    .overflow_hidden()
+                    .child(
+                        // Reference horizontal line at exact frame budget (16.68 ms NTSC / 20.0 ms PAL)
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .top(px(budget_top))
+                            .h(px(1.))
+                            .bg(rgba(0xF59E0B88)),
+                    )
+                    .child(
+                        h_flex()
+                            .size_full()
+                            .items_end()
+                            .px(px(2.))
+                            .gap(px(0.5))
+                            .children((0..pad_empty).map(|_| div().w(px(2.)).h(px(1.))))
+                            .children((0..n).map(|i| {
+                                let ms = hud.history_tot_ms[i];
+                                let bar_h =
+                                    ((ms / max_ms).clamp(0.03, 1.0) * (graph_h - 2.0)).max(1.5);
+                                let bar_color = if ms <= 12.0 {
+                                    rgb(0x34D399)
+                                } else if ms <= budget {
+                                    rgb(0xF59E0B)
+                                } else {
+                                    rgb(0xF43F5E)
+                                };
+                                div().w(px(2.)).h(px(bar_h)).bg(bar_color)
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .justify_between()
+                    .text_color(rgb(0x64748B))
+                    .child(format!(
+                        "120f tot p50 {:.2} / p95 {:.2}ms",
+                        hud.tot_ms_p50, hud.tot_ms_p95
+                    ))
+                    .child(format!("budget {:.2}ms", budget)),
+            )
+            .into_any_element()
+    }
+
     fn render_viewport(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let t = &self.state.telemetry;
+        let show_hud = self.show_perf_hud;
+        let hud_overlay = if show_hud {
+            Some(self.render_perf_hud_overlay())
+        } else {
+            None
+        };
 
         v_flex()
             .w_full()
@@ -692,7 +861,11 @@ impl Ps2Studio {
                             .font_semibold()
                             .text_color(theme.foreground)
                             .child(Icon::new(LucideIcon::Layers).xsmall())
-                            .child("GS LIVE VIEWPORT · GIF PATH 3"),
+                            .child(format!(
+                                "GS LIVE VIEWPORT · {} · {}",
+                                t.video_mode_label,
+                                t.video_std.label()
+                            )),
                     )
                     .child(
                         h_flex()
@@ -706,6 +879,7 @@ impl Ps2Studio {
             )
             .child(
                 div()
+                    .relative()
                     .w_full()
                     .h(px(320.))
                     .rounded_md()
@@ -756,7 +930,8 @@ impl Ps2Studio {
                                     .child("Waiting for first GS frame..."),
                             )
                         }
-                    }),
+                    })
+                    .when_some(hud_overlay, |this, overlay| this.child(overlay)),
             )
     }
 
@@ -1180,6 +1355,10 @@ impl Ps2Studio {
             .disp_base_bytes
             .map(|d| format!("0x{d:X}"))
             .unwrap_or_else(|| "None".to_string());
+        let smode2_int = t.smode2 & 1;
+        let smode2_ffmd = (t.smode2 >> 1) & 1;
+        let field_str = if t.field_odd { "ODD" } else { "EVEN" };
+        let deint_mode = t.deinterlace_mode;
 
         v_flex()
             .size_full()
@@ -1213,6 +1392,75 @@ impl Ps2Studio {
                         "Tex: {}u / {}c · GPU {} us",
                         t.vk_uniq_tex, t.vk_cached_tex, t.vk_submit_us
                     ))),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.sidebar)
+                    .font_family("monospace")
+                    .text_xs()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_xs()
+                                    .bg(rgba(0x38BDF824))
+                                    .font_semibold()
+                                    .text_color(rgb(0x38BDF8))
+                                    .child(t.video_mode_label),
+                            )
+                            .child(div().text_color(rgb(0x34D399)).child(format!(
+                                "SMODE2:{:X} INT={smode2_int} FFMD={smode2_ffmd} {field_str}",
+                                t.smode2
+                            )))
+                            .child(div().text_color(theme.muted_foreground).child(format!(
+                                "XY1({:.1},{:.1}) XY2({:.1},{:.1})",
+                                (t.xyoffset_1.0 as f32) / 16.0,
+                                (t.xyoffset_1.1 as f32) / 16.0,
+                                (t.xyoffset_2.0 as f32) / 16.0,
+                                (t.xyoffset_2.1 as f32) / 16.0,
+                            ))),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .items_center()
+                            .child(div().text_color(theme.muted_foreground).child("Deint:"))
+                            .children(
+                                [
+                                    DeinterlaceMode::Auto,
+                                    DeinterlaceMode::Off,
+                                    DeinterlaceMode::Bob,
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, mode)| {
+                                    let active = deint_mode == mode;
+                                    Button::new(("btn-deint", i))
+                                        .xsmall()
+                                        .map(|b| if active { b.primary() } else { b.ghost() })
+                                        .label(mode.label())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.status_override = None;
+                                            this.emu.send(EmuCommand::SetDeinterlace(mode));
+                                            cx.notify();
+                                        }))
+                                }),
+                            ),
+                    ),
             )
             .child(
                 v_flex()
@@ -1320,6 +1568,279 @@ impl Ps2Studio {
                                 c[2],
                                 c[3],
                             )))
+                    })),
+            )
+    }
+
+    fn render_spu2_pane(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let t = &self.state.telemetry;
+        let diag = self.state.inspect.spu2_diag.clone().unwrap_or_default();
+        let peak_l_pct = ((diag.peak_l as f32) / 32767.0).clamp(0.0, 1.0);
+        let peak_r_pct = ((diag.peak_r as f32) / 32767.0).clamp(0.0, 1.0);
+        let meter_color = |pct: f32| {
+            if pct >= 0.9 {
+                rgb(0xF43F5E)
+            } else if pct >= 0.65 {
+                rgb(0xF59E0B)
+            } else {
+                rgb(0x34D399)
+            }
+        };
+        let drop_color = if t.audio_frames_dropped == 0 {
+            rgb(0x34D399)
+        } else {
+            rgb(0xF43F5E)
+        };
+        let border_col = theme.border;
+        let muted_fg = theme.muted_foreground;
+        let fg = theme.foreground;
+        let secondary_bg = theme.secondary;
+
+        v_flex()
+            .size_full()
+            .font_family("monospace")
+            .text_xs()
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_1()
+                    .gap_3()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(border_col)
+                    .bg(theme.sidebar)
+                    .child(
+                        div()
+                            .font_semibold()
+                            .text_color(rgb(0x38BDF8))
+                            .child(format!(
+                                "SPU2 48 kHz · Voices: {}/48 (C0:{} C1:{}) · Samples: {} · ADPCM blk: {}",
+                                t.spu2_active_voices,
+                                diag.cores[0].active_voices,
+                                diag.cores[1].active_voices,
+                                diag.samples_generated,
+                                diag.adpcm_blocks_decoded,
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().text_color(muted_fg).child(format!(
+                                "{} ({}) · sent {}",
+                                self.state.audio_backend,
+                                if self.state.audio_muted { "MUTED" } else { "LIVE" },
+                                t.audio_frames_sent,
+                            )))
+                            .child(
+                                div()
+                                    .font_semibold()
+                                    .text_color(drop_color)
+                                    .child(format!("drop {}", t.audio_frames_dropped)),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_1p5()
+                    .gap_3()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border_col)
+                    .bg(theme.sidebar)
+                    .child(
+                        v_flex()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .w(px(164.))
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(div().w(px(14.)).text_color(muted_fg).child("L"))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .h(px(8.))
+                                            .rounded_xs()
+                                            .bg(secondary_bg)
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(px((peak_l_pct * 100.0).max(1.0)))
+                                                    .bg(meter_color(peak_l_pct)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(34.))
+                                            .text_color(fg)
+                                            .child(format!("{:>3}%", (peak_l_pct * 100.0) as u32)),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(div().w(px(14.)).text_color(muted_fg).child("R"))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .h(px(8.))
+                                            .rounded_xs()
+                                            .bg(secondary_bg)
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(px((peak_r_pct * 100.0).max(1.0)))
+                                                    .bg(meter_color(peak_r_pct)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(34.))
+                                            .text_color(fg)
+                                            .child(format!("{:>3}%", (peak_r_pct * 100.0) as u32)),
+                                    ),
+                            ),
+                    )
+                    .children([0usize, 1usize].into_iter().map(|c_idx| {
+                        let c = &diag.cores[c_idx];
+                        let fill = ((c.adma_fifo_len as f32) / (ADMA_FIFO_CAPACITY as f32))
+                            .clamp(0.0, 1.0);
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_semibold()
+                                            .text_color(if c.adma_enabled {
+                                                rgb(0x34D399).into()
+                                            } else {
+                                                muted_fg
+                                            })
+                                            .child(format!(
+                                                "C{c_idx} ADMA:{}",
+                                                if c.adma_enabled { "ON" } else { "OFF" }
+                                            )),
+                                    )
+                                    .child(div().text_color(muted_fg).child(format!(
+                                        "FIFO {}/{} · {:04X}/{:04X}",
+                                        c.adma_fifo_len,
+                                        ADMA_FIFO_CAPACITY,
+                                        c.master_vol_l as u16,
+                                        c.master_vol_r as u16,
+                                    ))),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(7.))
+                                    .rounded_xs()
+                                    .bg(secondary_bg)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(px((fill * 180.0).max(if c.adma_fifo_len > 0 {
+                                                2.0
+                                            } else {
+                                                0.0
+                                            })))
+                                            .bg(rgb(0x38BDF8)),
+                                    ),
+                            )
+                    })),
+            )
+            .child(
+                h_flex()
+                    .id("spu2-voices-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .p_2()
+                    .gap_3()
+                    .items_start()
+                    .children([0usize, 1usize].into_iter().map(|c_idx| {
+                        let c = &diag.cores[c_idx];
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .pb_1()
+                                    .font_semibold()
+                                    .text_color(rgb(0x38BDF8))
+                                    .child(format!(
+                                        "CORE {c_idx} · 24 VOICES ({} active) · ENDX=0x{:06X}",
+                                        c.active_voices, c.endx
+                                    )),
+                            )
+                            .children(c.voices.iter().enumerate().map(|(v_idx, v)| {
+                                let hz = ((v.pitch as u64) * 48_000) / 4096;
+                                let (badge, badge_col, row_bg) = if v.active && v.releasing {
+                                    ("REL", rgb(0xF59E0B).into(), rgba(0xF59E0B1A))
+                                } else if v.active {
+                                    ("ON ", rgb(0x34D399).into(), rgba(0x10B9811E))
+                                } else {
+                                    ("OFF", muted_fg, rgba(0x00000000))
+                                };
+                                h_flex()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .gap_2()
+                                    .rounded_xs()
+                                    .bg(row_bg)
+                                    .justify_between()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .w(px(26.))
+                                                    .text_color(muted_fg)
+                                                    .child(format!("V{v_idx:02}")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(26.))
+                                                    .font_semibold()
+                                                    .text_color(badge_col)
+                                                    .child(badge),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(62.))
+                                                    .text_color(if v.active { fg } else { muted_fg })
+                                                    .child(format!("{hz:>5}Hz")),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .text_color(if v.active { fg } else { muted_fg })
+                                            .child(format!(
+                                                "V:{:04X}/{:04X}",
+                                                v.vol_l as u16, v.vol_r as u16
+                                            ))
+                                            .child(format!("@{:06X}", v.cur_addr)),
+                                    )
+                            }))
                     })),
             )
     }
@@ -1528,7 +2049,13 @@ impl Render for Ps2Studio {
             let avail_h = (f32::from(vp.height) - 96.0).max(240.0);
             let crt_w = (avail_h * (4.0 / 3.0)).min(avail_w);
             let crt_h = crt_w * (3.0 / 4.0);
+            let console_hud = if self.show_perf_hud {
+                Some(self.render_perf_hud_overlay())
+            } else {
+                None
+            };
             div()
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .w_full()
@@ -1577,6 +2104,7 @@ impl Render for Ps2Studio {
                         )
                     }
                 })
+                .when_some(console_hud, |this, overlay| this.child(overlay))
                 .into_any_element()
         } else {
             let viewport = self.render_viewport(cx);
@@ -1586,6 +2114,7 @@ impl Render for Ps2Studio {
                 ReTab::Decompiler => self.render_decompiler_pane(cx).into_any_element(),
                 ReTab::Memory => self.render_memory_pane(cx).into_any_element(),
                 ReTab::GsDraws => self.render_gs_draws_pane(cx).into_any_element(),
+                ReTab::Spu2 => self.render_spu2_pane(cx).into_any_element(),
             };
             let right_registers = self.render_right_registers(cx);
             h_flex()
@@ -1610,7 +2139,8 @@ impl Render for Ps2Studio {
                                 .child(Tab::new().label("Disassembler (R5900)"))
                                 .child(Tab::new().label("Decompiler (C-like)"))
                                 .child(Tab::new().label("Memory Hex"))
-                                .child(Tab::new().label("GS Draw Calls")),
+                                .child(Tab::new().label("GS Draw Calls"))
+                                .child(Tab::new().label("SPU2 Audio")),
                         )
                         .child(v_flex().flex_1().min_h_0().w_full().child(active_pane)),
                 )
@@ -1623,6 +2153,12 @@ impl Render for Ps2Studio {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 let key = ev.keystroke.key.as_str();
+                if key.eq_ignore_ascii_case("f3") {
+                    this.show_perf_hud = !this.show_perf_hud;
+                    this.sync_inspect_request();
+                    cx.notify();
+                    return;
+                }
                 if key.eq_ignore_ascii_case("f11") {
                     this.console_mode = !this.console_mode;
                     this.sync_inspect_request();
@@ -1714,8 +2250,8 @@ impl Render for Ps2Studio {
                         u8::from(t.zte),
                     )))
                     .child(div().text_xs().text_color(muted_fg).child(format!(
-                        "Pixels Rasterized: {}",
-                        t.pixels_rasterized
+                        "{} · Pixels: {}",
+                        self.state.gpu_label, t.pixels_rasterized
                     ))),
             )
     }

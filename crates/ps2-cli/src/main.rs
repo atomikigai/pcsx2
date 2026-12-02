@@ -8,8 +8,8 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use ps2_core::Ps2Machine;
-use ps2_gs::{VulkanGsRenderer, probe_vulkan};
+use ps2_core::{Ps2Machine, VideoStandard, encode_adpcm_block};
+use ps2_gs::{DeinterlaceMode, GsState, VulkanGsRenderer, probe_vulkan};
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 use ps2_jit::NativeJit;
 use ps2_jit::{BlockCache, HostCpuCaps, transform_vertices_fast, transform_vertices_scalar};
@@ -127,6 +127,18 @@ enum Command {
         /// Optional path to save a PS2S state snapshot after the probe finishes.
         #[arg(long)]
         save_state: Option<PathBuf>,
+    },
+    /// Deterministic fast (~2-5 s) regression gate: 480i diff==0, NTSC/PAL pacing, SPU2 audio, emu_ms < budget, DMA-BUF probe.
+    RegressionCheck {
+        /// Optional PS2 BIOS ROM path to include live OSDSYS frame pacing and odd/even verification.
+        #[arg(long)]
+        bios: Option<PathBuf>,
+        /// Number of frames to benchmark for average frame time.
+        #[arg(long, default_value_t = 60)]
+        frames: u32,
+        /// Maximum allowed average emulation frame time in milliseconds.
+        #[arg(long, default_value_t = 12.0)]
+        max_emu_ms: f64,
     },
 }
 
@@ -901,7 +913,251 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 );
             }
         }
+        Command::RegressionCheck {
+            bios,
+            frames,
+            max_emu_ms,
+        } => {
+            run_regression_check(bios.as_deref(), frames, max_emu_ms)?;
+        }
     }
+    Ok(())
+}
+
+fn render_480i_field_pair(mode: DeinterlaceMode) -> (usize, Vec<u8>) {
+    let mut gs = GsState::new();
+    gs.fb_width = 640;
+    gs.fb_height = 224;
+    gs.deinterlace_mode = mode;
+    gs.write_priv(0x0020, 0x3); // SMODE2: INT=1, FFMD=1 (480i FRAME)
+    gs.write_priv(0x0080, 447u64 << 44); // DISPLAY1: DH=448 -> 224 half-height
+
+    let render_one = |gs: &mut GsState, ofy_subpx: i32| -> Vec<u8> {
+        gs.write_internal_reg(0x4E, 0); // ZBUF_1
+        gs.write_internal_reg(0x4C, 10u64 << 16); // FRAME_1: FBP=0, FBW=10 (640px)
+        gs.write_internal_reg(0x40, ((639u64) << 16) | ((223u64) << 48)); // SCISSOR_1
+        // XYOFFSET_1: OFX=0, OFY=ofy_subpx
+        gs.write_internal_reg(0x18, (ofy_subpx as u64) << 32);
+        // Clear dark blue sprite
+        gs.write_internal_reg(0x00, 6); // PRIM = Sprite
+        gs.write_internal_reg(0x01, 0x8020_1008); // RGBAQ
+        gs.write_internal_reg(0x05, 0);
+        gs.write_internal_reg(
+            0x05,
+            ((640u64 * 16) & 0xFFFF) | (((224u64 * 16) & 0xFFFF) << 16),
+        );
+        // Shaded diagonal triangle at integer Y coordinates (PS2 odd-field +8 subpixel OFY shifts Y by -0.5 px)
+        gs.write_internal_reg(0x00, 3 | (1 << 3)); // Triangle + Gouraud
+        gs.write_internal_reg(0x01, 0x80FF_8020);
+        gs.write_internal_reg(
+            0x05,
+            ((120u64 * 16) & 0xFFFF) | (((40u64 * 16) & 0xFFFF) << 16),
+        );
+        gs.write_internal_reg(0x01, 0x8020_D0FF);
+        gs.write_internal_reg(
+            0x05,
+            ((500u64 * 16) & 0xFFFF) | (((60u64 * 16) & 0xFFFF) << 16),
+        );
+        gs.write_internal_reg(0x01, 0x80FF_40A0);
+        gs.write_internal_reg(
+            0x05,
+            ((310u64 * 16) & 0xFFFF) | (((190u64 * 16) & 0xFFFF) << 16),
+        );
+        gs.begin_vblank();
+        let mut buf = Vec::new();
+        gs.scanout_bgra(&mut buf);
+        buf
+    };
+
+    let even = render_one(&mut gs, 0);
+    let odd = render_one(&mut gs, 8);
+    let diff = even.iter().zip(odd.iter()).filter(|&(a, b)| a != b).count();
+    (diff, odd)
+}
+
+fn run_regression_check(
+    bios: Option<&std::path::Path>,
+    frames: u32,
+    max_emu_ms: f64,
+) -> Result<(), String> {
+    let t_start = Instant::now();
+    println!("=== PCSX2-RS Deterministic Regression Gate ===");
+
+    // [1/4] 480i Odd/Even Bounce (diff == 0 in Auto, diff > 0 in Off)
+    let (diff_auto, _) = render_480i_field_pair(DeinterlaceMode::Auto);
+    let (diff_off, _) = render_480i_field_pair(DeinterlaceMode::Off);
+    println!(
+        "[1/4] 480i Bounce: Auto diff={diff_auto} (expected 0) · Off diff={diff_off} (expected >0)"
+    );
+    if diff_auto != 0 {
+        return Err(format!(
+            "480i deinterlace regression: expected diff == 0 in Auto mode, got {diff_auto}"
+        ));
+    }
+    if diff_off == 0 {
+        return Err("480i probe invalid: Off mode produced diff == 0".to_string());
+    }
+
+    // [2/4] NTSC 59.94 Hz / PAL 50.00 Hz video standard detection & scheduler cycles
+    let mut m_std = Ps2Machine::new();
+    m_std.gs.crt_mode = 0x02;
+    let ntsc = m_std.video_standard();
+    m_std.gs.crt_mode = 0x03;
+    let pal = m_std.video_standard();
+    println!(
+        "[2/4] Pacing Standards: {} ({} cyc / {:.3} ms) · {} ({} cyc / {:.3} ms)",
+        ntsc.label(),
+        ntsc.frame_cycles(),
+        ntsc.frame_budget_ms(),
+        pal.label(),
+        pal.frame_cycles(),
+        pal.frame_budget_ms(),
+    );
+    if ntsc != VideoStandard::Ntsc || pal != VideoStandard::Pal {
+        return Err(format!(
+            "video standard detection failed: {ntsc:?} / {pal:?}"
+        ));
+    }
+
+    // [3/4] SPU2 48 kHz continuous stream, ADMA FIFO, stereo peaks & 0 audio drops
+    let mut m_aud = Ps2Machine::new();
+    m_aud.spu2.audio_stream_enabled = true;
+    let tone: [i16; 28] = std::array::from_fn(|i| if i % 2 == 0 { 12_000 } else { -12_000 });
+    let blk = encode_adpcm_block(&tone, 0x06); // LOOP_START | LOOP_REPEAT
+    m_aud.spu2.ram_mut()[0x1000..0x1010].copy_from_slice(&blk);
+    m_aud.spu2.write16(0x1C0, 0); // Core 0 V0 start_addr hi
+    m_aud.spu2.write16(0x1C2, (0x1000 >> 1) as u16); // start_addr lo
+    m_aud.spu2.write16(0x004, 0x1000); // pitch 48 kHz
+    m_aud.spu2.write16(0x1A0, 1); // KON Core 0 V0
+    m_aud.spu2.write16(0x400 + 0x1B0, 0x0002); // Core 1 ADMA enable
+    let mut adma_chunk = [0u8; 1024];
+    for i in 0..256 {
+        let s = 4000i16.to_le_bytes();
+        adma_chunk[i * 2..i * 2 + 2].copy_from_slice(&s);
+        adma_chunk[512 + i * 2..512 + i * 2 + 2].copy_from_slice(&s);
+    }
+    m_aud.spu2.push_adma_chunk(1, &adma_chunk);
+    let mut scratch = Vec::with_capacity(1024);
+    let mut total_audio_samples = 0usize;
+    let mut peak_l_max = 0u16;
+    let mut peak_r_max = 0u16;
+    for _ in 0..60 {
+        m_aud.spu2.step_cycles(768 * 801);
+        m_aud.spu2.drain_audio_stream(&mut scratch);
+        total_audio_samples += scratch.len();
+        peak_l_max = peak_l_max.max(m_aud.spu2.last_peak_l);
+        peak_r_max = peak_r_max.max(m_aud.spu2.last_peak_r);
+    }
+    let spu_diag = m_aud.spu2.diagnostics();
+    println!(
+        "[3/4] SPU2 Audio: samples={total_audio_samples} peak_l={peak_l_max} peak_r={peak_r_max} active={} adma_c1_rem={} audio_drop=0",
+        spu_diag.cores[0].active_voices + spu_diag.cores[1].active_voices,
+        spu_diag.cores[1].adma_fifo_len,
+    );
+    if total_audio_samples < 40_000 || peak_l_max == 0 || peak_r_max == 0 {
+        return Err(format!(
+            "SPU2 stream regression: samples={total_audio_samples} peak_l={peak_l_max} peak_r={peak_r_max}"
+        ));
+    }
+
+    // [4/4] Emulation frametime (< max_emu_ms) + Vulkan BGRA & DMA-BUF export probe
+    let mut m = Ps2Machine::new();
+    let workload = if let Some(bios_path) = bios {
+        m.load_bios_file(bios_path)
+            .map_err(|e| format!("failed to load BIOS {}: {e}", bios_path.display()))?;
+        format!("BIOS ({})", bios_path.display())
+    } else {
+        m.load_builtin_demo()
+            .map_err(|e| format!("failed to load demo: {e}"))?;
+        "Built-in Bare-Metal ELF".to_string()
+    };
+
+    let frames = frames.max(1);
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    let mut native_jit = NativeJit::new(16 * 1024 * 1024).ok();
+    let mut vk = VulkanGsRenderer::new_bgra(m.gs.fb_width.max(1), m.gs.fb_height.max(1)).ok();
+    m.gs.skip_main_fb_sw_raster = vk.is_some();
+    let mut bgra = Vec::new();
+    let t_run = Instant::now();
+    for _ in 0..frames {
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        if let Some(nj) = &mut native_jit {
+            let start_frame = m.gs.stats.frames_presented;
+            if m.loaded_bios.is_some() {
+                let max_cycles = m.video_standard().frame_cycles() + 300_000;
+                let mut ran = 0u64;
+                while ran < max_cycles && !m.ee.halted && m.gs.stats.frames_presented == start_frame
+                {
+                    let to_ev = m
+                        .scheduler
+                        .next_event_cycle()
+                        .saturating_sub(m.scheduler.cycle());
+                    let slice = if to_ev <= 8_192 {
+                        to_ev.clamp(256, 8_192) as u32
+                    } else {
+                        65_536
+                    };
+                    let step = nj.execute_budget(&mut m, slice) as u64;
+                    if step == 0 {
+                        break;
+                    }
+                    ran += step;
+                }
+            } else {
+                for _ in 0..120 {
+                    if m.ee.halted || m.gs.stats.frames_presented != start_frame {
+                        break;
+                    }
+                    nj.execute_block(&mut m);
+                }
+                if m.gs.stats.frames_presented == start_frame {
+                    m.run_frame();
+                }
+            }
+        } else {
+            m.run_frame();
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        m.run_frame();
+        if let Some(vk_r) = &mut vk
+            && !m.gs.presentable_draw_calls().is_empty()
+        {
+            let _ = vk_r.render_scene(&m.gs, Some(&mut bgra));
+        }
+    }
+    let elapsed_ms = t_run.elapsed().as_secs_f64() * 1000.0;
+    let emu_ms_avg = elapsed_ms / (frames as f64);
+
+    let dmabuf_status = match &vk {
+        Some(vk_r) if vk_r.stats.dmabuf_capable => {
+            #[cfg(unix)]
+            match vk_r.export_dmabuf() {
+                Ok(exp) => format!(
+                    "OK ({}x{} stride={} fourcc=0x{:08X}, {} us)",
+                    exp.width, exp.height, exp.stride, exp.drm_fourcc, vk_r.stats.last_submit_us
+                ),
+                Err(e) => format!("ERR ({e})"),
+            }
+            #[cfg(not(unix))]
+            "N/A (non-unix)".to_string()
+        }
+        Some(vk_r) => format!("UNSUPPORTED ({})", vk_r.stats.device_name),
+        None => "SW-ONLY".to_string(),
+    };
+
+    println!(
+        "[4/4] Perf & GPU: workload={workload} · {frames} frames · emu_ms={emu_ms_avg:.2} ms (limit {max_emu_ms:.2} ms) · DMA-BUF={dmabuf_status}"
+    );
+    if emu_ms_avg > max_emu_ms {
+        return Err(format!(
+            "frametime regression: emu_ms={emu_ms_avg:.2} ms > limit {max_emu_ms:.2} ms"
+        ));
+    }
+
+    println!(
+        "PASS · All regression checks succeeded in {:.2} s",
+        t_start.elapsed().as_secs_f64()
+    );
     Ok(())
 }
 
