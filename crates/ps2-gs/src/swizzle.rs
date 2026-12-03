@@ -387,7 +387,10 @@ impl Psmt4Row {
     pub const fn offset(&self, x: usize) -> (usize, bool) {
         let block = self.bp_plus_page_y + ((x >> 7) << 5) + self.blk_row[(x >> 5) & 3] as usize;
         let nib = self.col_row[x & 31] as usize;
-        (((block << 8) + (nib >> 1)) & (GS_VRAM_SIZE - 1), (nib & 1) != 0)
+        (
+            ((block << 8) + (nib >> 1)) & (GS_VRAM_SIZE - 1),
+            (nib & 1) != 0,
+        )
     }
 
     #[inline(always)]
@@ -429,6 +432,17 @@ impl Psmct16Row {
     pub const fn offset(&self, x: usize) -> usize {
         let block = self.bp_plus_page_y + ((x >> 6) << 5) + self.blk_row[(x >> 4) & 3] as usize;
         (((block << 7) + self.col_row[x & 15] as usize) << 1) & (GS_VRAM_SIZE - 2)
+    }
+
+    #[inline(always)]
+    pub const fn block_base(&self, x: usize) -> usize {
+        let block = self.bp_plus_page_y + ((x >> 6) << 5) + self.blk_row[(x >> 4) & 3] as usize;
+        (block << 8) & (GS_VRAM_SIZE - 256)
+    }
+
+    #[inline(always)]
+    pub const fn col_row(&self) -> &'static [u8; 16] {
+        self.col_row
     }
 }
 

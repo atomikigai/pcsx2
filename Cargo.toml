@@ -68,6 +68,11 @@ gpui-pre-sum-tree = { opt-level = 3 }
 ropey = { opt-level = 3 }
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = false

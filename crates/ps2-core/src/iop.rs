@@ -69,20 +69,41 @@ impl IopTimer {
         //   T1 & T3 bit 8 = 1: HBlank clock (~15.734 kHz = 1 tick per 2343 IOP cycles)
         //   T2 bit 9 = 1: SysClock / 8
         //   T4 & T5 bits 13..14: 0=SysClock, 1=/8, 2=/16, 3=/256
-        let div = match idx {
-            1 | 3 if (self.mode & (1 << 8)) != 0 => 2343,
-            2 if (self.mode & (1 << 9)) != 0 => 8,
+        let ticks = match idx {
+            1 | 3 if (self.mode & (1 << 8)) != 0 => {
+                let sum = self.sub_cycles.wrapping_add(iop_cycles);
+                if sum < 2343 {
+                    self.sub_cycles = sum;
+                    return false;
+                }
+                self.sub_cycles = sum % 2343;
+                sum / 2343
+            }
+            2 if (self.mode & (1 << 9)) != 0 => {
+                let sum = self.sub_cycles.wrapping_add(iop_cycles);
+                self.sub_cycles = sum & 7;
+                sum >> 3
+            }
             4 | 5 => match (self.mode >> 13) & 3 {
-                1 => 8,
-                2 => 16,
-                3 => 256,
-                _ => 1,
+                1 => {
+                    let sum = self.sub_cycles.wrapping_add(iop_cycles);
+                    self.sub_cycles = sum & 7;
+                    sum >> 3
+                }
+                2 => {
+                    let sum = self.sub_cycles.wrapping_add(iop_cycles);
+                    self.sub_cycles = sum & 15;
+                    sum >> 4
+                }
+                3 => {
+                    let sum = self.sub_cycles.wrapping_add(iop_cycles);
+                    self.sub_cycles = sum & 255;
+                    sum >> 8
+                }
+                _ => iop_cycles,
             },
-            _ => 1,
+            _ => iop_cycles,
         };
-        self.sub_cycles = self.sub_cycles.wrapping_add(iop_cycles);
-        let ticks = self.sub_cycles / div;
-        self.sub_cycles %= div;
         if ticks == 0 {
             return false;
         }
@@ -922,7 +943,7 @@ impl IopCpu {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn write16(
+    pub fn write16(
         &mut self,
         vaddr: u32,
         val: u16,
@@ -938,6 +959,22 @@ impl IopCpu {
             return;
         }
         if self.write_timer_reg(paddr, val as u32) {
+            return;
+        }
+        // PS2 IOP `dmacman.irx` / `libsd.irx` frequently write 16-bit halfwords (`SH`) to
+        // IOP DMA `BCR.bs` (`+0x4`) and `BCR.ba` (`+0x6`) as well as other DMAC registers.
+        if (0x1F80_1080..0x1F80_1100).contains(&paddr)
+            || (0x1F80_1500..0x1F80_1580).contains(&paddr)
+        {
+            let aligned = paddr & !3;
+            let shift = (paddr & 2) * 8;
+            let mut cur = self.read32(aligned, mem, sif, spu2, sio2, cdvd);
+            // Preserve write-1-to-clear DMA IRQ flags in DICR/DICR2 when writing the low halfword
+            if (aligned == 0x1F80_10F4 || aligned == 0x1F80_1574) && shift == 0 {
+                cur &= 0x00FF_FFFF;
+            }
+            let updated = (cur & !(0xFFFFu32 << shift)) | ((val as u32) << shift);
+            self.write32(aligned, updated, mem, sif, spu2, sio2, cdvd);
             return;
         }
         self.write8(vaddr, val as u8, mem, sif, spu2, sio2, cdvd);
@@ -1169,7 +1206,12 @@ impl IopCpu {
         };
         let bs = ch.bcr & 0xFFFF;
         let ba = (ch.bcr >> 16) & 0xFFFF;
-        let words = bs.saturating_mul(ba);
+        let sync_mode = (ch.chcr >> 9) & 3;
+        let words = if sync_mode == 0 {
+            if bs == 0 { 0x1_0000 } else { bs }
+        } else {
+            bs.saturating_mul(if ba == 0 { 1 } else { ba })
+        };
         let to_spu = (ch.chcr & 1) != 0;
         let mut addr = ch.madr & 0x001F_FFFC;
 

@@ -1,0 +1,61 @@
+schema_version: 2
+id: nfsmw-playability
+adapter: cli
+timeout_ms: 120000
+covers:
+  - "crates/ps2-core/**"
+  - "crates/ps2-jit/**"
+  - "crates/ps2-gs/**"
+  - "crates/ps2-cli/**"
+  - "crates/ps2-ui/**"
+  - "Cargo.toml"
+steps:
+  - run:
+      run: ["/home/jostick/Desktop/personal/projects/rust/pcsx2/target/release/ps2-cli", "regression-check"]
+      expect_contains: "PASS · All regression checks succeeded"
+  - run:
+      run:
+        - bash
+        - -lc
+        - |
+          set -euo pipefail
+          SCRATCH="/home/jostick/.gemini/antigravity-cli/brain/37293d5e-eaaf-4261-8fcd-23cb0fb8e608/scratch"
+          VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/intel_icd.json taskset -c 0,2 \
+            /home/jostick/Desktop/personal/projects/rust/pcsx2/target/release/ps2-cli boot-probe \
+            "/media/jostick/Juegos1/Juegos/ps2/emu/bios/SCPH-70004_BIOS_V12_PAL_200.BIN" \
+            --iso "/media/jostick/Juegos1/Juegos/ps2/Need for Speed Most Wanted [PAL] [Es,En,It].iso" \
+            --load-state "$SCRATCH/nfsmw_active_driving.ps2s" \
+            --press-seq "50000000:cross:1200000000" \
+            --cycles 300000000 --bench-frames 60 \
+            --gpu igpu --scale 1 --output-res 1920x1080 --fsr --hud \
+            --dump-wav "$SCRATCH/e2e_nfsmw_audio.wav" \
+            --dump-vulkan-ppm "$SCRATCH/e2e_nfsmw_igpu.ppm"
+          python3 - "$SCRATCH/e2e_nfsmw_audio.wav" <<'PY'
+          import sys, wave, struct
+          with wave.open(sys.argv[1], 'rb') as w:
+              n = w.getnframes(); ch = w.getnchannels(); sr = w.getframerate()
+              raw = w.readframes(n)
+          assert sr == 48000 and ch == 2 and n >= 48000, f"bad wav {sr}Hz {ch}ch {n}"
+          samples = struct.unpack(f'<{n*ch}h', raw)
+          clip = sum(1 for x in samples if abs(x) >= 32760)
+          peak = max(abs(x) for x in samples)
+          assert peak > 1000, f"audio too quiet: peak={peak}"
+          assert clip / len(samples) < 0.001, f"audio clipping: {clip}/{len(samples)}"
+          print(f"E2E_AUDIO_OK peak={peak} clip={clip}/{len(samples)}")
+          PY
+      expect_contains: "E2E_AUDIO_OK"
+  - run:
+      run:
+        - bash
+        - -lc
+        - |
+          set -euo pipefail
+          SCRATCH="/home/jostick/.gemini/antigravity-cli/brain/37293d5e-eaaf-4261-8fcd-23cb0fb8e608/scratch"
+          taskset -c 0,2 /home/jostick/Desktop/personal/projects/rust/pcsx2/target/release/ps2-cli boot-probe \
+            "/media/jostick/Juegos1/Juegos/ps2/emu/bios/SCPH-70004_BIOS_V12_PAL_200.BIN" \
+            --iso "/media/jostick/Juegos1/Juegos/ps2/Need for Speed Most Wanted [PAL] [Es,En,It].iso" \
+            --load-state "$SCRATCH/nfsmw_golden.ps2s" \
+            --cycles 25000000 --bench-frames 30 \
+            --gpu dgpu --scale 2 --output-res 1920x1080 --fsr --hud \
+            --dump-vulkan-ppm "$SCRATCH/e2e_nfsmw_rtx5060ti.ppm"
+      expect_contains: "NVIDIA GeForce RTX 5060 Ti"

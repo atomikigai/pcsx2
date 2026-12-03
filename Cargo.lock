@@ -39,8 +39,6 @@ dependencies = [
 [[package]]
 name = "accesskit_atspi_common"
 version = "0.21.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24f5baf62e34a4a6c30e3d697e4782f821a7337049c44c3b40576a27dfbb580d"
 dependencies = [
  "accesskit 0.25.2",
  "accesskit_consumer 0.39.2",
@@ -119,8 +117,6 @@ dependencies = [
 [[package]]
 name = "accesskit_unix"
 version = "0.24.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30d5192871228c54f1b0fb4a85cef000e11a3804f25d2165f14afa0daa67f3f6"
 dependencies = [
  "accesskit 0.25.2",
  "accesskit_atspi_common 0.21.1",
@@ -2152,7 +2148,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-base"
-version = "0.12.0"
+version = "0.13.1"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -2193,7 +2189,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-component"
-version = "0.12.0"
+version = "0.13.1"
 dependencies = [
  "anyhow",
  "core-text",
@@ -2239,7 +2235,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-component-macros"
-version = "0.12.0"
+version = "0.13.1"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -2465,7 +2461,7 @@ dependencies = [
  "gpui-fast-macos",
  "gpui-fast-web",
  "gpui-fast-windows",
- "gpui-pre-ios",
+ "gpui-pre-ios 0.3.15 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -2572,7 +2568,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-kit"
-version = "0.12.0"
+version = "0.13.1"
 dependencies = [
  "gpui-base",
  "gpui-component",
@@ -2587,7 +2583,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-kit-assets"
-version = "0.12.0"
+version = "0.13.1"
 dependencies = [
  "anyhow",
  "gpui-fast",
@@ -2600,7 +2596,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-kit-html"
-version = "0.12.0"
+version = "0.13.1"
 dependencies = [
  "cosmic-text",
  "data-url",
@@ -2624,8 +2620,6 @@ dependencies = [
 [[package]]
 name = "gpui-pre"
 version = "0.3.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "933811cd383807da1024c6804f7edc070075d2459c36b2f6981e159f11407086"
 dependencies = [
  "accesskit 0.25.2",
  "anyhow",
@@ -2688,6 +2682,109 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui-pre"
+version = "0.3.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "933811cd383807da1024c6804f7edc070075d2459c36b2f6981e159f11407086"
+dependencies = [
+ "accesskit 0.25.2",
+ "anyhow",
+ "async-channel",
+ "async-task",
+ "backtrace",
+ "bitflags 2.13.2",
+ "chrono",
+ "derive_more",
+ "etagere",
+ "futures",
+ "getrandom 0.3.4",
+ "gpui-pre-collections",
+ "gpui-pre-http-client",
+ "gpui-pre-macros",
+ "gpui-pre-refineable",
+ "gpui-pre-scheduler",
+ "gpui-pre-shared-string",
+ "gpui-pre-sum-tree",
+ "gpui-pre-util",
+ "heapless",
+ "icu_segmenter",
+ "image",
+ "inventory",
+ "itertools 0.14.0",
+ "libc",
+ "log",
+ "lyon_path",
+ "num_cpus",
+ "objc2-core-foundation",
+ "objc2-core-video",
+ "parking",
+ "parking_lot",
+ "pin-project",
+ "pollster",
+ "profiling",
+ "rand 0.9.5",
+ "raw-window-handle",
+ "regex",
+ "resvg",
+ "schemars",
+ "seahash",
+ "serde",
+ "serde_json",
+ "slotmap",
+ "smallvec",
+ "spin 0.10.1",
+ "strum",
+ "taffy",
+ "thiserror 2.0.21",
+ "tiny-skia-path",
+ "ttf-parser",
+ "unicode-segmentation",
+ "url",
+ "usvg",
+ "uuid",
+ "waker-fn",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "gpui-pre-apple"
+version = "0.3.15"
+dependencies = [
+ "anyhow",
+ "async-task",
+ "block2 0.6.2",
+ "cbindgen",
+ "core-foundation 0.10.1",
+ "core-foundation-sys",
+ "core-graphics 0.24.0",
+ "core-text",
+ "dispatch2",
+ "etagere",
+ "futures",
+ "gpui-pre 0.3.15",
+ "gpui-pre-collections",
+ "gpui-pre-util",
+ "image",
+ "libc",
+ "log",
+ "mach2",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-text",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
+ "objc2-quartz-core 0.3.2",
+ "objc2-security",
+ "parking_lot",
+ "pathfinder_geometry",
+ "smallvec",
+ "thiserror 2.0.21",
+ "zed-font-kit",
+]
+
+[[package]]
 name = "gpui-pre-apple"
 version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2704,7 +2801,7 @@ dependencies = [
  "dispatch2",
  "etagere",
  "futures",
- "gpui-pre",
+ "gpui-pre 0.3.15 (registry+https://github.com/rust-lang/crates.io-index)",
  "gpui-pre-collections",
  "gpui-pre-util",
  "image",
@@ -2770,14 +2867,34 @@ dependencies = [
 [[package]]
 name = "gpui-pre-ios"
 version = "0.3.15"
+dependencies = [
+ "anyhow",
+ "block2 0.6.2",
+ "futures",
+ "gpui-pre 0.3.15",
+ "gpui-pre-apple 0.3.15",
+ "log",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
+ "objc2-ui-kit",
+ "parking_lot",
+ "raw-window-handle",
+ "uuid",
+]
+
+[[package]]
+name = "gpui-pre-ios"
+version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28afeb9c3e8c823b0ce74c05a62464d9650d7061ba740e5ef738354de8315f69"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
  "futures",
- "gpui-pre",
- "gpui-pre-apple",
+ "gpui-pre 0.3.15 (registry+https://github.com/rust-lang/crates.io-index)",
+ "gpui-pre-apple 0.3.15 (registry+https://github.com/rust-lang/crates.io-index)",
  "log",
  "objc2 0.6.5",
  "objc2-core-foundation",
@@ -2792,8 +2909,6 @@ dependencies = [
 [[package]]
 name = "gpui-pre-linux"
 version = "0.3.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e91cb845a791ee8ce6b8b150eb2214eda5ccbf23b84367cc366422e2269754cb"
 dependencies = [
  "accesskit 0.25.2",
  "accesskit_unix 0.24.1",
@@ -2805,7 +2920,7 @@ dependencies = [
  "calloop-wayland-source",
  "filedescriptor",
  "futures",
- "gpui-pre",
+ "gpui-pre 0.3.15",
  "gpui-pre-collections",
  "gpui-pre-http-client",
  "gpui-pre-util",
@@ -2837,8 +2952,6 @@ dependencies = [
 [[package]]
 name = "gpui-pre-macos"
 version = "0.3.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2549aa2c7e494f6ddf9338c2773756aab7dc1770b3c13cb7e017a48c9e240d70"
 dependencies = [
  "accesskit 0.25.2",
  "accesskit_macos 0.27.2",
@@ -2851,8 +2964,8 @@ dependencies = [
  "dispatch2",
  "foreign-types",
  "futures",
- "gpui-pre",
- "gpui-pre-apple",
+ "gpui-pre 0.3.15",
+ "gpui-pre-apple 0.3.15",
  "gpui-pre-collections",
  "gpui-pre-scheduler",
  "gpui-pre-util",
@@ -2891,13 +3004,11 @@ dependencies = [
 [[package]]
 name = "gpui-pre-platform"
 version = "0.3.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93bfbabea713b3ff803d9e924f7d681533ba81624aab8b45046aefca5bc8af41"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",
- "gpui-pre",
- "gpui-pre-ios",
+ "gpui-pre 0.3.15",
+ "gpui-pre-ios 0.3.15",
  "gpui-pre-linux",
  "gpui-pre-macos",
  "gpui-pre-web",
@@ -3016,14 +3127,12 @@ dependencies = [
 [[package]]
 name = "gpui-pre-web"
 version = "0.3.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "783412df5ac80b51280852095362bd50fb02147e97090d319d6f9e347f56c2c7"
 dependencies = [
  "anyhow",
  "async-channel",
  "console_error_panic_hook",
  "futures",
- "gpui-pre",
+ "gpui-pre 0.3.15",
  "gpui-pre-http-client",
  "gpui-pre-scheduler",
  "gpui-pre-wgpu",
@@ -3045,14 +3154,12 @@ dependencies = [
 [[package]]
 name = "gpui-pre-wgpu"
 version = "0.3.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84c135df80a9c3d2b359653561b47c2ff07658bfab0f87ca68ef2ee3ce44b696"
 dependencies = [
  "anyhow",
  "bytemuck",
  "cosmic-text",
  "etagere",
- "gpui-pre",
+ "gpui-pre 0.3.15",
  "gpui-pre-collections",
  "gpui-pre-util",
  "itertools 0.14.0",
@@ -3073,8 +3180,6 @@ dependencies = [
 [[package]]
 name = "gpui-pre-windows"
 version = "0.3.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0613af77cece0b3ed9086a77a4f799010ff9f0ce2be32766e5eea738a7c1858"
 dependencies = [
  "accesskit 0.25.2",
  "accesskit_windows 0.35.2",
@@ -3082,7 +3187,7 @@ dependencies = [
  "dunce",
  "etagere",
  "futures",
- "gpui-pre",
+ "gpui-pre 0.3.15",
  "gpui-pre-collections",
  "gpui-pre-scheduler",
  "gpui-pre-util",

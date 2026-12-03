@@ -30,6 +30,7 @@ const IOP_L1_SLOTS: usize = 4096;
 /// - `36`: `next_pc` (`u32`)
 /// - `40`: `executed_insns` (`u32`)
 /// - `44`: `budget` (`u32`)
+/// - `48`: `dispatch_lut` (`*const IopDispatchSlot`)
 #[repr(C)]
 struct IopJitCtx {
     gpr_ptr: *mut u32,
@@ -40,6 +41,23 @@ struct IopJitCtx {
     next_pc: u32,
     executed_insns: u32,
     budget: u32,
+    dispatch_lut: *const IopDispatchSlot,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct IopDispatchSlot {
+    tag_pc: u32,
+    _pad: u32,
+    body_ptr: usize,
+}
+
+impl IopDispatchSlot {
+    const EMPTY: Self = Self {
+        tag_pc: u32::MAX,
+        _pad: 0,
+        body_ptr: 0,
+    };
 }
 
 extern "C" fn iop_interpret_one(machine: *mut Ps2Machine, pc: u32) {
@@ -81,9 +99,12 @@ pub struct IopJitStats {
 struct IopBlockEntry {
     start_pc: u32,
     code_offset: usize,
+    body_offset: usize,
     end_pc: u32,
     uses_native_next_pc: bool,
     ends_with_slow_cf: bool,
+    chainable: bool,
+    is_idle_loop: bool,
 }
 
 /// Bare-metal Native x86_64 Dynarec for the PS2 IOP R3000A CPU.
@@ -91,6 +112,7 @@ pub struct IopNativeJit {
     code_cache: ExecCodeCache,
     blocks: HashMap<u32, IopBlockEntry>,
     l1_lut: Box<[Option<IopBlockEntry>; IOP_L1_SLOTS]>,
+    l1_dispatch: Box<[IopDispatchSlot; IOP_L1_SLOTS]>,
     max_block_insns: usize,
     pub stats: IopJitStats,
 }
@@ -104,6 +126,10 @@ impl IopNativeJit {
                 .into_boxed_slice()
                 .try_into()
                 .expect("IOP L1 LUT exact size"),
+            l1_dispatch: vec![IopDispatchSlot::EMPTY; IOP_L1_SLOTS]
+                .into_boxed_slice()
+                .try_into()
+                .expect("IOP L1 dispatch exact size"),
             max_block_insns: 64,
             stats: IopJitStats::default(),
         })
@@ -112,8 +138,23 @@ impl IopNativeJit {
     pub fn clear(&mut self) {
         self.blocks.clear();
         self.l1_lut.fill(None);
+        self.l1_dispatch.fill(IopDispatchSlot::EMPTY);
         self.code_cache.reset();
         self.stats.code_bytes_emitted = 0;
+    }
+
+    #[inline]
+    fn set_l1_slot(&mut self, slot: usize, entry: IopBlockEntry) {
+        self.l1_lut[slot] = Some(entry);
+        self.l1_dispatch[slot] = if entry.chainable {
+            IopDispatchSlot {
+                tag_pc: entry.start_pc,
+                _pad: 0,
+                body_ptr: self.code_cache.exec_addr(entry.body_offset),
+            }
+        } else {
+            IopDispatchSlot::EMPTY
+        };
     }
 
     /// Synchronizes IOP execution for `ee_cycles` EE clock cycles using batched native x86_64 IOP JIT.
@@ -121,18 +162,37 @@ impl IopNativeJit {
         if !machine.iop.enabled || machine.iop.halted {
             return;
         }
-        let mut rem = machine.iop.take_iop_budget_batched(ee_cycles, 64);
+        let mut rem = machine.iop.take_iop_budget_batched(ee_cycles, 1024);
+        let mut deferred_ticks = 0u32;
         while rem > 0 && !machine.iop.halted {
-            let ran = self.execute_block(machine, rem);
+            let ran = self.execute_block_inner(machine, rem, Some(&mut deferred_ticks));
             if ran == 0 {
                 break;
             }
             rem = rem.saturating_sub(ran);
+            if deferred_ticks >= 256 {
+                machine.iop.tick_timers(deferred_ticks);
+                machine.spu2.step_cycles(deferred_ticks);
+                deferred_ticks = 0;
+            }
+        }
+        if deferred_ticks > 0 {
+            machine.iop.tick_timers(deferred_ticks);
+            machine.spu2.step_cycles(deferred_ticks);
         }
     }
 
     /// Executes one compiled native x86_64 IOP basic block (or chained self-loop up to `budget`).
     pub fn execute_block(&mut self, machine: &mut Ps2Machine, budget: u32) -> u32 {
+        self.execute_block_inner(machine, budget, None)
+    }
+
+    fn execute_block_inner(
+        &mut self,
+        machine: &mut Ps2Machine,
+        budget: u32,
+        mut deferred_ticks: Option<&mut u32>,
+    ) -> u32 {
         if !machine.iop.enabled || machine.iop.halted {
             return 0;
         }
@@ -145,6 +205,13 @@ impl IopNativeJit {
             || machine.iop.delay_slot_target.is_some()
             || (machine.iop.cop0[12] & (1 << 16)) != 0
         {
+            if let Some(dt) = deferred_ticks.as_deref_mut()
+                && *dt > 0
+            {
+                machine.iop.tick_timers(*dt);
+                machine.spu2.step_cycles(*dt);
+                *dt = 0;
+            }
             machine.iop.step(
                 &mut machine.mem,
                 &mut machine.hw.sif,
@@ -158,6 +225,19 @@ impl IopNativeJit {
         let start_pc = machine.iop.pc & !3;
         let entry = self.lookup_or_compile(machine, start_pc);
 
+        if entry.is_idle_loop {
+            let ran = budget.max(1);
+            machine.iop.insns_executed += ran as u64;
+            if let Some(dt) = deferred_ticks {
+                *dt = dt.saturating_add(ran);
+            } else {
+                machine.iop.tick_timers(ran);
+                machine.spu2.step_cycles(ran);
+            }
+            self.stats.guest_insns_executed += ran as u64;
+            return ran;
+        }
+
         let before_insns = machine.iop.insns_executed;
         let mut ctx = IopJitCtx {
             gpr_ptr: machine.iop.gpr.as_mut_ptr(),
@@ -168,6 +248,7 @@ impl IopNativeJit {
             next_pc: entry.end_pc,
             executed_insns: 0,
             budget: budget.max(1),
+            dispatch_lut: self.l1_dispatch.as_ptr(),
         };
 
         // SAFETY: `entry.code_offset` points to a valid System V x86_64 function in `code_cache`
@@ -183,11 +264,15 @@ impl IopNativeJit {
 
         if native_insns > 0 {
             machine.iop.insns_executed += native_insns;
-            machine.iop.tick_timers(native_insns as u32);
-            machine.spu2.step_cycles(native_insns as u32);
+            if let Some(dt) = deferred_ticks {
+                *dt = dt.saturating_add(native_insns as u32);
+            } else {
+                machine.iop.tick_timers(native_insns as u32);
+                machine.spu2.step_cycles(native_insns as u32);
+            }
         }
 
-        if entry.uses_native_next_pc {
+        if entry.chainable || entry.uses_native_next_pc {
             machine.iop.pc = ctx.next_pc;
         } else if !entry.ends_with_slow_cf {
             machine.iop.pc = entry.end_pc;
@@ -212,12 +297,12 @@ impl IopNativeJit {
         }
         if let Some(&hit) = self.blocks.get(&start_pc) {
             self.stats.cache_hits += 1;
-            self.l1_lut[slot] = Some(hit);
+            self.set_l1_slot(slot, hit);
             return hit;
         }
         let compiled = self.compile_block(machine, start_pc);
         self.blocks.insert(start_pc, compiled);
-        self.l1_lut[slot] = Some(compiled);
+        self.set_l1_slot(slot, compiled);
         compiled
     }
 
@@ -397,6 +482,31 @@ impl IopNativeJit {
             em.patch_here(not_loop);
         }
 
+        // Inline O(1) L1 cross-block dispatch (`l1_dispatch[(next_pc >> 2) & 0xFFF]`):
+        // Keeps IOP execution inside pure x86_64 code across branches, calls, and fallthroughs!
+        let chainable = !ends_with_slow_cf && fallback_ops == 0;
+        if chainable {
+            if !uses_native_next_pc {
+                em.store32_imm(Reg64::Rbx, 36, pc);
+            }
+            em.cmp_ri32(Reg64::R15, 0);
+            let budget_done = em.jcc_rel32(Jcc::Le);
+            em.load32(Reg64::Rax, Reg64::Rbx, 36); // eax = next_pc
+            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
+            em.shr_ri32(Reg64::Rcx, 2);
+            em.and_ri32(Reg64::Rcx, (IOP_L1_SLOTS as u32) - 1);
+            em.shl_ri64(Reg64::Rcx, 4); // * 16 bytes per IopDispatchSlot
+            em.load64(Reg64::Rdx, Reg64::Rbx, 48); // rdx = l1_dispatch ptr
+            em.add_rr64(Reg64::Rdx, Reg64::Rcx);
+            em.load32(Reg64::Rcx, Reg64::Rdx, 0); // ecx = slot.tag_pc
+            em.cmp_rr32(Reg64::Rcx, Reg64::Rax);
+            let lut_miss = em.jcc_rel32(Jcc::Ne);
+            em.load64(Reg64::Rax, Reg64::Rdx, 8); // rax = slot.body_ptr
+            em.jmp_r64(Reg64::Rax);
+            em.patch_here(lut_miss);
+            em.patch_here(budget_done);
+        }
+
         // Epilogue
         em.load32(Reg64::Rax, Reg64::Rbx, 44);
         em.sub_rr32(Reg64::Rax, Reg64::R15);
@@ -414,6 +524,7 @@ impl IopNativeJit {
             None => {
                 self.blocks.clear();
                 self.l1_lut.fill(None);
+                self.l1_dispatch.fill(IopDispatchSlot::EMPTY);
                 self.code_cache.reset();
                 self.code_cache
                     .write_block(code)
@@ -421,18 +532,33 @@ impl IopNativeJit {
             }
         };
 
+        self.code_cache.register_perf_symbol(
+            code_offset,
+            code.len(),
+            &format!("iop_jit::0x{start_pc:08X}"),
+        );
+
         self.stats.blocks_compiled += 1;
         self.stats.cache_misses += 1;
         self.stats.code_bytes_emitted = self.code_cache.used_bytes();
         self.stats.native_ops_emitted += native_ops;
         self.stats.fallback_ops_emitted += fallback_ops;
 
+        let w0 = Self::fetch_iop_word(machine, start_pc);
+        let w1 = Self::fetch_iop_word(machine, start_pc.wrapping_add(4));
+        let j_self = (w0 >> 26) == 2
+            && ((start_pc.wrapping_add(4) & 0xF000_0000) | ((w0 & 0x03FF_FFFF) << 2)) == start_pc;
+        let is_idle_loop = w1 == 0 && (j_self || w0 == 0x1000_FFFF);
+
         IopBlockEntry {
             start_pc,
             code_offset,
+            body_offset: code_offset + loop_body_pos,
             end_pc: pc,
             uses_native_next_pc,
             ends_with_slow_cf,
+            chainable,
+            is_idle_loop,
         }
     }
 }

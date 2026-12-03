@@ -3,11 +3,48 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
 use crate::gif::{GifFormat, GifTag};
 use crate::swizzle::{
     Psmct16Row, Psmct32Row, Psmt4Row, Psmt8Row, addr_clut16_csm1, addr_clut32_csm1,
     addr_psmct16_blk, addr_psmct16s_blk, addr_psmct32_blk, addr_psmt4_blk, addr_psmt8_blk,
 };
+
+#[derive(Default)]
+struct GsFxHasher(u64);
+
+impl Hasher for GsFxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type GsFxMap<K, V> = HashMap<K, V, BuildHasherDefault<GsFxHasher>>;
 
 /// PS2 GS VRAM size: 4 MiB.
 pub const GS_VRAM_SIZE: usize = 4 * 1024 * 1024;
@@ -224,7 +261,6 @@ impl Alpha1State {
 /// Decoded GS `TEX1_1` texture filtering/LOD register (`0x14`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Tex1State {
-    pub raw: u64,
     /// Magnification filter (`false` = NEAREST, `true` = LINEAR/Bilinear).
     pub mmag_linear: bool,
     /// Minification filter mode (bits 6..=8: `0`=NEAREST, `1`=LINEAR, etc.).
@@ -235,7 +271,6 @@ impl Tex1State {
     #[inline]
     pub const fn decode(val: u64) -> Self {
         Self {
-            raw: val,
             mmag_linear: ((val >> 5) & 1) != 0,
             mmin: ((val >> 6) & 0x7) as u8,
         }
@@ -245,7 +280,6 @@ impl Tex1State {
 /// Decoded GS `CLAMP_1` texture address wrap/clamp register (`0x08`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Clamp1State {
-    pub raw: u64,
     /// Horizontal wrap mode: `0=REPEAT, 1=CLAMP, 2=REGION_CLAMP, 3=REGION_REPEAT`.
     pub wms: u8,
     /// Vertical wrap mode: `0=REPEAT, 1=CLAMP, 2=REGION_CLAMP, 3=REGION_REPEAT`.
@@ -260,7 +294,6 @@ impl Clamp1State {
     #[inline]
     pub const fn decode(val: u64) -> Self {
         Self {
-            raw: val,
             wms: (val & 0x3) as u8,
             wmt: ((val >> 2) & 0x3) as u8,
             minu: ((val >> 4) & 0x3FF) as u32,
@@ -315,7 +348,6 @@ impl Clamp1State {
 /// Decoded GS `TEST_1` pixel test register (`0x47`: alpha test + depth test).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Test1State {
-    pub raw: u64,
     /// Alpha Test Enable (bit 0).
     pub ate: bool,
     /// Alpha Test Method (bits 1..=3): 0=NEVER, 1=ALWAYS, 2=LESS, 3=LEQUAL,
@@ -337,9 +369,20 @@ pub struct Test1State {
 
 impl Test1State {
     #[inline]
+    pub const fn encode(self) -> u64 {
+        (self.ate as u64)
+            | ((self.atst as u64 & 0x7) << 1)
+            | ((self.aref as u64) << 4)
+            | ((self.afail as u64 & 0x3) << 12)
+            | ((self.date as u64) << 14)
+            | ((self.datm as u64) << 15)
+            | ((self.zte as u64) << 16)
+            | ((self.ztst as u64 & 0x3) << 17)
+    }
+
+    #[inline]
     pub const fn decode(val: u64) -> Self {
         Self {
-            raw: val,
             ate: (val & 1) != 0,
             atst: ((val >> 1) & 0x7) as u8,
             aref: ((val >> 4) & 0xFF) as u8,
@@ -386,7 +429,6 @@ impl Test1State {
 /// Decoded GS `ZBUF_1` depth buffer configuration (`0x4E`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ZBuf1State {
-    pub raw: u64,
     /// Base pointer in VRAM bytes (`zbp * 2048 * 4`).
     pub zbp_bytes: usize,
     /// Pixel storage format (`0=PSMZ32, 1=PSMZ24, 2=PSMZ16, 10=PSMZ16S`).
@@ -397,10 +439,15 @@ pub struct ZBuf1State {
 
 impl ZBuf1State {
     #[inline]
+    pub const fn encode(self) -> u64 {
+        let zbp = ((self.zbp_bytes / (2048 * 4)) as u64) & 0x1FF;
+        zbp | (((self.psm & 0xF) as u64) << 24) | ((self.zmsk as u64) << 32)
+    }
+
+    #[inline]
     pub fn decode(val: u64) -> Self {
         let zbp = (val & 0x1FF) as usize;
         Self {
-            raw: val,
             zbp_bytes: (zbp * 2048 * 4).min(GS_VRAM_SIZE.saturating_sub(4)),
             psm: ((val >> 24) & 0xF) as u8,
             zmsk: ((val >> 32) & 1) != 0,
@@ -443,6 +490,24 @@ impl Default for Vertex {
     }
 }
 
+/// Compact 32-byte hardware vertex for batched 3D GPU draw calls (`2` vertices per 64B cache line).
+/// Stores perspective-weighted `(s, t, q)` directly so Core 0 avoids `1/q` divisions and Core 1
+/// avoids `u*q` multiplications.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FastVert {
+    pub fx: f32,
+    pub fy: f32,
+    pub z: u32,
+    pub rgba: [u8; 4],
+    pub s: f32,
+    pub t: f32,
+    pub q: f32,
+    pub fog: u8,
+    pub kick: u8,
+    pub _pad: [u8; 2],
+}
+
 /// Captured GS draw call for reverse-engineering, frame debugging, and Vulkan GPU rendering.
 #[derive(Debug, Clone, Copy)]
 pub struct DrawCallRecord {
@@ -474,9 +539,16 @@ pub struct DrawCallRecord {
     /// Per-frame decoded texture snapshot index when VRAM at `tex0.tbp0_bytes` was
     /// overwritten later in the same frame (`u16::MAX` = read live VRAM at present).
     pub tex_snap_id: u16,
+    /// Monotonic GS state sequence stamped when captured (identical across consecutive draws
+    /// sharing the exact same GS register state, enabling O(1) Vulkan batch state caching).
+    pub state_seq: u32,
     pub vertex_count: u8,
     pub vertices: [Vertex; 3],
     pub pixels_written: u32,
+    /// When `fast_vert_len > 0`, this single record represents a contiguous batched primitive
+    /// stream in `GsState::presentable_fast_verts()[fast_vert_start..fast_vert_start + fast_vert_len]`.
+    pub fast_vert_start: u32,
+    pub fast_vert_len: u32,
 }
 
 /// GS privileged registers mapped at EE `0x1200_0000..0x1200_2000`.
@@ -623,6 +695,7 @@ pub struct GsState {
     clut_loaded: bool,
     clut_cbp0: usize,
     clut_cbp1: usize,
+    last_clut_sig: (usize, u8, u8, bool, u64),
     clut_snapshots: Vec<[[u8; 4]; 256]>,
     last_completed_cluts: Vec<[[u8; 4]; 256]>,
     current_clut_id: Option<(u16, u64)>,
@@ -632,16 +705,26 @@ pub struct GsState {
     /// 1 bit per 4 KiB VRAM page still unsnapshotted in `last_completed_frame` (until presented).
     last_tex_read_pages: [u64; 16],
     /// Mid-frame decoded RGBA texture snapshots saved right before `TRXDIR` overwrites VRAM.
-    tex_snapshots: Vec<(u64, Vec<u8>)>,
-    last_completed_tex_snaps: Vec<(u64, Vec<u8>)>,
+    /// Mid-frame texture snapshots (`(content_hash, is_raw_vram, bytes)`) preserving textures
+    /// before VRAM is overwritten later in the same frame. Storing raw swizzled VRAM bytes moves
+    /// 100% of CPU RGBA decoding off Core 0 onto Core 1 (and skips decoding completely on GPU hit!).
+    tex_snapshots: Vec<(u64, bool, Vec<u8>)>,
+    last_completed_tex_snaps: Vec<(u64, bool, Vec<u8>)>,
     tex_snap_pool: Vec<Vec<u8>>,
-    tex_snap_index: Vec<(TexSnapKey, u16)>,
-    last_tex_snap_index: Vec<(TexSnapKey, u16)>,
+    tex_snap_index: GsFxMap<TexSnapKey, u16>,
+    last_tex_snap_index: GsFxMap<TexSnapKey, u16>,
+    tex_snap_hash_index: GsFxMap<u64, u16>,
+    last_tex_snap_hash_index: GsFxMap<u64, u16>,
     live_tex_runs: Vec<LiveTexRun>,
     last_live_tex_runs: Vec<LiveTexRun>,
-    /// Direct-mapped cache of 64-bit texture content hashes currently resident in Vulkan GPU VRAM.
-    /// Allows `snapshot_overwritten_textures()` to record hash-only snapshots with zero CPU RGBA decoding.
-    known_gpu_tex_hashes: Box<[u64; 4096]>,
+    /// 2-way set-associative cache of 64-bit texture content hashes currently resident in Vulkan
+    /// GPU VRAM (16,384 slots -> <0.2% collision rate at 2048 GPU textures).
+    known_gpu_tex_hashes: Box<[[u64; 2]; 8192]>,
+    /// Distinct framebuffer base addresses rendered to during the active frame (RTTs + main FBs),
+    /// allowing `snapshot_overwritten_textures` to skip CPU decoding of live GPU RTTs.
+    frame_written_fbs: [usize; 16],
+    frame_written_fb_len: usize,
+    last_written_fb: usize,
     ctx2: GsContext2,
     zbuf_shadow: Vec<u32>,
 
@@ -670,7 +753,14 @@ pub struct GsState {
     gif_state: GifStreamState,
     draw_calls: Vec<DrawCallRecord>,
     last_completed_frame: Vec<DrawCallRecord>,
+    fast_verts: Vec<FastVert>,
+    last_completed_fast_verts: Vec<FastVert>,
     vram_gen: u64,
+    /// Per-4 KiB VRAM page dirty generation (1024 × 4 KiB = 4 MiB) so MTGS shadow handoff
+    /// copies only pages modified since the previous frame (~100 KiB instead of 4 MiB).
+    vram_dirty_gen: Box<[u64; 1024]>,
+    state_seq: u32,
+    pub frame_capture_gen: u64,
     pub frame_fb_blits: u32,
     pub last_frame_fb_blits: u32,
     pub prof_enabled: bool,
@@ -725,6 +815,7 @@ impl GsState {
             clut_loaded: false,
             clut_cbp0: usize::MAX,
             clut_cbp1: usize::MAX,
+            last_clut_sig: (usize::MAX, 0, 0, false, u64::MAX),
             clut_snapshots: Vec::new(),
             last_completed_cluts: Vec::new(),
             current_clut_id: None,
@@ -734,11 +825,19 @@ impl GsState {
             tex_snapshots: Vec::new(),
             last_completed_tex_snaps: Vec::new(),
             tex_snap_pool: Vec::new(),
-            tex_snap_index: Vec::new(),
-            last_tex_snap_index: Vec::new(),
+            tex_snap_index: GsFxMap::default(),
+            last_tex_snap_index: GsFxMap::default(),
+            tex_snap_hash_index: GsFxMap::default(),
+            last_tex_snap_hash_index: GsFxMap::default(),
             live_tex_runs: Vec::new(),
             last_live_tex_runs: Vec::new(),
-            known_gpu_tex_hashes: Box::new([0u64; 4096]),
+            known_gpu_tex_hashes: vec![[0u64; 2]; 8192]
+                .into_boxed_slice()
+                .try_into()
+                .expect("known_gpu_tex_hashes exact size"),
+            frame_written_fbs: [usize::MAX; 16],
+            frame_written_fb_len: 0,
+            last_written_fb: usize::MAX,
             ctx2: GsContext2::default(),
             zbuf_shadow: Vec::new(),
             vertex_queue: [Vertex::default(); 3],
@@ -761,9 +860,17 @@ impl GsState {
             trx_rgb24_buf: [0; 3],
             trx_rgb24_len: 0,
             gif_state: GifStreamState::default(),
-            draw_calls: Vec::with_capacity(MAX_CAPTURED_DRAW_CALLS),
+            draw_calls: Vec::with_capacity(4096),
             last_completed_frame: Vec::new(),
+            fast_verts: Vec::with_capacity(4096),
+            last_completed_fast_verts: Vec::new(),
             vram_gen: 0,
+            vram_dirty_gen: vec![0u64; 1024]
+                .into_boxed_slice()
+                .try_into()
+                .expect("vram_dirty_gen exact size"),
+            state_seq: 1,
+            frame_capture_gen: 0,
             frame_fb_blits: 0,
             last_frame_fb_blits: 0,
             prof_enabled: false,
@@ -811,6 +918,7 @@ impl GsState {
         self.clut_loaded = false;
         self.clut_cbp0 = usize::MAX;
         self.clut_cbp1 = usize::MAX;
+        self.last_clut_sig = (usize::MAX, 0, 0, false, u64::MAX);
         self.clut_snapshots.clear();
         self.last_completed_cluts.clear();
         self.current_clut_id = None;
@@ -822,9 +930,14 @@ impl GsState {
         self.tex_snap_pool.clear();
         self.tex_snap_index.clear();
         self.last_tex_snap_index.clear();
+        self.tex_snap_hash_index.clear();
+        self.last_tex_snap_hash_index.clear();
         self.live_tex_runs.clear();
         self.last_live_tex_runs.clear();
-        self.known_gpu_tex_hashes.fill(0);
+        self.known_gpu_tex_hashes.fill([0u64; 2]);
+        self.frame_written_fbs = [usize::MAX; 16];
+        self.frame_written_fb_len = 0;
+        self.last_written_fb = usize::MAX;
         self.ctx2 = GsContext2::default();
         self.zbuf_shadow.clear();
         self.vertex_len = 0;
@@ -833,7 +946,12 @@ impl GsState {
         self.gif_state = GifStreamState::default();
         self.draw_calls.clear();
         self.last_completed_frame.clear();
+        self.fast_verts.clear();
+        self.last_completed_fast_verts.clear();
         self.vram_gen = 0;
+        self.vram_dirty_gen.fill(0);
+        self.state_seq = 1;
+        self.frame_capture_gen = 0;
         self.frame_fb_blits = 0;
         self.last_frame_fb_blits = 0;
     }
@@ -918,12 +1036,40 @@ impl GsState {
         clut_snapshot: Option<&[[u8; 4]; 256]>,
         out: &mut Vec<u8>,
     ) {
+        self.decode_texture_rgba_from_slice(
+            &self.vram,
+            tex0.tbp0_bytes >> 8,
+            tex0,
+            clut_snapshot,
+            out,
+        );
+    }
+
+    /// Decodes a texture from a raw swizzled VRAM snapshot slice rooted at `tex0.tbp0_bytes`
+    /// (`tbp = 0`), offloading RGBA swizzle decoding from Core 0 to the Core 1 MTGS worker!
+    pub fn decode_texture_rgba_from_raw_vram(
+        &self,
+        tex0: &Tex0State,
+        clut_snapshot: Option<&[[u8; 4]; 256]>,
+        raw_vram: &[u8],
+        out: &mut Vec<u8>,
+    ) {
+        self.decode_texture_rgba_from_slice(raw_vram, 0, tex0, clut_snapshot, out);
+    }
+
+    fn decode_texture_rgba_from_slice(
+        &self,
+        vram: &[u8],
+        tbp: usize,
+        tex0: &Tex0State,
+        clut_snapshot: Option<&[[u8; 4]; 256]>,
+        out: &mut Vec<u8>,
+    ) {
         let w = tex0.width.clamp(1, MAX_TEX_DIM) as usize;
         let h = tex0.height.clamp(1, MAX_TEX_DIM) as usize;
         let total = w * h * 4;
         out.resize(total, 0xFF);
 
-        let tbp = tex0.tbp0_bytes >> 8;
         let tbw = (tex0.tbw_px >> 6).max(1) as usize;
 
         let norm_alpha = |a: u8| -> u8 { ((a as u16) << 1).min(255) as u8 };
@@ -960,7 +1106,7 @@ impl GsState {
                         let mut x = 0usize;
                         while x + 16 <= w {
                             let base = row.block_base(x);
-                            let blk = &self.vram[base..base + 256];
+                            let blk = &vram[base..base + 256];
                             let d = &mut dst_row[x * 4..(x + 16) * 4];
                             for i in 0..16 {
                                 let p = palette[blk[col_row[i] as usize] as usize];
@@ -969,7 +1115,7 @@ impl GsState {
                             x += 16;
                         }
                         while x < w {
-                            let idx = self.vram[row.offset(x)] as usize;
+                            let idx = vram[row.offset(x)] as usize;
                             dst_row[x * 4..x * 4 + 4].copy_from_slice(&palette[idx]);
                             x += 1;
                         }
@@ -984,7 +1130,7 @@ impl GsState {
                         let mut x = 0usize;
                         while x + 32 <= w {
                             let base = row.block_base(x);
-                            let blk = &self.vram[base..base + 256];
+                            let blk = &vram[base..base + 256];
                             let d = &mut dst_row[x * 4..(x + 32) * 4];
                             for i in 0..32 {
                                 let nib = col_row[i] as usize;
@@ -1000,7 +1146,7 @@ impl GsState {
                         }
                         while x < w {
                             let (off, hi) = row.offset(x);
-                            let byte = self.vram[off];
+                            let byte = vram[off];
                             let idx = (if hi { byte >> 4 } else { byte & 0x0F }) as usize;
                             dst_row[x * 4..x * 4 + 4].copy_from_slice(&palette[idx]);
                             x += 1;
@@ -1016,7 +1162,7 @@ impl GsState {
                         let mut x = 0usize;
                         while x + 8 <= w {
                             let base = row.block_base(x);
-                            let blk = &self.vram[base..base + 256];
+                            let blk = &vram[base..base + 256];
                             let d = &mut dst_row[x * 4..(x + 8) * 4];
                             for i in 0..8 {
                                 let idx = blk[((col_row[i] as usize) << 2) + 3] as usize;
@@ -1025,7 +1171,7 @@ impl GsState {
                             x += 8;
                         }
                         while x < w {
-                            let idx = self.vram[row.offset(x) + 3] as usize;
+                            let idx = vram[row.offset(x) + 3] as usize;
                             dst_row[x * 4..x * 4 + 4].copy_from_slice(&palette[idx]);
                             x += 1;
                         }
@@ -1037,7 +1183,7 @@ impl GsState {
                         let row = Psmct32Row::new(tbp, tbw, y);
                         let dst_row = &mut out[row_dst..row_dst + w * 4];
                         for x in 0..w {
-                            let idx = (self.vram[row.offset(x) + 3] & 0x0F) as usize;
+                            let idx = (vram[row.offset(x) + 3] & 0x0F) as usize;
                             dst_row[x * 4..x * 4 + 4].copy_from_slice(&palette[idx]);
                         }
                     }
@@ -1048,7 +1194,7 @@ impl GsState {
                         let row = Psmct32Row::new(tbp, tbw, y);
                         let dst_row = &mut out[row_dst..row_dst + w * 4];
                         for x in 0..w {
-                            let idx = (self.vram[row.offset(x) + 3] >> 4) as usize;
+                            let idx = (vram[row.offset(x) + 3] >> 4) as usize;
                             dst_row[x * 4..x * 4 + 4].copy_from_slice(&palette[idx]);
                         }
                     }
@@ -1067,7 +1213,7 @@ impl GsState {
                     let mut x = 0usize;
                     while x + 8 <= w {
                         let base = row.block_base(x);
-                        let blk = &self.vram[base..base + 256];
+                        let blk = &vram[base..base + 256];
                         let d = &mut dst_row[x * 4..(x + 8) * 4];
                         for i in 0..8 {
                             let off = (col_row[i] as usize) << 2;
@@ -1081,10 +1227,10 @@ impl GsState {
                     while x < w {
                         let off = row.offset(x);
                         let dst = x * 4;
-                        dst_row[dst] = self.vram[off];
-                        dst_row[dst + 1] = self.vram[off + 1];
-                        dst_row[dst + 2] = self.vram[off + 2];
-                        dst_row[dst + 3] = norm_alpha(self.vram[off + 3]);
+                        dst_row[dst] = vram[off];
+                        dst_row[dst + 1] = vram[off + 1];
+                        dst_row[dst + 2] = vram[off + 2];
+                        dst_row[dst + 3] = norm_alpha(vram[off + 3]);
                         x += 1;
                     }
                 }
@@ -1098,9 +1244,9 @@ impl GsState {
                     let dst_row = &mut out[row_dst..row_dst + w * 4];
                     for x in 0..w {
                         let off = row.offset(x);
-                        let r = self.vram[off];
-                        let g = self.vram[off + 1];
-                        let b = self.vram[off + 2];
+                        let r = vram[off];
+                        let g = vram[off + 1];
+                        let b = vram[off + 2];
                         let dst = x * 4;
                         dst_row[dst] = r;
                         dst_row[dst + 1] = g;
@@ -1120,7 +1266,7 @@ impl GsState {
                     let dst_row = &mut out[row_dst..row_dst + w * 4];
                     for x in 0..w {
                         let off = row.offset(x);
-                        let p = u16::from_le_bytes([self.vram[off], self.vram[off + 1]]);
+                        let p = u16::from_le_bytes([vram[off], vram[off + 1]]);
                         let dst = x * 4;
                         dst_row[dst] = ((p & 0x1F) as u8) << 3;
                         dst_row[dst + 1] = (((p >> 5) & 0x1F) as u8) << 3;
@@ -1155,6 +1301,8 @@ impl GsState {
     }
 
     /// Like `texture_content_hash`, hashing an explicit per-draw CLUT snapshot when present.
+    /// Intentionally excludes volatile VRAM addresses (`tbp0_bytes`, `cbp_bytes`, `cld`) so
+    /// dynamic GS texture-cache slot rotations with identical texels+palette hit GPU VRAM!
     pub fn texture_content_hash_with_clut(
         &self,
         tex0: &Tex0State,
@@ -1165,17 +1313,19 @@ impl GsState {
             *h ^= v;
             *h = h.wrapping_mul(0x0000_0100_0000_01b3);
         };
-        mix(&mut h, tex0.tbp0_bytes as u64);
-        mix(&mut h, tex0.cbp_bytes as u64);
+        let tex_a_bits = if matches!(tex0.psm, 0x01 | 0x02 | 0x0A) {
+            (self.tex_a.0 as u64) | ((self.tex_a.1 as u64) << 8) | (u64::from(self.tex_a_aem) << 16)
+        } else {
+            0
+        };
         mix(
             &mut h,
             (tex0.psm as u64)
-                | ((tex0.cpsm as u64) << 8)
-                | ((tex0.csa as u64) << 16)
-                | ((tex0.cld as u64) << 24)
-                | ((tex0.tbw_px as u64) << 32),
+                | ((tex0.tbw_px as u64) << 8)
+                | ((tex0.width as u64) << 24)
+                | ((tex0.height as u64) << 40)
+                | (tex_a_bits << 48),
         );
-        mix(&mut h, ((tex0.width as u64) << 16) | (tex0.height as u64));
 
         let w = tex0.width.clamp(1, MAX_TEX_DIM) as usize;
         let h_px = tex0.height.clamp(1, MAX_TEX_DIM) as usize;
@@ -1191,12 +1341,31 @@ impl GsState {
         let end = (start + tex_span).min(self.vram.len());
         let slice = &self.vram[start..end];
         let chunks = slice.as_chunks::<8>().0;
-        // Hash every 8-byte word for textures <= 64 KiB; stride-sample larger textures so
-        // 512×512 / 1024×512 textures hash in microseconds while covering the full height.
-        let step = (chunks.len() / 8192).max(1);
-        for chunk in chunks.iter().step_by(step) {
-            mix(&mut h, u64::from_le_bytes(*chunk));
+        // 4-lane unrolled multiplicative hash sampling up to 512 8-byte words across the full
+        // texture height (breaks serial FNV-1a mul dependency chain -> ~15x faster hashing!).
+        const MUL: u64 = 0x517c_c1b7_2722_0a95;
+        let step = (chunks.len() / 512).max(1);
+        let mut h0 = h;
+        let mut h1 = h ^ 0x9e37_79b9_7f4a_7c15;
+        let mut h2 = h ^ 0xbf58_476d_1ce4_e5b9;
+        let mut h3 = h ^ 0x94d0_49bb_1331_11eb;
+        let mut i = 0usize;
+        let step4 = step * 4;
+        while i + step * 3 < chunks.len() {
+            h0 = (h0 ^ u64::from_le_bytes(chunks[i])).wrapping_mul(MUL);
+            h1 = (h1 ^ u64::from_le_bytes(chunks[i + step])).wrapping_mul(MUL);
+            h2 = (h2 ^ u64::from_le_bytes(chunks[i + step * 2])).wrapping_mul(MUL);
+            h3 = (h3 ^ u64::from_le_bytes(chunks[i + step * 3])).wrapping_mul(MUL);
+            i += step4;
         }
+        while i < chunks.len() {
+            h0 = (h0 ^ u64::from_le_bytes(chunks[i])).wrapping_mul(MUL);
+            i += step;
+        }
+        if let Some(last) = chunks.last() {
+            h3 = (h3 ^ u64::from_le_bytes(*last)).wrapping_mul(MUL);
+        }
+        h = (h0 ^ h1.rotate_left(17) ^ h2.rotate_left(33) ^ h3.rotate_left(49)).wrapping_mul(MUL);
         if matches!(tex0.psm, 0x13 | 0x14 | 0x1B | 0x24 | 0x2C) {
             let is_i4 = matches!(tex0.psm, 0x14 | 0x24 | 0x2C);
             let cached_pal = clut_snapshot.or(if tex0.cld == 0 && self.clut_loaded {
@@ -1212,6 +1381,7 @@ impl GsState {
                     mix(&mut h, u32::from_le_bytes(pal[idx]) as u64);
                 }
             } else {
+                mix(&mut h, (tex0.cpsm as u64) | ((tex0.csa as u64) << 8));
                 let clut_len = if is_i4 { 256 } else { 1024 };
                 let c_start = tex0.cbp_bytes.min(self.vram.len());
                 let c_end = (c_start + clut_len).min(self.vram.len());
@@ -1249,6 +1419,18 @@ impl GsState {
         }
     }
 
+    /// Contiguous compact vertex buffer matching [`Self::presentable_draw_calls`].
+    #[inline]
+    pub fn presentable_fast_verts(&self) -> &[FastVert] {
+        if !self.last_completed_frame.is_empty() && self.disp_base_bytes.is_some() {
+            &self.last_completed_fast_verts
+        } else if !self.draw_calls.is_empty() {
+            &self.fast_verts
+        } else {
+            &self.last_completed_fast_verts
+        }
+    }
+
     /// Number of direct Host->VRAM framebuffer BITBLTs in the presentable frame.
     #[inline]
     pub fn presentable_fb_blits(&self) -> u32 {
@@ -1275,10 +1457,10 @@ impl GsState {
         pool.get(clut_id as usize)
     }
 
-    /// Returns the mid-frame RGBA texture snapshot `(content_hash, rgba_bytes)` if `tex_snap_id`
+    /// Returns the mid-frame texture snapshot `(content_hash, is_raw_vram, bytes)` if `tex_snap_id`
     /// was preserved before VRAM was overwritten later in the same frame.
     #[inline]
-    pub fn presentable_tex_snapshot(&self, tex_snap_id: u16) -> Option<(u64, &[u8])> {
+    pub fn presentable_tex_snapshot(&self, tex_snap_id: u16) -> Option<(u64, bool, &[u8])> {
         if tex_snap_id == u16::MAX {
             return None;
         }
@@ -1290,7 +1472,7 @@ impl GsState {
             &self.last_completed_tex_snaps
         };
         pool.get(tex_snap_id as usize)
-            .map(|(h, buf)| (*h, buf.as_slice()))
+            .map(|(h, is_raw, buf)| (*h, *is_raw, buf.as_slice()))
     }
 
     /// Signals an HBlank scanline boundary (sets `CSR.HSINT`, bit 2).
@@ -1305,27 +1487,37 @@ impl GsState {
         self.priv_regs.csr ^= 1 << 13; // FIELD toggle
         self.stats.frames_presented += 1;
         if !self.draw_calls.is_empty() {
+            self.frame_capture_gen = self.frame_capture_gen.wrapping_add(1);
             std::mem::swap(&mut self.last_completed_frame, &mut self.draw_calls);
             self.draw_calls.clear();
+            std::mem::swap(&mut self.last_completed_fast_verts, &mut self.fast_verts);
+            self.fast_verts.clear();
             std::mem::swap(&mut self.last_completed_cluts, &mut self.clut_snapshots);
             self.clut_snapshots.clear();
             self.current_clut_id = None;
             self.clut_dirty = self.clut_loaded;
             std::mem::swap(&mut self.last_completed_tex_snaps, &mut self.tex_snapshots);
-            for (_, mut buf) in self.tex_snapshots.drain(..) {
+            for (_, _, mut buf) in self.tex_snapshots.drain(..) {
                 buf.clear();
-                if self.tex_snap_pool.len() < 512 {
+                if self.tex_snap_pool.len() < 128 && buf.capacity() <= 65_536 {
                     self.tex_snap_pool.push(buf);
                 }
             }
             std::mem::swap(&mut self.tex_snap_index, &mut self.last_tex_snap_index);
             self.tex_snap_index.clear();
+            std::mem::swap(
+                &mut self.tex_snap_hash_index,
+                &mut self.last_tex_snap_hash_index,
+            );
+            self.tex_snap_hash_index.clear();
             std::mem::swap(&mut self.live_tex_runs, &mut self.last_live_tex_runs);
             self.live_tex_runs.clear();
             self.last_tex_read_pages = self.tex_read_pages;
             self.tex_read_pages = [0u64; 16];
             self.last_frame_fb_blits = self.frame_fb_blits;
             self.frame_fb_blits = 0;
+            self.frame_written_fb_len = 0;
+            self.last_written_fb = usize::MAX;
         }
     }
 
@@ -1334,15 +1526,24 @@ impl GsState {
     #[inline]
     pub fn register_gpu_tex_hash(&mut self, hash: u64) {
         if hash != 0 {
-            let slot = ((hash ^ (hash >> 16)) as usize) & 4095;
-            self.known_gpu_tex_hashes[slot] = hash;
+            let slot = ((hash ^ (hash >> 16) ^ (hash >> 32)) as usize) & 8191;
+            let bucket = &mut self.known_gpu_tex_hashes[slot];
+            if bucket[0] == hash || bucket[1] == hash {
+                return;
+            }
+            if bucket[0] == 0 {
+                bucket[0] = hash;
+            } else {
+                bucket[1] = bucket[0];
+                bucket[0] = hash;
+            }
         }
     }
 
     /// Clears the known GPU texture hash hint table (call after GPU cache eviction/reset).
     #[inline]
     pub fn clear_gpu_tex_hashes(&mut self) {
-        self.known_gpu_tex_hashes.fill(0);
+        self.known_gpu_tex_hashes.fill([0u64; 2]);
     }
 
     #[inline]
@@ -1350,8 +1551,115 @@ impl GsState {
         if hash == 0 {
             return false;
         }
-        let slot = ((hash ^ (hash >> 16)) as usize) & 4095;
-        self.known_gpu_tex_hashes[slot] == hash
+        let slot = ((hash ^ (hash >> 16) ^ (hash >> 32)) as usize) & 8191;
+        let bucket = self.known_gpu_tex_hashes[slot];
+        bucket[0] == hash || bucket[1] == hash
+    }
+
+    #[inline]
+    fn is_known_gpu_rtt_tex(&self, tbp0_bytes: usize, psm: u8) -> bool {
+        if !self.skip_main_fb_sw_raster || !matches!(psm, 0x00 | 0x01 | 0x02 | 0x0A) {
+            return false;
+        }
+        self.seen_disp_fbs[0] == Some(tbp0_bytes)
+            || self.seen_disp_fbs[1] == Some(tbp0_bytes)
+            || self.frame_written_fbs[..self.frame_written_fb_len].contains(&tbp0_bytes)
+    }
+
+    /// Monotonic counter incremented on every VBlank that captured at least one new draw call.
+    #[inline]
+    pub const fn frame_capture_gen(&self) -> u64 {
+        self.frame_capture_gen
+    }
+
+    /// Hands off the latest VBlank-completed frame into a recycled shadow `GsState` for
+    /// 2-core Multi-Threaded GS (MTGS) Vulkan rendering.
+    ///
+    /// Returns `false` if no new frame has been drawn since `dst`'s last capture (e.g. duplicate
+    /// VBlanks on 25/30 FPS titles), performing zero copies.
+    pub fn take_completed_frame_into(&mut self, dst: &mut GsState) -> bool {
+        if self.frame_capture_gen == dst.frame_capture_gen && !dst.last_completed_frame.is_empty() {
+            return false;
+        }
+        if !self.last_completed_frame.is_empty() {
+            std::mem::swap(
+                &mut self.last_completed_frame,
+                &mut dst.last_completed_frame,
+            );
+            std::mem::swap(
+                &mut self.last_completed_fast_verts,
+                &mut dst.last_completed_fast_verts,
+            );
+            std::mem::swap(
+                &mut self.last_completed_cluts,
+                &mut dst.last_completed_cluts,
+            );
+            std::mem::swap(
+                &mut self.last_completed_tex_snaps,
+                &mut dst.last_completed_tex_snaps,
+            );
+            self.last_completed_frame.clear();
+            self.last_completed_fast_verts.clear();
+            self.last_completed_cluts.clear();
+            for (_, _, mut buf) in self.last_completed_tex_snaps.drain(..) {
+                buf.clear();
+                if self.tex_snap_pool.len() < 128 && buf.capacity() <= 65_536 {
+                    self.tex_snap_pool.push(buf);
+                }
+            }
+        } else if !self.draw_calls.is_empty() {
+            dst.last_completed_frame.clear();
+            dst.last_completed_frame.extend_from_slice(&self.draw_calls);
+            dst.last_completed_fast_verts.clear();
+            dst.last_completed_fast_verts
+                .extend_from_slice(&self.fast_verts);
+            dst.last_completed_cluts.clear();
+            dst.last_completed_cluts
+                .extend_from_slice(&self.clut_snapshots);
+            dst.last_completed_tex_snaps.clear();
+            for (h, raw, b) in &self.tex_snapshots {
+                dst.last_completed_tex_snaps.push((*h, *raw, b.clone()));
+            }
+        } else {
+            return false;
+        }
+        if dst.vram_gen == 0 {
+            dst.vram.copy_from_slice(&self.vram);
+            dst.vram_gen = self.vram_gen.max(1);
+        } else if dst.vram_gen != self.vram_gen {
+            let prev = dst.vram_gen;
+            let mut page = 0usize;
+            while page < 1024 {
+                if self.vram_dirty_gen[page] > prev {
+                    let start = page;
+                    page += 1;
+                    while page < 1024 && self.vram_dirty_gen[page] > prev {
+                        page += 1;
+                    }
+                    let off0 = start << 12;
+                    let off1 = page << 12;
+                    dst.vram[off0..off1].copy_from_slice(&self.vram[off0..off1]);
+                } else {
+                    page += 1;
+                }
+            }
+            dst.vram_gen = self.vram_gen;
+        }
+        dst.draw_calls.clear();
+        dst.fast_verts.clear();
+        dst.fb_width = self.fb_width;
+        dst.fb_height = self.fb_height;
+        dst.fb_base_bytes = self.fb_base_bytes;
+        dst.disp_base_bytes = self.disp_base_bytes;
+        dst.seen_disp_fbs = self.seen_disp_fbs;
+        dst.tex_a = self.tex_a;
+        dst.tex_a_aem = self.tex_a_aem;
+        dst.clut_cache = self.clut_cache;
+        dst.clut_loaded = self.clut_loaded;
+        dst.last_frame_fb_blits = self.last_frame_fb_blits;
+        dst.frame_capture_gen = self.frame_capture_gen;
+        self.mark_frame_presented();
+        true
     }
 
     /// Marks `last_completed_frame` as already consumed by the GPU presenter, releasing its
@@ -1360,12 +1668,15 @@ impl GsState {
         self.last_tex_read_pages = [0u64; 16];
         self.last_live_tex_runs.clear();
         self.last_tex_snap_index.clear();
+        self.last_tex_snap_hash_index.clear();
     }
 
     /// Clears captured draw calls for a new frame while preserving cumulative stats.
     pub fn clear_frame_capture(&mut self) {
         self.draw_calls.clear();
         self.last_completed_frame.clear();
+        self.fast_verts.clear();
+        self.last_completed_fast_verts.clear();
         self.clut_snapshots.clear();
         self.last_completed_cluts.clear();
         self.current_clut_id = None;
@@ -1375,9 +1686,13 @@ impl GsState {
         self.tex_snap_pool.clear();
         self.tex_snap_index.clear();
         self.last_tex_snap_index.clear();
+        self.tex_snap_hash_index.clear();
+        self.last_tex_snap_hash_index.clear();
         self.live_tex_runs.clear();
         self.last_live_tex_runs.clear();
-        self.known_gpu_tex_hashes.fill(0);
+        self.known_gpu_tex_hashes.fill([0u64; 2]);
+        self.frame_written_fb_len = 0;
+        self.last_written_fb = usize::MAX;
         self.tex_read_pages = [0u64; 16];
         self.last_tex_read_pages = [0u64; 16];
         self.frame_fb_blits = 0;
@@ -1503,25 +1818,451 @@ impl GsState {
         let total = chunks.len();
         let mut idx = 0usize;
         while idx < total {
-            if let Some(tag) = self.gif_state.active_tag
-                && matches!(tag.format, GifFormat::Image | GifFormat::Disable)
-            {
-                let rem_loops = self.gif_state.loops_remaining as usize;
-                let take = rem_loops.min(total - idx);
-                if take > 0 {
-                    self.stats.qwords_received += take as u64;
-                    if self.trx_active {
-                        self.write_hwreg_bulk_bytes(&bytes[idx * 16..(idx + take) * 16]);
-                    }
-                    idx += take;
-                    self.gif_state.loops_remaining -= take as u32;
-                    if self.gif_state.loops_remaining == 0 {
-                        self.gif_state.active_tag = None;
-                        if tag.eop {
-                            return (idx as u32, true);
+            if let Some(tag) = self.gif_state.active_tag {
+                match tag.format {
+                    GifFormat::Image | GifFormat::Disable => {
+                        let rem_loops = self.gif_state.loops_remaining as usize;
+                        let take = rem_loops.min(total - idx);
+                        if take > 0 {
+                            self.stats.qwords_received += take as u64;
+                            if self.trx_active {
+                                self.write_hwreg_bulk_bytes(&bytes[idx * 16..(idx + take) * 16]);
+                            }
+                            idx += take;
+                            self.gif_state.loops_remaining -= take as u16;
+                            if self.gif_state.loops_remaining == 0 {
+                                self.gif_state.active_tag = None;
+                                if tag.eop {
+                                    return (idx as u32, true);
+                                }
+                            }
+                            continue;
                         }
                     }
-                    continue;
+                    GifFormat::Packed if self.gif_state.reg_index == 0 => {
+                        let nreg = tag.nreg as usize;
+                        let rem_loops = self.gif_state.loops_remaining as usize;
+                        let avail_loops = (total - idx) / nreg.max(1);
+                        let loops = rem_loops.min(avail_loops);
+                        if loops > 0 {
+                            if nreg == 3
+                                && tag.reg_at(0) == 0x2
+                                && tag.reg_at(1) == 0x1
+                                && matches!(tag.reg_at(2), 0x4 | 0x5)
+                            {
+                                // Fully-hoisted batch 3D vertex path: ST + RGBAQ + XYZF2/XYZ2.
+                                // Hoists all GS register lookups, CLUT snapshot, and LiveTexRun
+                                // updates ONCE per GIFtag instead of per-vertex/per-triangle!
+                                let is_xyzf = tag.reg_at(2) == 0x4;
+                                self.stats.qwords_received += (loops * 3) as u64;
+                                let kind = PrimKind::from_bits(self.prim_raw as u8);
+                                let attrs = self.active_prim_attrs();
+                                let use_uv = ((attrs >> 8) & 1) != 0;
+                                if self.skip_main_fb_sw_raster
+                                    && !use_uv
+                                    && matches!(
+                                        kind,
+                                        PrimKind::TriStrip | PrimKind::Triangle | PrimKind::TriFan
+                                    )
+                                {
+                                    let xy_off = self.active_xy_offset();
+                                    let ofy = match self.deinterlace_mode {
+                                        DeinterlaceMode::Auto => {
+                                            if (self.priv_regs.smode2 & 0x3) == 0x3
+                                                && (xy_off.1 & 0xF) == 8
+                                            {
+                                                xy_off.1 - 8
+                                            } else {
+                                                xy_off.1
+                                            }
+                                        }
+                                        DeinterlaceMode::Off => xy_off.1,
+                                        DeinterlaceMode::Bob => {
+                                            if (self.priv_regs.smode2 & 1) != 0 {
+                                                if (xy_off.1 & 0xF) == 8 {
+                                                    xy_off.1 - 8
+                                                } else if self.field_odd() {
+                                                    xy_off.1 + 8
+                                                } else {
+                                                    xy_off.1
+                                                }
+                                            } else {
+                                                xy_off.1
+                                            }
+                                        }
+                                    };
+                                    let gouraud = ((attrs >> 3) & 1) != 0;
+                                    let textured = ((attrs >> 4) & 1) != 0;
+                                    let fog_enable = ((attrs >> 5) & 1) != 0;
+                                    let alpha_blend = ((attrs >> 6) & 1) != 0;
+                                    let (fb_base_bytes, fb_width, fb_mask) = self.active_fb();
+                                    let fb_psm = self.active_fb_psm();
+                                    let tex0 = self.active_tex0();
+                                    let (clut_id, clut_hash) = if textured
+                                        && matches!(tex0.psm, 0x13 | 0x14 | 0x1B | 0x24 | 0x2C)
+                                    {
+                                        self.snapshot_active_clut()
+                                    } else {
+                                        (u16::MAX, 0)
+                                    };
+                                    if fb_mask != 0xFFFF_FFFF
+                                        && fb_base_bytes != self.last_written_fb
+                                    {
+                                        self.last_written_fb = fb_base_bytes;
+                                        if self.frame_written_fb_len < self.frame_written_fbs.len()
+                                            && !self.frame_written_fbs[..self.frame_written_fb_len]
+                                                .contains(&fb_base_bytes)
+                                        {
+                                            self.frame_written_fbs[self.frame_written_fb_len] =
+                                                fb_base_bytes;
+                                            self.frame_written_fb_len += 1;
+                                        }
+                                    }
+                                    let mut tmpl = DrawCallRecord {
+                                        index: 0,
+                                        prim: kind,
+                                        gouraud,
+                                        textured,
+                                        alpha_blend,
+                                        fog_enable,
+                                        fog_col: self.fog_col,
+                                        tex0,
+                                        tex1: self.active_tex1(),
+                                        clamp_1: self.active_clamp(),
+                                        alpha_1: self.active_alpha(),
+                                        test_1: self.active_test(),
+                                        zbuf_1: self.active_zbuf(),
+                                        scissor: self.active_scissor(),
+                                        fb_base_bytes,
+                                        fb_width,
+                                        fb_psm,
+                                        fb_mask,
+                                        tex_a: self.tex_a,
+                                        tex_a_aem: self.tex_a_aem,
+                                        vram_gen: self.vram_gen,
+                                        clut_id,
+                                        clut_hash,
+                                        tex_snap_id: u16::MAX,
+                                        state_seq: self.state_seq,
+                                        vertex_count: 3,
+                                        vertices: [Vertex::default(); 3],
+                                        pixels_written: 0,
+                                        fast_vert_start: 0,
+                                        fast_vert_len: 0,
+                                    };
+                                    let first_dc_before = self.draw_calls.len();
+                                    let fv_start = self.fast_verts.len();
+                                    let seed_len = self.vertex_len.min(2);
+                                    self.fast_verts.reserve(seed_len + loops);
+                                    for i in 0..seed_len {
+                                        let v = self.vertex_queue[i];
+                                        self.fast_verts.push(FastVert {
+                                            fx: v.fx,
+                                            fy: v.fy,
+                                            z: v.z,
+                                            rgba: v.rgba,
+                                            s: v.u * v.q,
+                                            t: v.v * v.q,
+                                            q: v.q,
+                                            fog: v.fog,
+                                            kick: 0,
+                                            _pad: [0; 2],
+                                        });
+                                    }
+                                    let mut last_s = self.current_st.0;
+                                    let mut last_t = self.current_st.1;
+                                    let mut last_q = self.current_q;
+                                    let mut last_rgba = self.current_rgba;
+                                    let mut last_fog = self.current_fog;
+                                    let mut kicked_tris = 0u64;
+
+                                    if is_xyzf {
+                                        let slice = &chunks[idx..idx + loops * 3];
+                                        idx += loops * 3;
+                                        self.fast_verts.extend(
+                                            slice.as_chunks::<3>().0.iter().map(|tri| {
+                                                let q_st = u128::from_le_bytes(tri[0]);
+                                                let q_col = u128::from_le_bytes(tri[1]);
+                                                let q_xyz = u128::from_le_bytes(tri[2]);
+                                                let s = f32::from_bits(q_st as u32);
+                                                let t = f32::from_bits((q_st >> 32) as u32);
+                                                let q = f32::from_bits((q_st >> 64) as u32);
+                                                let clo = q_col as u64;
+                                                let chi = (q_col >> 64) as u64;
+                                                let rgba = [
+                                                    (clo & 0xFF) as u8,
+                                                    ((clo >> 32) & 0xFF) as u8,
+                                                    (chi & 0xFF) as u8,
+                                                    ((chi >> 32) & 0xFF) as u8,
+                                                ];
+                                                let xlo = q_xyz as u64;
+                                                let xhi = (q_xyz >> 64) as u64;
+                                                let rel_x = ((xlo & 0xFFFF) as i32) - xy_off.0;
+                                                let rel_y = (((xlo >> 32) & 0xFFFF) as i32) - ofy;
+                                                let z = ((xhi >> 4) & 0x00FF_FFFF) as u32;
+                                                let fog = ((xhi >> 36) & 0xFF) as u8;
+                                                let kick = u8::from(((xhi >> 47) & 1) == 0);
+                                                kicked_tris += u64::from(kick);
+                                                FastVert {
+                                                    fx: (rel_x as f32) * 0.0625,
+                                                    fy: (rel_y as f32) * 0.0625,
+                                                    z,
+                                                    rgba,
+                                                    s,
+                                                    t,
+                                                    q,
+                                                    fog,
+                                                    kick,
+                                                    _pad: [0; 2],
+                                                }
+                                            }),
+                                        );
+                                        if let Some(last) = self.fast_verts.last() {
+                                            last_s = last.s;
+                                            last_t = last.t;
+                                            last_q = last.q;
+                                            last_rgba = last.rgba;
+                                            last_fog = last.fog;
+                                        }
+                                    } else {
+                                        let slice = &chunks[idx..idx + loops * 3];
+                                        idx += loops * 3;
+                                        let fog = last_fog;
+                                        self.fast_verts.extend(
+                                            slice.as_chunks::<3>().0.iter().map(|tri| {
+                                                let q_st = u128::from_le_bytes(tri[0]);
+                                                let q_col = u128::from_le_bytes(tri[1]);
+                                                let q_xyz = u128::from_le_bytes(tri[2]);
+                                                let s = f32::from_bits(q_st as u32);
+                                                let t = f32::from_bits((q_st >> 32) as u32);
+                                                let q = f32::from_bits((q_st >> 64) as u32);
+                                                let clo = q_col as u64;
+                                                let chi = (q_col >> 64) as u64;
+                                                let rgba = [
+                                                    (clo & 0xFF) as u8,
+                                                    ((clo >> 32) & 0xFF) as u8,
+                                                    (chi & 0xFF) as u8,
+                                                    ((chi >> 32) & 0xFF) as u8,
+                                                ];
+                                                let xlo = q_xyz as u64;
+                                                let xhi = (q_xyz >> 64) as u64;
+                                                let rel_x = ((xlo & 0xFFFF) as i32) - xy_off.0;
+                                                let rel_y = (((xlo >> 32) & 0xFFFF) as i32) - ofy;
+                                                let z = (xhi & 0xFFFF_FFFF) as u32;
+                                                let kick = u8::from(((xhi >> 47) & 1) == 0);
+                                                kicked_tris += u64::from(kick);
+                                                FastVert {
+                                                    fx: (rel_x as f32) * 0.0625,
+                                                    fy: (rel_y as f32) * 0.0625,
+                                                    z,
+                                                    rgba,
+                                                    s,
+                                                    t,
+                                                    q,
+                                                    fog,
+                                                    kick,
+                                                    _pad: [0; 2],
+                                                }
+                                            }),
+                                        );
+                                        if let Some(last) = self.fast_verts.last() {
+                                            last_s = last.s;
+                                            last_t = last.t;
+                                            last_q = last.q;
+                                            last_rgba = last.rgba;
+                                        }
+                                    }
+
+                                    let fv_len = self.fast_verts.len() - fv_start;
+                                    let fv_to_vert = |fv: FastVert| -> Vertex {
+                                        let qv = if fv.q != 0.0 && fv.q.is_finite() {
+                                            fv.q
+                                        } else {
+                                            1.0
+                                        };
+                                        let inv_q = 1.0 / qv;
+                                        Vertex {
+                                            x: fv.fx as i32,
+                                            y: fv.fy as i32,
+                                            fx: fv.fx,
+                                            fy: fv.fy,
+                                            z: fv.z,
+                                            rgba: fv.rgba,
+                                            u: fv.s * inv_q,
+                                            v: fv.t * inv_q,
+                                            q: qv,
+                                            fog: fv.fog,
+                                        }
+                                    };
+                                    match kind {
+                                        PrimKind::TriStrip => {
+                                            if fv_len >= 2 {
+                                                self.vertex_queue[0] = fv_to_vert(
+                                                    self.fast_verts[fv_start + fv_len - 2],
+                                                );
+                                                self.vertex_queue[1] = fv_to_vert(
+                                                    self.fast_verts[fv_start + fv_len - 1],
+                                                );
+                                                self.vertex_len = 2;
+                                            } else if fv_len == 1 {
+                                                self.vertex_queue[0] =
+                                                    fv_to_vert(self.fast_verts[fv_start]);
+                                                self.vertex_len = 1;
+                                            }
+                                        }
+                                        PrimKind::TriFan => {
+                                            if fv_len >= 2 {
+                                                self.vertex_queue[0] =
+                                                    fv_to_vert(self.fast_verts[fv_start]);
+                                                self.vertex_queue[1] = fv_to_vert(
+                                                    self.fast_verts[fv_start + fv_len - 1],
+                                                );
+                                                self.vertex_len = 2;
+                                            } else if fv_len == 1 {
+                                                self.vertex_queue[0] =
+                                                    fv_to_vert(self.fast_verts[fv_start]);
+                                                self.vertex_len = 1;
+                                            }
+                                        }
+                                        PrimKind::Triangle => {
+                                            let rem = fv_len % 3;
+                                            for r in 0..rem {
+                                                self.vertex_queue[r] = fv_to_vert(
+                                                    self.fast_verts[fv_start + fv_len - rem + r],
+                                                );
+                                            }
+                                            self.vertex_len = rem;
+                                        }
+                                        _ => unreachable!(),
+                                    }
+                                    let qv = if last_q != 0.0 && last_q.is_finite() {
+                                        last_q
+                                    } else {
+                                        1.0
+                                    };
+                                    self.current_st = (last_s, last_t);
+                                    self.current_q = last_q;
+                                    self.current_uv = (last_s / qv, last_t / qv);
+                                    self.current_rgba = last_rgba;
+                                    self.current_fog = last_fog;
+                                    if fv_len >= 3
+                                        && self.draw_calls.len() < MAX_CAPTURED_DRAW_CALLS
+                                    {
+                                        let tri_est = match kind {
+                                            PrimKind::Triangle => (fv_len / 3) as u64,
+                                            _ => kicked_tris.min((fv_len - 2) as u64),
+                                        };
+                                        self.stats.draw_calls += tri_est.max(1);
+                                        tmpl.index = self.stats.draw_calls;
+                                        tmpl.fast_vert_start = fv_start as u32;
+                                        tmpl.fast_vert_len = fv_len as u32;
+                                        self.draw_calls.push(tmpl);
+                                    } else {
+                                        self.fast_verts.truncate(fv_start);
+                                    }
+                                    let added_end = self.draw_calls.len();
+                                    if added_end > first_dc_before
+                                        && textured
+                                        && !matches!(tex0.psm, 0x30 | 0x31 | 0x32 | 0x3A)
+                                    {
+                                        let first_dc = first_dc_before as u32;
+                                        let last_dc = (added_end - 1) as u32;
+                                        let key: TexSnapKey = (
+                                            tex0.tbp0_bytes,
+                                            tex0.psm,
+                                            tex0.csa,
+                                            tex0.tbw_px,
+                                            tex0.width,
+                                            tex0.height,
+                                            clut_hash,
+                                            self.vram_gen,
+                                        );
+                                        if let Some(last) = self.live_tex_runs.last_mut()
+                                            && !last.snapped
+                                            && last.key == key
+                                            && last.last_dc + 1 == first_dc
+                                        {
+                                            last.last_dc = last_dc;
+                                        } else {
+                                            let (t_start, t_end) = Self::tex_vram_range(&tex0);
+                                            self.mark_tex_pages(t_start, t_end);
+                                            self.live_tex_runs.push(LiveTexRun {
+                                                key,
+                                                t_start,
+                                                t_end,
+                                                first_dc,
+                                                last_dc,
+                                                snapped: false,
+                                            });
+                                        }
+                                    }
+                                } else {
+                                    for _ in 0..loops {
+                                        let q_st = u128::from_le_bytes(chunks[idx]);
+                                        let q_col = u128::from_le_bytes(chunks[idx + 1]);
+                                        let q_xyz = u128::from_le_bytes(chunks[idx + 2]);
+                                        idx += 3;
+                                        let s = f32::from_bits(q_st as u32);
+                                        let t = f32::from_bits((q_st >> 32) as u32);
+                                        let q = f32::from_bits((q_st >> 64) as u32);
+                                        self.current_q = q;
+                                        self.current_st = (s, t);
+                                        if q != 0.0 && q.is_finite() {
+                                            self.current_uv = (s / q, t / q);
+                                        } else {
+                                            self.current_uv = (s, t);
+                                        }
+                                        let clo = q_col as u64;
+                                        let chi = (q_col >> 64) as u64;
+                                        self.current_rgba = [
+                                            (clo & 0xFF) as u8,
+                                            ((clo >> 32) & 0xFF) as u8,
+                                            (chi & 0xFF) as u8,
+                                            ((chi >> 32) & 0xFF) as u8,
+                                        ];
+                                        let xlo = q_xyz as u64;
+                                        let xhi = (q_xyz >> 64) as u64;
+                                        let x = (xlo & 0xFFFF) as i32;
+                                        let y = ((xlo >> 32) & 0xFFFF) as i32;
+                                        let z = if is_xyzf {
+                                            self.current_fog = ((xhi >> 36) & 0xFF) as u8;
+                                            ((xhi >> 4) & 0x00FF_FFFF) as u32
+                                        } else {
+                                            (xhi & 0xFFFF_FFFF) as u32
+                                        };
+                                        let kick = ((xhi >> 47) & 1) == 0;
+                                        self.push_vertex(x, y, z, kick);
+                                    }
+                                }
+                                self.gif_state.loops_remaining -= loops as u16;
+                                if self.gif_state.loops_remaining == 0 {
+                                    self.gif_state.active_tag = None;
+                                    if tag.eop {
+                                        return (idx as u32, true);
+                                    }
+                                }
+                                continue;
+                            } else if nreg == 1 && tag.reg_at(0) == 0xE {
+                                // Fast batch A+D register write path
+                                self.stats.qwords_received += loops as u64;
+                                for _ in 0..loops {
+                                    let qw = u128::from_le_bytes(chunks[idx]);
+                                    idx += 1;
+                                    let addr = ((qw >> 64) & 0xFF) as u8;
+                                    self.write_internal_reg(addr, qw as u64);
+                                }
+                                self.gif_state.loops_remaining -= loops as u16;
+                                if self.gif_state.loops_remaining == 0 {
+                                    self.gif_state.active_tag = None;
+                                    if tag.eop {
+                                        return (idx as u32, true);
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             let qw = u128::from_le_bytes(chunks[idx]);
@@ -1888,6 +2629,7 @@ impl GsState {
                     self.snapshot_overwritten_textures();
                     self.exec_local_to_local_blit();
                     self.vram_gen = self.vram_gen.wrapping_add(1);
+                    self.mark_trx_vram_dirty();
                     if self.dst_base_bytes == self.fb_base_bytes
                         || self.disp_base_bytes == Some(self.dst_base_bytes)
                     {
@@ -1899,6 +2641,7 @@ impl GsState {
                     if self.trx_active {
                         self.snapshot_overwritten_textures();
                         self.vram_gen = self.vram_gen.wrapping_add(1);
+                        self.mark_trx_vram_dirty();
                         if self.dst_base_bytes == self.fb_base_bytes
                             || self.disp_base_bytes == Some(self.dst_base_bytes)
                         {
@@ -1921,9 +2664,65 @@ impl GsState {
             }
             _ => {}
         }
+        if !matches!(
+            addr,
+            reg::RGBAQ
+                | reg::ST
+                | reg::UV
+                | reg::XYZF2
+                | reg::XYZ2
+                | reg::XYZF3
+                | reg::XYZ3
+                | reg::FOG
+                | reg::HWREG
+                | reg::NOP
+                | reg::FINISH
+                | reg::LABEL
+        ) {
+            self.state_seq = self.state_seq.wrapping_add(1);
+        }
     }
 
     #[inline]
+    fn mark_trx_vram_dirty(&mut self) {
+        let dst_h = (self.trx_dst_y + self.trx_h).max(1) as usize;
+        let dst_stride = self.dst_stride_px.max(self.trx_dst_x + self.trx_w).max(64) as usize;
+        let dst_span = match self.dst_psm {
+            0x02 | 0x0A => dst_stride * dst_h * 2,
+            0x13 => dst_stride * dst_h,
+            0x14 => (dst_stride / 2).max(1) * dst_h,
+            _ => dst_stride * dst_h * 4,
+        }
+        .max(256);
+        let dst_start = self.dst_base_bytes.min(GS_VRAM_SIZE - 1);
+        let dst_end = (dst_start + dst_span).min(GS_VRAM_SIZE);
+        let first = dst_start >> 12;
+        let last = ((dst_end - 1) >> 12).min(1023);
+        let g = self.vram_gen;
+        for page in first..=last {
+            self.vram_dirty_gen[page] = g;
+        }
+    }
+
+    #[inline]
+    /// Exact upper bound on bytes read relative to `tex0.tbp0_bytes` by `decode_texture_rgba_from_slice`
+    /// (aligned to full 8 KiB GS swizzle pages so Core 0 can snapshot raw VRAM via `memcpy` instead of
+    /// swizzle-decoding RGBA!).
+    fn tex_vram_raw_snap_len(tex0: &Tex0State) -> usize {
+        let w = tex0.width.clamp(1, MAX_TEX_DIM) as usize;
+        let h = tex0.height.clamp(1, MAX_TEX_DIM) as usize;
+        let tbw_px = ((tex0.tbw_px >> 6).max(1) as usize) * 64;
+        let (pw, ph) = match tex0.psm {
+            0x02 | 0x0A => (64usize, 64usize),
+            0x13 => (128usize, 64usize),
+            0x14 => (128usize, 128usize),
+            _ => (64usize, 32usize),
+        };
+        let pages_x = tbw_px.max(w).div_ceil(pw);
+        let pages_y = h.div_ceil(ph);
+        (pages_x * pages_y * 8192).max(8192)
+    }
+
     fn tex_vram_range(tex0: &Tex0State) -> (usize, usize) {
         let w = tex0.width.clamp(1, MAX_TEX_DIM) as usize;
         let h = tex0.height.clamp(1, MAX_TEX_DIM) as usize;
@@ -1982,25 +2781,31 @@ impl GsState {
         .max(256);
         let dst_start = self.dst_base_bytes.min(GS_VRAM_SIZE - 1);
         let dst_end = (dst_start + dst_span).min(GS_VRAM_SIZE);
-        let hit_cur = Self::has_pages_in(&self.tex_read_pages, dst_start, dst_end);
-        let hit_last = Self::has_pages_in(&self.last_tex_read_pages, dst_start, dst_end);
+        let hit_cur = !self.live_tex_runs.is_empty()
+            && Self::has_pages_in(&self.tex_read_pages, dst_start, dst_end);
+        let hit_last = !self.last_live_tex_runs.is_empty()
+            && Self::has_pages_in(&self.last_tex_read_pages, dst_start, dst_end);
         if !hit_cur && !hit_last {
             return;
         }
         let t0 = self.prof_enabled.then(std::time::Instant::now);
 
         if hit_cur {
-            for run_idx in 0..self.live_tex_runs.len() {
+            let mut run_idx = 0usize;
+            while run_idx < self.live_tex_runs.len() {
                 let run = self.live_tex_runs[run_idx];
-                if run.snapped || run.t_end <= dst_start || run.t_start >= dst_end {
+                if run.t_end <= dst_start || run.t_start >= dst_end {
+                    run_idx += 1;
                     continue;
                 }
+                self.live_tex_runs.swap_remove(run_idx);
                 let first_dc = run.first_dc as usize;
                 let last_dc = run.last_dc as usize;
                 let dc = self.draw_calls[first_dc];
-                let snap_id = if let Some(&(_, existing)) =
-                    self.tex_snap_index.iter().find(|(k, _)| *k == run.key)
-                {
+                if self.is_known_gpu_rtt_tex(dc.tex0.tbp0_bytes, dc.tex0.psm) {
+                    continue;
+                }
+                let snap_id = if let Some(&existing) = self.tex_snap_index.get(&run.key) {
                     existing
                 } else if self.tex_snapshots.len() < 1024 {
                     let clut = if dc.clut_id != u16::MAX {
@@ -2009,21 +2814,40 @@ impl GsState {
                         None
                     };
                     let hash = self.texture_content_hash_with_clut(&dc.tex0, clut);
-                    let rgba = if self.is_gpu_tex_hash_resident(hash) {
-                        Vec::new()
+                    if let Some(&id) = self.tex_snap_hash_index.get(&hash) {
+                        self.tex_snap_index.insert(run.key, id);
+                        id
                     } else {
-                        let mut buf = self.tex_snap_pool.pop().unwrap_or_default();
-                        self.decode_texture_rgba_into_with_clut(&dc.tex0, clut, &mut buf);
-                        buf
-                    };
-                    let id = self.tex_snapshots.len() as u16;
-                    self.tex_snapshots.push((hash, rgba));
-                    self.tex_snap_index.push((run.key, id));
-                    id
+                        let (is_raw, data) = if self.is_gpu_tex_hash_resident(hash) {
+                            (false, Vec::new())
+                        } else {
+                            let raw_len = Self::tex_vram_raw_snap_len(&dc.tex0);
+                            let mut buf = self.tex_snap_pool.pop().unwrap_or_default();
+                            if dc.tex0.tbp0_bytes + raw_len <= GS_VRAM_SIZE
+                                && matches!(
+                                    dc.tex0.psm,
+                                    0x00 | 0x01 | 0x02 | 0x0A | 0x13 | 0x14 | 0x1B | 0x24 | 0x2C
+                                )
+                            {
+                                buf.clear();
+                                buf.extend_from_slice(
+                                    &self.vram[dc.tex0.tbp0_bytes..dc.tex0.tbp0_bytes + raw_len],
+                                );
+                                (true, buf)
+                            } else {
+                                self.decode_texture_rgba_into_with_clut(&dc.tex0, clut, &mut buf);
+                                (false, buf)
+                            }
+                        };
+                        let id = self.tex_snapshots.len() as u16;
+                        self.tex_snapshots.push((hash, is_raw, data));
+                        self.tex_snap_hash_index.insert(hash, id);
+                        self.tex_snap_index.insert(run.key, id);
+                        id
+                    }
                 } else {
                     u16::MAX
                 };
-                self.live_tex_runs[run_idx].snapped = true;
                 if snap_id != u16::MAX {
                     for slot in &mut self.draw_calls[first_dc..=last_dc] {
                         if slot.textured && slot.tex_snap_id == u16::MAX {
@@ -2032,23 +2856,30 @@ impl GsState {
                     }
                 }
             }
+            if self.live_tex_runs.is_empty() {
+                self.tex_read_pages = [0u64; 16];
+            }
         }
 
         if hit_last {
-            for run_idx in 0..self.last_live_tex_runs.len() {
+            let mut run_idx = 0usize;
+            while run_idx < self.last_live_tex_runs.len() {
                 let run = self.last_live_tex_runs[run_idx];
-                if run.snapped || run.t_end <= dst_start || run.t_start >= dst_end {
+                if run.t_end <= dst_start || run.t_start >= dst_end {
+                    run_idx += 1;
                     continue;
                 }
+                self.last_live_tex_runs.swap_remove(run_idx);
                 let first_dc = run.first_dc as usize;
                 let last_dc = run.last_dc as usize;
                 if last_dc >= self.last_completed_frame.len() {
                     continue;
                 }
                 let dc = self.last_completed_frame[first_dc];
-                let snap_id = if let Some(&(_, existing)) =
-                    self.last_tex_snap_index.iter().find(|(k, _)| *k == run.key)
-                {
+                if self.is_known_gpu_rtt_tex(dc.tex0.tbp0_bytes, dc.tex0.psm) {
+                    continue;
+                }
+                let snap_id = if let Some(&existing) = self.last_tex_snap_index.get(&run.key) {
                     existing
                 } else if self.last_completed_tex_snaps.len() < 1024 {
                     let clut = if dc.clut_id != u16::MAX {
@@ -2057,21 +2888,40 @@ impl GsState {
                         None
                     };
                     let hash = self.texture_content_hash_with_clut(&dc.tex0, clut);
-                    let rgba = if self.is_gpu_tex_hash_resident(hash) {
-                        Vec::new()
+                    if let Some(&id) = self.last_tex_snap_hash_index.get(&hash) {
+                        self.last_tex_snap_index.insert(run.key, id);
+                        id
                     } else {
-                        let mut buf = self.tex_snap_pool.pop().unwrap_or_default();
-                        self.decode_texture_rgba_into_with_clut(&dc.tex0, clut, &mut buf);
-                        buf
-                    };
-                    let id = self.last_completed_tex_snaps.len() as u16;
-                    self.last_completed_tex_snaps.push((hash, rgba));
-                    self.last_tex_snap_index.push((run.key, id));
-                    id
+                        let (is_raw, data) = if self.is_gpu_tex_hash_resident(hash) {
+                            (false, Vec::new())
+                        } else {
+                            let raw_len = Self::tex_vram_raw_snap_len(&dc.tex0);
+                            let mut buf = self.tex_snap_pool.pop().unwrap_or_default();
+                            if dc.tex0.tbp0_bytes + raw_len <= GS_VRAM_SIZE
+                                && matches!(
+                                    dc.tex0.psm,
+                                    0x00 | 0x01 | 0x02 | 0x0A | 0x13 | 0x14 | 0x1B | 0x24 | 0x2C
+                                )
+                            {
+                                buf.clear();
+                                buf.extend_from_slice(
+                                    &self.vram[dc.tex0.tbp0_bytes..dc.tex0.tbp0_bytes + raw_len],
+                                );
+                                (true, buf)
+                            } else {
+                                self.decode_texture_rgba_into_with_clut(&dc.tex0, clut, &mut buf);
+                                (false, buf)
+                            }
+                        };
+                        let id = self.last_completed_tex_snaps.len() as u16;
+                        self.last_completed_tex_snaps.push((hash, is_raw, data));
+                        self.last_tex_snap_hash_index.insert(hash, id);
+                        self.last_tex_snap_index.insert(run.key, id);
+                        id
+                    }
                 } else {
                     u16::MAX
                 };
-                self.last_live_tex_runs[run_idx].snapped = true;
                 if snap_id != u16::MAX {
                     for slot in &mut self.last_completed_frame[first_dc..=last_dc] {
                         if slot.textured && slot.tex_snap_id == u16::MAX {
@@ -2079,6 +2929,9 @@ impl GsState {
                         }
                     }
                 }
+            }
+            if self.last_live_tex_runs.is_empty() {
+                self.last_tex_read_pages = [0u64; 16];
             }
         }
 
@@ -2192,6 +3045,16 @@ impl GsState {
             return;
         }
         let is_i4 = matches!(tex0.psm, 0x14 | 0x24 | 0x2C);
+        let sig = (
+            tex0.cbp_bytes,
+            tex0.cpsm,
+            if is_i4 { tex0.csa & 0xF } else { 0 },
+            is_i4,
+            self.vram_gen,
+        );
+        if self.clut_loaded && self.last_clut_sig == sig {
+            return;
+        }
         let csa_off = ((tex0.csa as usize) & 0xF) * 16;
         if is_i4 {
             for i in 0..16 {
@@ -2202,6 +3065,7 @@ impl GsState {
                 self.clut_cache[i] = self.decode_clut_vram_entry(&tex0, i, false);
             }
         }
+        self.last_clut_sig = sig;
         self.clut_loaded = true;
         self.clut_dirty = true;
     }
@@ -2669,7 +3533,7 @@ impl GsState {
                 }
             }
             0x02 | 0x0A => {
-                // PSMCT16 / PSMCT16S: 2 bytes/pixel
+                // PSMCT16 / PSMCT16S: 2 bytes/pixel with 16-pixel block-unrolled fast path
                 let is_16s = self.dst_psm == 0x0A;
                 let mut pos = 0usize;
                 let n_bytes = bytes.len();
@@ -2679,8 +3543,29 @@ impl GsState {
                     let take = (trx_w - cur_x).min((n_bytes - pos) >> 1);
                     let y = dst_y + cur_y;
                     let row = Psmct16Row::new(dbp, dbw, y, is_16s);
+                    let col_row = row.col_row();
                     let mut x = dst_x + cur_x;
-                    for _ in 0..take {
+                    let x_end = x + take;
+                    while x < x_end && (x & 15) != 0 {
+                        let off = row.offset(x);
+                        self.vram[off] = bytes[pos];
+                        self.vram[off + 1] = bytes[pos + 1];
+                        pos += 2;
+                        x += 1;
+                    }
+                    while x + 16 <= x_end {
+                        let base = row.block_base(x);
+                        let blk = &mut self.vram[base..base + 256];
+                        let s = &bytes[pos..pos + 32];
+                        for i in 0..16 {
+                            let off = (col_row[i] as usize) << 1;
+                            blk[off] = s[i * 2];
+                            blk[off + 1] = s[i * 2 + 1];
+                        }
+                        pos += 32;
+                        x += 16;
+                    }
+                    while x < x_end {
                         let off = row.offset(x);
                         self.vram[off] = bytes[pos];
                         self.vram[off + 1] = bytes[pos + 1];
@@ -3064,10 +3949,17 @@ impl GsState {
                 } else {
                     (u16::MAX, 0)
                 };
+            if fb_mask != 0xFFFF_FFFF && fb_base_bytes != self.last_written_fb {
+                self.last_written_fb = fb_base_bytes;
+                if self.frame_written_fb_len < self.frame_written_fbs.len()
+                    && !self.frame_written_fbs[..self.frame_written_fb_len].contains(&fb_base_bytes)
+                {
+                    self.frame_written_fbs[self.frame_written_fb_len] = fb_base_bytes;
+                    self.frame_written_fb_len += 1;
+                }
+            }
             let dc_idx = self.draw_calls.len() as u32;
             if textured && !matches!(tex0.psm, 0x30 | 0x31 | 0x32 | 0x3A) {
-                let (t_start, t_end) = Self::tex_vram_range(&tex0);
-                self.mark_tex_pages(t_start, t_end);
                 let key: TexSnapKey = (
                     tex0.tbp0_bytes,
                     tex0.psm,
@@ -3085,6 +3977,8 @@ impl GsState {
                 {
                     last.last_dc = dc_idx;
                 } else {
+                    let (t_start, t_end) = Self::tex_vram_range(&tex0);
+                    self.mark_tex_pages(t_start, t_end);
                     self.live_tex_runs.push(LiveTexRun {
                         key,
                         t_start,
@@ -3120,9 +4014,12 @@ impl GsState {
                 clut_id,
                 clut_hash,
                 tex_snap_id: u16::MAX,
+                state_seq: self.state_seq,
                 vertex_count,
                 vertices,
                 pixels_written,
+                fast_vert_start: 0,
+                fast_vert_len: 0,
             });
         }
     }

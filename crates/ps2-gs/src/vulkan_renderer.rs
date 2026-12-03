@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use ash::vk;
 
-use crate::software::{DrawCallRecord, GsState, MAX_TEX_DIM, PrimKind, Vertex};
+use crate::software::{DrawCallRecord, FastVert, GsState, MAX_TEX_DIM, PrimKind, Vertex};
 
 /// Serializes one-time Vulkan instance/device/pipeline setup across threads so multi-threaded
 /// callers (e.g. parallel integration tests) do not hit NVIDIA ICD pipeline-compiler deadlocks.
@@ -30,7 +30,7 @@ const FSR_EASU_FRAG_SPV: &[u8] = include_bytes!("../shaders/fsr_easu.frag.spv");
 const FSR_RCAS_FRAG_SPV: &[u8] = include_bytes!("../shaders/fsr_rcas.frag.spv");
 const MAX_GPU_VERTICES: usize = 524_288;
 /// Maximum simultaneous GPU texture slots (slot 0 = default/manual; slots 1..1024 = LRU VRAM cache).
-const MAX_TEX_SLOTS: usize = 1024;
+const MAX_TEX_SLOTS: usize = 2048;
 /// Maximum simultaneous native GPU offscreen render targets (reflections, bloom, motion blur).
 const MAX_RTT_SLOTS: usize = 16;
 /// 8 hardware sampler combinations: `(NEAREST|LINEAR) × (CLAMP_U|REPEAT_U) × (CLAMP_V|REPEAT_V)`.
@@ -204,10 +204,50 @@ struct FsrPassTarget {
     alloc_bytes: u64,
 }
 
+/// Target Vulkan GPU selection preference.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum GpuPreference {
+    /// Automatic selection (prefers Discrete GPU > Integrated GPU > Virtual > CPU).
+    #[default]
+    Auto,
+    /// Prefer an integrated GPU (e.g. Intel UHD Graphics 770 / AMD Radeon iGPU).
+    Integrated,
+    /// Prefer a discrete GPU (e.g. NVIDIA GeForce RTX 5060 Ti).
+    Discrete,
+    /// Match a specific GPU by case-insensitive substring of its Vulkan `deviceName`.
+    Match(String),
+}
+
+impl GpuPreference {
+    /// Parses `"auto"`, `"igpu"`/`"integrated"`, `"dgpu"`/`"discrete"`, or a name substring.
+    pub fn parse(s: &str) -> Self {
+        let t = s.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+            Self::Auto
+        } else if t.eq_ignore_ascii_case("igpu") || t.eq_ignore_ascii_case("integrated") {
+            Self::Integrated
+        } else if t.eq_ignore_ascii_case("dgpu") || t.eq_ignore_ascii_case("discrete") {
+            Self::Discrete
+        } else {
+            Self::Match(t.to_string())
+        }
+    }
+
+    /// Reads `PS2_GPU` environment variable (`auto|igpu|dgpu|<substr>`), defaulting to `Auto`.
+    pub fn from_env() -> Self {
+        std::env::var("PS2_GPU")
+            .map(|v| Self::parse(&v))
+            .unwrap_or(Self::Auto)
+    }
+}
+
 /// Runtime metrics from the native Vulkan (`ash`) Hardware GS renderer.
 #[derive(Debug, Clone)]
 pub struct VulkanRendererStats {
     pub device_name: String,
+    pub device_kind: String,
+    pub vendor_id: u32,
+    pub vram_total_mib: u64,
     pub width: u32,
     pub height: u32,
     pub output_width: u32,
@@ -267,6 +307,10 @@ pub struct VulkanGsRenderer {
     call_slot_scratch: Vec<TexBinding>,
     draw_targets_scratch: Vec<RenderTarget>,
     filtered_indices_scratch: Vec<u32>,
+    main_indices_scratch: Vec<u32>,
+    main_targets_scratch: Vec<RenderTarget>,
+    leaf_buckets_scratch: [Vec<u32>; MAX_RTT_SLOTS],
+    comp_buckets_scratch: [Vec<u32>; MAX_RTT_SLOTS],
     vbuf_local_scratch: Vec<GpuVertex>,
     pending_uploads_scratch: Vec<PendingTexUpload>,
     last_synced_uploads: u64,
@@ -306,6 +350,11 @@ pub struct VulkanGsRenderer {
     pub stats: VulkanRendererStats,
 }
 
+// SAFETY: `VulkanGsRenderer` exclusively owns all Vulkan handles and persistent `vkMapMemory`
+// host pointers (`vbuf_mapped`, `staging_mapped`, `tex_staging_mapped`) with no shared interior
+// mutability; moving ownership to a dedicated MTGS worker thread is sound.
+unsafe impl Send for VulkanGsRenderer {}
+
 impl VulkanGsRenderer {
     /// Initializes a native Vulkan device with standard `R8G8B8A8_UNORM` output.
     pub fn new(width: u32, height: u32) -> Result<Self, String> {
@@ -325,6 +374,17 @@ impl VulkanGsRenderer {
         width: u32,
         height: u32,
         color_format: ColorTargetFormat,
+    ) -> Result<Self, String> {
+        Self::new_with_gpu(width, height, color_format, GpuPreference::from_env())
+    }
+
+    /// Initializes a native Vulkan renderer explicitly targeting `gpu_pref` (`Auto`, `Integrated`,
+    /// `Discrete`, or a substring match against `VkPhysicalDeviceProperties::deviceName`).
+    pub fn new_with_gpu(
+        width: u32,
+        height: u32,
+        color_format: ColorTargetFormat,
+        gpu_pref: GpuPreference,
     ) -> Result<Self, String> {
         let _init_guard = VK_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let width = width.max(64);
@@ -346,8 +406,8 @@ impl VulkanGsRenderer {
             .map_err(|e| format!("vkCreateInstance: {e}"))?;
         let phys_list = unsafe { instance.enumerate_physical_devices() }
             .map_err(|e| format!("enumerate_physical_devices: {e}"))?;
-        let (phys, device_name, queue_family_index) = select_physical_device(&instance, &phys_list)
-            .ok_or_else(|| {
+        let (phys, device_name, device_kind, vendor_id, vram_total_mib, queue_family_index) =
+            select_physical_device(&instance, &phys_list, &gpu_pref).ok_or_else(|| {
                 unsafe { instance.destroy_instance(None) };
                 "no Vulkan device with graphics+transfer queue found".to_string()
             })?;
@@ -372,8 +432,8 @@ impl VulkanGsRenderer {
 
         let phys_features = unsafe { instance.get_physical_device_features(phys) };
         let aniso_supported = phys_features.sampler_anisotropy != 0;
-        let enabled_features = vk::PhysicalDeviceFeatures::default()
-            .sampler_anisotropy(aniso_supported);
+        let enabled_features =
+            vk::PhysicalDeviceFeatures::default().sampler_anisotropy(aniso_supported);
         let priorities = [1.0f32];
         let queue_info = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family_index)
@@ -453,7 +513,11 @@ impl VulkanGsRenderer {
                 .address_mode_v(mode_v)
                 .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
                 .anisotropy_enable(aniso_supported && (idx & 1) != 0)
-                .max_anisotropy(if aniso_supported && (idx & 1) != 0 { 8.0 } else { 1.0 });
+                .max_anisotropy(if aniso_supported && (idx & 1) != 0 {
+                    8.0
+                } else {
+                    1.0
+                });
             *slot = unsafe { device.create_sampler(&s_info, None) }
                 .map_err(|e| format!("vkCreateSampler({idx}): {e}"))?;
         }
@@ -554,8 +618,12 @@ impl VulkanGsRenderer {
             vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
             false,
         )?;
-        let fb_copy_view =
-            create_image_view(&device, fb_copy_img, vk_color_fmt, vk::ImageAspectFlags::COLOR)?;
+        let fb_copy_view = create_image_view(
+            &device,
+            fb_copy_img,
+            vk_color_fmt,
+            vk::ImageAspectFlags::COLOR,
+        )?;
         bind_image_to_desc_sets(&device, fb_copy_view, &tex_samplers, &feedback_desc_sets);
         let feedback = FeedbackImage {
             image: fb_copy_img,
@@ -1113,8 +1181,7 @@ impl VulkanGsRenderer {
         ];
         let fsr_empty_vi = vk::PipelineVertexInputStateCreateInfo::default();
         let fsr_dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-        let fsr_dyn =
-            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&fsr_dyn_states);
+        let fsr_dyn = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&fsr_dyn_states);
         let fsr_blend_att = [vk::PipelineColorBlendAttachmentState::default()
             .color_write_mask(rgba_mask)
             .blend_enable(false)];
@@ -1228,6 +1295,10 @@ impl VulkanGsRenderer {
             call_slot_scratch: Vec::with_capacity(1024),
             draw_targets_scratch: Vec::with_capacity(1024),
             filtered_indices_scratch: Vec::with_capacity(1024),
+            main_indices_scratch: Vec::with_capacity(4096),
+            main_targets_scratch: Vec::with_capacity(4096),
+            leaf_buckets_scratch: std::array::from_fn(|_| Vec::new()),
+            comp_buckets_scratch: std::array::from_fn(|_| Vec::new()),
             vbuf_local_scratch: Vec::with_capacity(65_536),
             pending_uploads_scratch: Vec::with_capacity(32),
             last_synced_uploads: 0,
@@ -1258,6 +1329,9 @@ impl VulkanGsRenderer {
             staging_size: frame_bytes,
             stats: VulkanRendererStats {
                 device_name,
+                device_kind,
+                vendor_id,
+                vram_total_mib,
                 width,
                 height,
                 output_width: width,
@@ -1361,6 +1435,18 @@ impl VulkanGsRenderer {
         for &h in self.tex_hash_map.keys() {
             gs.register_gpu_tex_hash(h);
         }
+    }
+
+    /// Collects all resident GPU texture hashes into `out` whenever new uploads occurred since
+    /// the last call (used by MTGS worker threads to feed hash hints back to the EE thread).
+    pub fn collect_resident_hashes(&mut self, out: &mut Vec<u64>) -> bool {
+        if self.last_synced_uploads == self.stats.texture_uploads {
+            return false;
+        }
+        self.last_synced_uploads = self.stats.texture_uploads;
+        out.clear();
+        out.extend(self.tex_hash_map.keys().copied());
+        true
     }
 
     /// Ensures texture slot `slot_idx` owns a `VkImage` + `VkImageView` of exact dimensions
@@ -1661,9 +1747,8 @@ impl VulkanGsRenderer {
         let out_w = out_w.clamp(1, 3840);
         let out_h = out_h.clamp(1, 2160);
         let need_fsr_targets = self.upscale.fsr_enabled || out_w != width || out_h != height;
-        let needed_staging = (width as usize * height as usize)
-            .max(out_w as usize * out_h as usize)
-            * 4;
+        let needed_staging =
+            (width as usize * height as usize).max(out_w as usize * out_h as usize) * 4;
 
         let main_changed = width != self.stats.width || height != self.stats.height;
         let fsr_changed = need_fsr_targets
@@ -2025,7 +2110,11 @@ impl VulkanGsRenderer {
             self.rtt_slots[idx].last_used_frame = frame_id;
             return Some(idx);
         }
-        if let Some(idx) = self.rtt_slots.iter().position(|s| s.fb_base_bytes.is_none()) {
+        if let Some(idx) = self
+            .rtt_slots
+            .iter()
+            .position(|s| s.fb_base_bytes.is_none())
+        {
             self.rtt_slots[idx].fb_base_bytes = Some(fb_base);
             self.rtt_slots[idx].fb_psm = fb_psm;
             self.rtt_slots[idx].last_used_frame = frame_id;
@@ -2112,6 +2201,7 @@ impl VulkanGsRenderer {
         let frame_id = self.frame_counter;
 
         let raw_calls = gs.presentable_draw_calls();
+        let fast_verts = gs.presentable_fast_verts();
 
         // Single-pass discovery over `raw_calls`: counts primary FB hits, collects offscreen RTT
         // candidates, AND records the compact `<= 64`-edge `(consumer_fb, src_tbp0, tex_psm, w, h)`
@@ -2167,15 +2257,38 @@ impl VulkanGsRenderer {
         let mut last_fb = usize::MAX;
         let mut last_cand_idx: Option<usize> = None;
         let mut last_edge_key = (usize::MAX, usize::MAX, 0xFFu8);
+        // State-sequence batch cache: consecutive draws in a GIFtag share identical GS state!
+        let mut prev_disc_seq = u32::MAX;
+        let mut prev_disc_disp = false;
+        let mut prev_disc_fb = false;
+        let mut prev_disc_cand: Option<usize> = None;
 
         for dc in raw_calls {
+            if dc.state_seq == prev_disc_seq && prev_disc_seq != u32::MAX {
+                let w_cnt = (dc.fast_vert_len.saturating_sub(2).max(1)) as usize;
+                if prev_disc_disp {
+                    disp_cnt += w_cnt;
+                }
+                if prev_disc_fb {
+                    fb_cnt += w_cnt;
+                }
+                if let Some(ci) = prev_disc_cand {
+                    rtt_cands[ci].valid_draws += w_cnt as u32;
+                }
+                continue;
+            }
+            prev_disc_seq = dc.state_seq;
+            let w_cnt = (dc.fast_vert_len.saturating_sub(2).max(1)) as usize;
             let fb = dc.fb_base_bytes;
-            if disp_base == Some(fb) {
-                disp_cnt += 1;
+            prev_disc_disp = disp_base == Some(fb);
+            if prev_disc_disp {
+                disp_cnt += w_cnt;
             }
-            if fb == fb_base {
-                fb_cnt += 1;
+            prev_disc_fb = fb == fb_base;
+            if prev_disc_fb {
+                fb_cnt += w_cnt;
             }
+            prev_disc_cand = None;
 
             if dc.textured && is_color_psm(dc.tex0.psm) && dc.tex0.tbp0_bytes != fb {
                 let ek = (fb, dc.tex0.tbp0_bytes, dc.tex0.psm);
@@ -2215,6 +2328,7 @@ impl VulkanGsRenderer {
                 if sc_y > c.max_sc_y {
                     c.max_sc_y = sc_y;
                 }
+                prev_disc_cand = Some(ci);
             } else if let Some(ci) = rtt_cands.iter().position(|c| c.fb_base == fb) {
                 let c = &mut rtt_cands[ci];
                 c.valid_draws += 1;
@@ -2223,6 +2337,7 @@ impl VulkanGsRenderer {
                 }
                 last_fb = fb;
                 last_cand_idx = Some(ci);
+                prev_disc_cand = Some(ci);
             } else if rtt_cands.len() < 32 {
                 let ci = rtt_cands.len();
                 rtt_cands.push(RttCand {
@@ -2236,6 +2351,7 @@ impl VulkanGsRenderer {
                 });
                 last_fb = fb;
                 last_cand_idx = Some(ci);
+                prev_disc_cand = Some(ci);
             }
         }
 
@@ -2246,6 +2362,9 @@ impl VulkanGsRenderer {
         } else {
             None
         };
+        let main_fb_psm = target_fb
+            .and_then(|mfb| raw_calls.iter().find(|dc| dc.fb_base_bytes == mfb))
+            .map_or(0u8, |dc| dc.fb_psm);
 
         if let Some(main_fb) = target_fb {
             // Transitive liveness propagation over compact `edges` (`<= 128` entries!).
@@ -2261,7 +2380,7 @@ impl VulkanGsRenderer {
                     }
                     if let Some(prod) = rtt_cands.iter_mut().find(|c| {
                         c.fb_base == e.src_tbp
-                            && c.valid_draws >= 2
+                            && c.valid_draws >= 1
                             && psm_class_matches(c.fb_psm, e.tex_psm)
                     }) {
                         if prod.sampled_dims.is_none() {
@@ -2285,9 +2404,10 @@ impl VulkanGsRenderer {
             if !c.live {
                 continue;
             }
-            let (rw, rh) = c
-                .sampled_dims
-                .unwrap_or((c.fb_width, c.max_sc_y.min(c.fb_width).clamp(16, MAX_TEX_DIM)));
+            let (rw, rh) = c.sampled_dims.unwrap_or((
+                c.fb_width,
+                c.max_sc_y.min(c.fb_width).clamp(16, MAX_TEX_DIM),
+            ));
             if let Some(r_idx) = self.acquire_rtt_slot(c.fb_base, c.fb_psm, frame_id) {
                 self.ensure_rtt_slot_image(r_idx, rw, rh)?;
                 rtt_map.push((c.fb_base, r_idx, c.fb_psm, rw, rh));
@@ -2344,79 +2464,121 @@ impl VulkanGsRenderer {
                     }
                 }
 
-                let mut leaf_buckets: [Vec<u32>; MAX_RTT_SLOTS] =
-                    std::array::from_fn(|_| Vec::new());
-                let mut comp_buckets: [Vec<u32>; MAX_RTT_SLOTS] =
-                    std::array::from_fn(|_| Vec::new());
-                let mut main_indices: Vec<u32> = Vec::with_capacity(raw_calls.len());
-                let mut main_targets: Vec<RenderTarget> = Vec::with_capacity(raw_calls.len());
+                for b in &mut self.leaf_buckets_scratch {
+                    b.clear();
+                }
+                for b in &mut self.comp_buckets_scratch {
+                    b.clear();
+                }
+                self.main_indices_scratch.clear();
+                self.main_targets_scratch.clear();
+                self.main_indices_scratch.reserve(raw_calls.len());
+                self.main_targets_scratch.reserve(raw_calls.len());
+
+                #[derive(Clone, Copy)]
+                enum FilterDest {
+                    Skip,
+                    Leaf(usize),
+                    Comp(usize),
+                    Main(RenderTarget),
+                }
+                let mut prev_filt_seq = u32::MAX;
+                let mut prev_filt_dest = FilterDest::Skip;
 
                 for (raw_i, dc) in raw_calls.iter().enumerate() {
-                    let rt = if dc.fb_base_bytes == main_fb {
-                        RenderTarget::MainFb
-                    } else if let Some((r_idx, _, _, _)) = find_rtt(dc.fb_base_bytes) {
-                        RenderTarget::Rtt(r_idx)
+                    let dest = if dc.state_seq == prev_filt_seq && prev_filt_seq != u32::MAX {
+                        prev_filt_dest
                     } else {
-                        continue;
-                    };
-                    if dc.textured {
-                        if matches!(dc.tex0.psm, 0x30 | 0x31 | 0x32 | 0x3A) {
-                            continue;
-                        }
-                        if rt != RenderTarget::MainFb && dc.tex0.tbp0_bytes == dc.fb_base_bytes {
-                            continue;
-                        }
-                        let is_gpu_rtt = find_rtt(dc.tex0.tbp0_bytes);
-                        let in_swap_fb = swap_fbs[..swap_fb_len]
-                            .iter()
-                            .any(|&lo| dc.tex0.tbp0_bytes >= lo && dc.tex0.tbp0_bytes < lo + main_fb_bytes);
-                        if in_swap_fb {
-                            if dc.tex0.tbp0_bytes != main_fb || !is_color_psm(dc.tex0.psm) {
-                                continue;
-                            }
-                        } else if let Some((_, r_psm, _, _)) = is_gpu_rtt {
-                            if !psm_class_matches(r_psm, dc.tex0.psm) {
-                                continue;
-                            }
-                        } else if matches!(dc.tex0.psm, 0x1B | 0x24 | 0x2C)
-                            && rtt_map.iter().any(|&(b, _, _, w, h)| {
-                                let span = (w as usize) * (h as usize) * 4;
-                                dc.tex0.tbp0_bytes >= b && dc.tex0.tbp0_bytes < b + span
-                            })
-                        {
-                            continue;
-                        }
-                    }
-                    let idx_u32 = raw_i as u32;
-                    match rt {
-                        RenderTarget::Rtt(r_idx) if !rtt_dep_main[r_idx] => {
-                            if rtt_dep_other[r_idx] {
-                                comp_buckets[r_idx].push(idx_u32);
+                        prev_filt_seq = dc.state_seq;
+                        let computed = 'classify: {
+                            let rt = if dc.fb_base_bytes == main_fb {
+                                RenderTarget::MainFb
+                            } else if let Some((r_idx, _, _, _)) = find_rtt(dc.fb_base_bytes) {
+                                RenderTarget::Rtt(r_idx)
                             } else {
-                                leaf_buckets[r_idx].push(idx_u32);
+                                break 'classify FilterDest::Skip;
+                            };
+                            if dc.textured {
+                                if matches!(dc.tex0.psm, 0x30 | 0x31 | 0x32 | 0x3A) {
+                                    break 'classify FilterDest::Skip;
+                                }
+                                if rt != RenderTarget::MainFb
+                                    && dc.tex0.tbp0_bytes == dc.fb_base_bytes
+                                {
+                                    break 'classify FilterDest::Skip;
+                                }
+                                let is_gpu_rtt = find_rtt(dc.tex0.tbp0_bytes);
+                                let is_alpha_trick = matches!(dc.tex0.psm, 0x1B | 0x24 | 0x2C);
+                                let hits_swap_base =
+                                    swap_fbs[..swap_fb_len].contains(&dc.tex0.tbp0_bytes);
+                                let in_swap_span = swap_fbs[..swap_fb_len].iter().any(|&lo| {
+                                    dc.tex0.tbp0_bytes >= lo
+                                        && dc.tex0.tbp0_bytes < lo + main_fb_bytes
+                                });
+                                if (hits_swap_base
+                                    && (dc.tex0.tbp0_bytes != main_fb
+                                        || !psm_class_matches(main_fb_psm, dc.tex0.psm)))
+                                    || (is_alpha_trick && in_swap_span)
+                                {
+                                    break 'classify FilterDest::Skip;
+                                } else if let Some((_, r_psm, _, _)) = is_gpu_rtt {
+                                    if !psm_class_matches(r_psm, dc.tex0.psm) {
+                                        break 'classify FilterDest::Skip;
+                                    }
+                                } else if rtt_cands.iter().any(|c| {
+                                    c.fb_base == dc.tex0.tbp0_bytes
+                                        && !psm_class_matches(c.fb_psm, dc.tex0.psm)
+                                }) || (is_alpha_trick
+                                    && rtt_map.iter().any(|&(b, _, _, w, h)| {
+                                        let span = (w as usize) * (h as usize) * 4;
+                                        dc.tex0.tbp0_bytes >= b && dc.tex0.tbp0_bytes < b + span
+                                    }))
+                                {
+                                    break 'classify FilterDest::Skip;
+                                }
                             }
-                        }
-                        _ => {
-                            main_indices.push(idx_u32);
-                            main_targets.push(rt);
+                            match rt {
+                                RenderTarget::Rtt(r_idx) if !rtt_dep_main[r_idx] => {
+                                    if rtt_dep_other[r_idx] {
+                                        FilterDest::Comp(r_idx)
+                                    } else {
+                                        FilterDest::Leaf(r_idx)
+                                    }
+                                }
+                                _ => FilterDest::Main(rt),
+                            }
+                        };
+                        prev_filt_dest = computed;
+                        computed
+                    };
+                    let idx_u32 = raw_i as u32;
+                    match dest {
+                        FilterDest::Skip => {}
+                        FilterDest::Leaf(r_idx) => self.leaf_buckets_scratch[r_idx].push(idx_u32),
+                        FilterDest::Comp(r_idx) => self.comp_buckets_scratch[r_idx].push(idx_u32),
+                        FilterDest::Main(rt) => {
+                            self.main_indices_scratch.push(idx_u32);
+                            self.main_targets_scratch.push(rt);
                         }
                     }
                 }
 
-                for (r_idx, bucket) in leaf_buckets.into_iter().enumerate() {
+                for (r_idx, bucket) in self.leaf_buckets_scratch.iter().enumerate() {
                     if !bucket.is_empty() {
-                        draw_targets.resize(draw_targets.len() + bucket.len(), RenderTarget::Rtt(r_idx));
-                        filtered_indices.extend(bucket);
+                        draw_targets
+                            .resize(draw_targets.len() + bucket.len(), RenderTarget::Rtt(r_idx));
+                        filtered_indices.extend_from_slice(bucket);
                     }
                 }
-                for (r_idx, bucket) in comp_buckets.into_iter().enumerate() {
+                for (r_idx, bucket) in self.comp_buckets_scratch.iter().enumerate() {
                     if !bucket.is_empty() {
-                        draw_targets.resize(draw_targets.len() + bucket.len(), RenderTarget::Rtt(r_idx));
-                        filtered_indices.extend(bucket);
+                        draw_targets
+                            .resize(draw_targets.len() + bucket.len(), RenderTarget::Rtt(r_idx));
+                        filtered_indices.extend_from_slice(bucket);
                     }
                 }
-                filtered_indices.extend(main_indices);
-                draw_targets.extend(main_targets);
+                filtered_indices.extend_from_slice(&self.main_indices_scratch);
+                draw_targets.extend_from_slice(&self.main_targets_scratch);
             }
             None => {
                 filtered_indices.extend(0..raw_calls.len() as u32);
@@ -2437,26 +2599,38 @@ impl VulkanGsRenderer {
         let mut unique_tex_count = 0u32;
         let mut frame_seen_slots = [false; MAX_TEX_SLOTS];
         let mut last_tex_key: Option<(FrameTexKey, usize)> = None;
+        let mut last_state_tex: Option<(u32, u16, TexBinding)> = None;
 
         for (i, &raw_idx) in filtered_indices.iter().enumerate() {
             let dc = &raw_calls[raw_idx as usize];
             if !dc.textured {
                 continue;
             }
+            if let Some((ps, psnap, pbind)) = last_state_tex
+                && ps == dc.state_seq
+                && psnap == dc.tex_snap_id
+            {
+                call_slots[i] = pbind;
+                continue;
+            }
             if let Some(main_fb) = target_fb {
-                if dc.tex0.tbp0_bytes == main_fb && is_color_psm(dc.tex0.psm) {
+                if dc.tex0.tbp0_bytes == main_fb && psm_class_matches(main_fb_psm, dc.tex0.psm) {
                     call_slots[i] = TexBinding::Feedback;
+                    last_state_tex = Some((dc.state_seq, dc.tex_snap_id, TexBinding::Feedback));
                     continue;
                 }
                 if let Some((r_idx, r_psm, _, _)) = find_rtt(dc.tex0.tbp0_bytes)
                     && psm_class_matches(r_psm, dc.tex0.psm)
                 {
-                    call_slots[i] = TexBinding::Rtt(r_idx);
+                    let b = TexBinding::Rtt(r_idx);
+                    call_slots[i] = b;
+                    last_state_tex = Some((dc.state_seq, dc.tex_snap_id, b));
                     continue;
                 }
             }
             let tex_snap = gs.presentable_tex_snapshot(dc.tex_snap_id);
-            let snap_key_hash = tex_snap.map_or(dc.clut_hash, |(h, _)| h ^ 0x9E37_79B9_7F4A_7C15);
+            let snap_key_hash =
+                tex_snap.map_or(dc.clut_hash, |(h, _, _)| h ^ 0x9E37_79B9_7F4A_7C15);
             let key: FrameTexKey = (
                 dc.tex0.tbp0_bytes,
                 dc.tex0.cbp_bytes,
@@ -2473,7 +2647,9 @@ impl VulkanGsRenderer {
             if let Some((prev_k, prev_slot)) = last_tex_key
                 && prev_k == key
             {
-                call_slots[i] = TexBinding::Cache(prev_slot);
+                let b = TexBinding::Cache(prev_slot);
+                call_slots[i] = b;
+                last_state_tex = Some((dc.state_seq, dc.tex_snap_id, b));
                 continue;
             }
             if let Some(&slot_idx) = self.frame_tex_map.get(&key) {
@@ -2486,13 +2662,15 @@ impl VulkanGsRenderer {
                     }
                 }
                 last_tex_key = Some((key, slot_idx));
-                call_slots[i] = TexBinding::Cache(slot_idx);
+                let b = TexBinding::Cache(slot_idx);
+                call_slots[i] = b;
+                last_state_tex = Some((dc.state_seq, dc.tex_snap_id, b));
                 continue;
             }
 
             unique_tex_count += 1;
             let clut_snap = gs.presentable_clut(dc.clut_id);
-            let hash = if let Some((snap_hash, _)) = tex_snap {
+            let hash = if let Some((snap_hash, _, _)) = tex_snap {
                 snap_hash
             } else {
                 gs.texture_content_hash_with_clut(&dc.tex0, clut_snap)
@@ -2537,15 +2715,33 @@ impl VulkanGsRenderer {
                 return Err(e);
             }
 
-            if let Some((_, snap_rgba)) = tex_snap
-                && !snap_rgba.is_empty()
+            if let Some((_, is_raw, snap_bytes)) = tex_snap
+                && !snap_bytes.is_empty()
             {
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        snap_rgba.as_ptr(),
-                        self.tex_staging_mapped.add(buf_offset),
-                        byte_len.min(snap_rgba.len()),
+                if is_raw {
+                    let mut decode_buf = std::mem::take(&mut self.tex_decode_scratch);
+                    gs.decode_texture_rgba_from_raw_vram(
+                        &dc.tex0,
+                        clut_snap,
+                        snap_bytes,
+                        &mut decode_buf,
                     );
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            decode_buf.as_ptr(),
+                            self.tex_staging_mapped.add(buf_offset),
+                            byte_len.min(decode_buf.len()),
+                        );
+                    }
+                    self.tex_decode_scratch = decode_buf;
+                } else {
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            snap_bytes.as_ptr(),
+                            self.tex_staging_mapped.add(buf_offset),
+                            byte_len.min(snap_bytes.len()),
+                        );
+                    }
                 }
             } else {
                 let mut decode_buf = std::mem::take(&mut self.tex_decode_scratch);
@@ -2570,12 +2766,15 @@ impl VulkanGsRenderer {
             frame_seen_slots[slot_idx] = true;
             self.frame_tex_map.insert(key, slot_idx);
             last_tex_key = Some((key, slot_idx));
-            call_slots[i] = TexBinding::Cache(slot_idx);
+            let b = TexBinding::Cache(slot_idx);
+            call_slots[i] = b;
+            last_state_tex = Some((dc.state_seq, dc.tex_snap_id, b));
         }
 
         self.stats.frame_unique_textures = unique_tex_count;
         let result = self.render_draw_calls_internal(
             raw_calls,
+            fast_verts,
             Some(&filtered_indices),
             Some(&draw_targets),
             Some(&call_slots),
@@ -2602,13 +2801,14 @@ impl VulkanGsRenderer {
         let gs_w = self.gs_width.max(1);
         let gs_h = self.gs_height.max(1);
         self.resize(gs_w.saturating_mul(scale), gs_h.saturating_mul(scale))?;
-        self.render_draw_calls_internal(draw_calls, None, None, None, &[], out_rgba, t0)
+        self.render_draw_calls_internal(draw_calls, &[], None, None, None, &[], out_rgba, t0)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn render_draw_calls_internal(
         &mut self,
         draw_calls: &[DrawCallRecord],
+        fast_verts: &[FastVert],
         call_indices: Option<&[u32]>,
         draw_targets: Option<&[RenderTarget]>,
         call_slots: Option<&[TexBinding]>,
@@ -2658,7 +2858,8 @@ impl VulkanGsRenderer {
 
         let mut chunks: Vec<PassChunk> = Vec::with_capacity(32);
         let mut main_fb_dirty_since_snap = false;
-        let mut last_feedback_sig: Option<(bool, u8, u8, u8, u8, u8, [u8; 4])> = None;
+        type FeedbackSig = (bool, u8, u8, u8, u8, u8, [u8; 4]);
+        let mut last_feedback_sig: Option<FeedbackSig> = None;
 
         let target_logical_dims = |rt: RenderTarget, rtt_slots: &[GpuRttSlot]| -> (u32, u32) {
             match rt {
@@ -2670,27 +2871,51 @@ impl VulkanGsRenderer {
             }
         };
 
-        let to_scissor_rect = |s: (i32, i32, i32, i32), rt: RenderTarget, tw: u32, th: u32| -> vk::Rect2D {
-            let (sx, sy, pw, ph) = if rt == RenderTarget::MainFb {
-                (scale_x, scale_y, main_w as i32, main_h as i32)
-            } else {
-                (1.0, 1.0, tw as i32, th as i32)
+        let to_scissor_rect =
+            |s: (i32, i32, i32, i32), rt: RenderTarget, tw: u32, th: u32| -> vk::Rect2D {
+                let (sx, sy, pw, ph) = if rt == RenderTarget::MainFb {
+                    (scale_x, scale_y, main_w as i32, main_h as i32)
+                } else {
+                    (1.0, 1.0, tw as i32, th as i32)
+                };
+                let x0 = ((s.0 as f32 * sx).floor() as i32).clamp(0, pw);
+                let y0 = ((s.1 as f32 * sy).floor() as i32).clamp(0, ph);
+                let x1 = (((s.2 + 1) as f32 * sx).ceil() as i32).clamp(x0, pw);
+                let y1 = (((s.3 + 1) as f32 * sy).ceil() as i32).clamp(y0, ph);
+                vk::Rect2D {
+                    offset: vk::Offset2D { x: x0, y: y0 },
+                    extent: vk::Extent2D {
+                        width: (x1 - x0) as u32,
+                        height: (y1 - y0) as u32,
+                    },
+                }
             };
-            let x0 = ((s.0 as f32 * sx).floor() as i32).clamp(0, pw);
-            let y0 = ((s.1 as f32 * sy).floor() as i32).clamp(0, ph);
-            let x1 = (((s.2 + 1) as f32 * sx).ceil() as i32).clamp(x0, pw);
-            let y1 = (((s.3 + 1) as f32 * sy).ceil() as i32).clamp(y0, ph);
-            vk::Rect2D {
-                offset: vk::Offset2D { x: x0, y: y0 },
-                extent: vk::Extent2D {
-                    width: (x1 - x0) as u32,
-                    height: (y1 - y0) as u32,
-                },
-            }
-        };
 
         let call_len = call_indices.map_or(draw_calls.len(), |ci| ci.len());
-        let total = call_len.max(1) as f32;
+        let inv_total = 0.9 / (call_len.max(1) as f32);
+        const INV_128: f32 = 1.0 / 128.0;
+        const INV_255: f32 = 1.0 / 255.0;
+        const INV_Z24: f32 = 1.0 / 16_777_215.0;
+        const INV_Z32: f32 = 1.0 / (u32::MAX as f32);
+
+        // O(1) state-sequence cache across consecutive triangles sharing identical GS state!
+        #[derive(Clone, Copy)]
+        struct FastTriState {
+            state_seq: u32,
+            rt: RenderTarget,
+            tex: TexBinding,
+            inv_w2: f32,
+            inv_h2: f32,
+            uv_sx: f32,
+            uv_sy: f32,
+            inv_rgb_div: f32,
+            tex_mode: f32,
+            z_active: bool,
+            gouraud: bool,
+            fog_enable: bool,
+        }
+        let mut fast_tri: Option<FastTriState> = None;
+
         for idx in 0..call_len {
             let dc = match call_indices {
                 Some(ci) => &draw_calls[ci[idx] as usize],
@@ -2699,6 +2924,83 @@ impl VulkanGsRenderer {
             let rt = draw_targets
                 .and_then(|t| t.get(idx).copied())
                 .unwrap_or(RenderTarget::MainFb);
+            let tex_binding = if dc.textured {
+                call_slots
+                    .and_then(|s| s.get(idx).copied())
+                    .unwrap_or(TexBinding::Cache(0))
+            } else {
+                TexBinding::Cache(0)
+            };
+
+            // Ultra-fast path for consecutive triangles in the same GS state batch (95%+ of draws!):
+            // Skips ALL 150 lines of scissor/push_words/blend_mode/BatchOp comparison & packs 3 verts directly!
+            if let Some(ft) = fast_tri
+                && dc.fast_vert_len == 0
+                && dc.state_seq == ft.state_seq
+                && rt == ft.rt
+                && tex_binding == ft.tex
+                && matches!(
+                    dc.prim,
+                    PrimKind::Triangle | PrimKind::TriStrip | PrimKind::TriFan
+                )
+                && tex_binding != TexBinding::Feedback
+            {
+                let [v0, v1, v2] = dc.vertices;
+                let span_x = v0.fx.max(v1.fx).max(v2.fx) - v0.fx.min(v1.fx).min(v2.fx);
+                let span_y = v0.fy.max(v1.fy).max(v2.fy) - v0.fy.min(v1.fy).min(v2.fy);
+                if span_x <= 2048.0
+                    && span_y <= 2048.0
+                    && vbuf_local.len() + 3 <= MAX_GPU_VERTICES - 3
+                {
+                    let painter_z = 0.99 - (idx as f32) * inv_total;
+                    let flat_color = if ft.gouraud { None } else { Some(v2.rgba) };
+                    for v in [v0, v1, v2] {
+                        let c = flat_color.unwrap_or(v.rgba);
+                        let z = if ft.z_active {
+                            let norm = if v.z <= 0x00FF_FFFF {
+                                (v.z as f32) * INV_Z24
+                            } else {
+                                (v.z as f32) * INV_Z32
+                            };
+                            (1.0 - norm).clamp(0.0001, 0.9999)
+                        } else {
+                            painter_z
+                        };
+                        let q = if v.q.is_finite() && v.q.abs() > 1e-7 {
+                            v.q
+                        } else {
+                            1.0
+                        };
+                        vbuf_local.push(GpuVertex {
+                            pos_ndc: [v.fx * ft.inv_w2 - 1.0, v.fy * ft.inv_h2 - 1.0, z],
+                            color: [
+                                (c[0] as f32) * ft.inv_rgb_div,
+                                (c[1] as f32) * ft.inv_rgb_div,
+                                (c[2] as f32) * ft.inv_rgb_div,
+                                ((c[3] as f32) * INV_128).clamp(0.0, 1.0),
+                            ],
+                            stq: [v.u * ft.uv_sx * q, v.v * ft.uv_sy * q, q],
+                            fog: if ft.fog_enable {
+                                (v.fog as f32) * INV_255
+                            } else {
+                                1.0
+                            },
+                            tex_enable: ft.tex_mode,
+                        });
+                    }
+                    if let Some(cur) = chunks.last_mut()
+                        && let Some(BatchOp::Draw { vertex_count, .. }) = cur.ops.last_mut()
+                    {
+                        *vertex_count += 3;
+                    }
+                    if rt == RenderTarget::MainFb {
+                        main_fb_dirty_since_snap = true;
+                    }
+                }
+                continue;
+            }
+            fast_tri = None;
+
             let (tw, th) = target_logical_dims(rt, &self.rtt_slots);
             let w = tw as f32;
             let h = th as f32;
@@ -2731,14 +3033,6 @@ impl VulkanGsRenderer {
                 continue;
             }
 
-            let tex_binding = if dc.textured {
-                call_slots
-                    .and_then(|s| s.get(idx).copied())
-                    .unwrap_or(TexBinding::Cache(0))
-            } else {
-                TexBinding::Cache(0)
-            };
-
             // Determine whether a fresh MainFb -> Feedback snapshot is needed before this draw
             let mut need_snap = false;
             if tex_binding == TexBinding::Feedback {
@@ -2768,8 +3062,7 @@ impl VulkanGsRenderer {
             }
 
             // Ensure current PassChunk targets `rt` (and breaks when a feedback snapshot is needed)
-            let need_new_chunk = need_snap
-                || chunks.last().is_none_or(|c| c.target != rt);
+            let need_new_chunk = need_snap || chunks.last().is_none_or(|c| c.target != rt);
             if need_new_chunk {
                 chunks.push(PassChunk {
                     target: rt,
@@ -2882,14 +3175,14 @@ impl VulkanGsRenderer {
             };
 
             let batch_start = vbuf_local.len() as u32;
-            let painter_z = 0.99 - ((idx as f32) / total) * 0.9;
+            let painter_z = 0.99 - (idx as f32) * inv_total;
             let z_active = dc.test_1.zte && dc.test_1.ztst >= 2;
             let map_z = |vz: u32| -> f32 {
                 if z_active {
                     let norm = if vz <= 0x00FF_FFFF {
-                        (vz as f32) / 16_777_215.0
+                        (vz as f32) * INV_Z24
                     } else {
-                        (vz as f32) / (u32::MAX as f32)
+                        (vz as f32) * INV_Z32
                     };
                     (1.0 - norm).clamp(0.0001, 0.9999)
                 } else {
@@ -2933,8 +3226,16 @@ impl VulkanGsRenderer {
             } else {
                 (0, 0.0)
             };
-            let wms_flag = if dc.textured { (dc.clamp_1.wms & 3) as u32 } else { 0 };
-            let wmt_flag = if dc.textured { (dc.clamp_1.wmt & 3) as u32 } else { 0 };
+            let wms_flag = if dc.textured {
+                (dc.clamp_1.wms & 3) as u32
+            } else {
+                0
+            };
+            let wmt_flag = if dc.textured {
+                (dc.clamp_1.wmt & 3) as u32
+            } else {
+                0
+            };
             let fog_flag = u32::from(dc.fog_enable) << 8;
             let pc_flags = atst_op | (wms_flag << 4) | (wmt_flag << 6) | fog_flag;
             let (pc_tex_w, pc_tex_h) = match tex_binding {
@@ -2943,9 +3244,7 @@ impl VulkanGsRenderer {
                     let (rw, rh) = target_logical_dims(RenderTarget::Rtt(r_idx), &self.rtt_slots);
                     (rw.max(1) as f32, rh.max(1) as f32)
                 }
-                TexBinding::Cache(_) => {
-                    (dc.tex0.width.max(1) as f32, dc.tex0.height.max(1) as f32)
-                }
+                TexBinding::Cache(_) => (dc.tex0.width.max(1) as f32, dc.tex0.height.max(1) as f32),
             };
             let push_words: [u32; 12] = [
                 alpha_ref.to_bits(),
@@ -2976,7 +3275,11 @@ impl VulkanGsRenderer {
                 let d = dc.alpha_1.d;
                 match (a, b, c, d) {
                     (2, 2, _, 0) | (1, 1, _, 0) => {
-                        if alpha_masked { 1 } else { 0 }
+                        if alpha_masked {
+                            1
+                        } else {
+                            0
+                        }
                     }
                     (x, y, _, 1) if x == y => {
                         if alpha_masked {
@@ -2984,19 +3287,43 @@ impl VulkanGsRenderer {
                         }
                         11
                     }
-                    (0, 1, 2, 1) => if alpha_masked { 13 } else { 12 },
-                    (0, 2, 2, 1) => if alpha_masked { 15 } else { 14 },
+                    (0, 1, 2, 1) => {
+                        if alpha_masked {
+                            13
+                        } else {
+                            12
+                        }
+                    }
+                    (0, 2, 2, 1) => {
+                        if alpha_masked {
+                            15
+                        } else {
+                            14
+                        }
+                    }
                     (2, 0, 2, 1) => 16,
                     (1, 2, 2, 2) => 17,
                     (2, 1, 2, 1) => 18,
-                    (1, 0, 2, 2) => if alpha_masked { 21 } else { 20 },
+                    (1, 0, 2, 2) => {
+                        if alpha_masked {
+                            21
+                        } else {
+                            20
+                        }
+                    }
                     (0, 2, 1, 1) => 6,
                     (0, 1, 1, 1) => 7,
                     (1, 0, 1, 0) => 8,
                     (1, 2, 0, 2) => 9,
                     (2, 1, 0, 1) => 10,
                     (2, 0, _, 1) => 5,
-                    (0, 2, _, 1) => if alpha_masked { 19 } else { 4 },
+                    (0, 2, _, 1) => {
+                        if alpha_masked {
+                            19
+                        } else {
+                            4
+                        }
+                    }
                     _ if alpha_masked => 3,
                     _ => 2,
                 }
@@ -3023,10 +3350,38 @@ impl VulkanGsRenderer {
                     } else {
                         (v1.fy, v1.v, v0.fy, v0.v)
                     };
-                    let tl = Vertex { fx: x0, fy: y0, u: u0, v: tv0, q: 1.0, ..v1 };
-                    let tr = Vertex { fx: x1, fy: y0, u: u1, v: tv0, q: 1.0, ..v1 };
-                    let bl = Vertex { fx: x0, fy: y1, u: u0, v: tv1, q: 1.0, ..v1 };
-                    let br = Vertex { fx: x1, fy: y1, u: u1, v: tv1, q: 1.0, ..v1 };
+                    let tl = Vertex {
+                        fx: x0,
+                        fy: y0,
+                        u: u0,
+                        v: tv0,
+                        q: 1.0,
+                        ..v1
+                    };
+                    let tr = Vertex {
+                        fx: x1,
+                        fy: y0,
+                        u: u1,
+                        v: tv0,
+                        q: 1.0,
+                        ..v1
+                    };
+                    let bl = Vertex {
+                        fx: x0,
+                        fy: y1,
+                        u: u0,
+                        v: tv1,
+                        q: 1.0,
+                        ..v1
+                    };
+                    let br = Vertex {
+                        fx: x1,
+                        fy: y1,
+                        u: u1,
+                        v: tv1,
+                        q: 1.0,
+                        ..v1
+                    };
                     let g_tl = to_gpu_vert(tl, color, z, tex_mode, dc.fog_enable);
                     let g_tr = to_gpu_vert(tr, color, z, tex_mode, dc.fog_enable);
                     let g_bl = to_gpu_vert(bl, color, z, tex_mode, dc.fog_enable);
@@ -3035,17 +3390,138 @@ impl VulkanGsRenderer {
                     push_tri(&mut vbuf_local, g_tl, g_br, g_bl);
                 }
                 PrimKind::Triangle | PrimKind::TriStrip | PrimKind::TriFan => {
-                    let [v0, v1, v2] = dc.vertices;
-                    let span_x = v0.fx.max(v1.fx).max(v2.fx) - v0.fx.min(v1.fx).min(v2.fx);
-                    let span_y = v0.fy.max(v1.fy).max(v2.fy) - v0.fy.min(v1.fy).min(v2.fy);
-                    if span_x <= 2048.0 && span_y <= 2048.0 {
-                        let flat_color = if dc.gouraud { None } else { Some(v2.rgba) };
-                        push_tri(
-                            &mut vbuf_local,
-                            to_gpu_vert(v0, flat_color, map_z(v0.z), tex_mode, dc.fog_enable),
-                            to_gpu_vert(v1, flat_color, map_z(v1.z), tex_mode, dc.fog_enable),
-                            to_gpu_vert(v2, flat_color, map_z(v2.z), tex_mode, dc.fog_enable),
-                        );
+                    if dc.fast_vert_len >= 3 {
+                        let start = dc.fast_vert_start as usize;
+                        let end = (start + dc.fast_vert_len as usize).min(fast_verts.len());
+                        let fvs = &fast_verts[start..end];
+                        let inv_w2 = 2.0 / w;
+                        let inv_h2 = 2.0 / h;
+                        let inv_rgb_div = if tex_mode >= 0.5 && !(2.5..4.5).contains(&tex_mode) {
+                            INV_128
+                        } else {
+                            INV_255
+                        };
+                        let emit_fv =
+                            |fv: FastVert, color_override: Option<[u8; 4]>| -> GpuVertex {
+                                let c = color_override.unwrap_or(fv.rgba);
+                                let z = if z_active {
+                                    let norm = if fv.z <= 0x00FF_FFFF {
+                                        (fv.z as f32) * INV_Z24
+                                    } else {
+                                        (fv.z as f32) * INV_Z32
+                                    };
+                                    (1.0 - norm).clamp(0.0001, 0.9999)
+                                } else {
+                                    painter_z
+                                };
+                                let (st0, st1, stq2) = if fv.q.is_finite() && fv.q.abs() > 1e-7 {
+                                    (fv.s * uv_sx, fv.t * uv_sy, fv.q)
+                                } else {
+                                    (fv.s * uv_sx, fv.t * uv_sy, 1.0)
+                                };
+                                GpuVertex {
+                                    pos_ndc: [fv.fx * inv_w2 - 1.0, fv.fy * inv_h2 - 1.0, z],
+                                    color: [
+                                        (c[0] as f32) * inv_rgb_div,
+                                        (c[1] as f32) * inv_rgb_div,
+                                        (c[2] as f32) * inv_rgb_div,
+                                        ((c[3] as f32) * INV_128).clamp(0.0, 1.0),
+                                    ],
+                                    stq: [st0, st1, stq2],
+                                    fog: if dc.fog_enable {
+                                        (fv.fog as f32) * INV_255
+                                    } else {
+                                        1.0
+                                    },
+                                    tex_enable: tex_mode,
+                                }
+                            };
+                        match dc.prim {
+                            PrimKind::TriStrip => {
+                                for k in 2..fvs.len() {
+                                    let v2 = fvs[k];
+                                    if v2.kick == 0 {
+                                        continue;
+                                    }
+                                    let v0 = fvs[k - 2];
+                                    let v1 = fvs[k - 1];
+                                    let span_x =
+                                        v0.fx.max(v1.fx).max(v2.fx) - v0.fx.min(v1.fx).min(v2.fx);
+                                    let span_y =
+                                        v0.fy.max(v1.fy).max(v2.fy) - v0.fy.min(v1.fy).min(v2.fy);
+                                    if span_x <= 2048.0 && span_y <= 2048.0 {
+                                        let fc = if dc.gouraud { None } else { Some(v2.rgba) };
+                                        push_tri(
+                                            &mut vbuf_local,
+                                            emit_fv(v0, fc),
+                                            emit_fv(v1, fc),
+                                            emit_fv(v2, fc),
+                                        );
+                                    }
+                                }
+                            }
+                            PrimKind::TriFan => {
+                                let v0 = fvs[0];
+                                for k in 2..fvs.len() {
+                                    let v2 = fvs[k];
+                                    if v2.kick == 0 {
+                                        continue;
+                                    }
+                                    let v1 = fvs[k - 1];
+                                    let span_x =
+                                        v0.fx.max(v1.fx).max(v2.fx) - v0.fx.min(v1.fx).min(v2.fx);
+                                    let span_y =
+                                        v0.fy.max(v1.fy).max(v2.fy) - v0.fy.min(v1.fy).min(v2.fy);
+                                    if span_x <= 2048.0 && span_y <= 2048.0 {
+                                        let fc = if dc.gouraud { None } else { Some(v2.rgba) };
+                                        push_tri(
+                                            &mut vbuf_local,
+                                            emit_fv(v0, fc),
+                                            emit_fv(v1, fc),
+                                            emit_fv(v2, fc),
+                                        );
+                                    }
+                                }
+                            }
+                            PrimKind::Triangle => {
+                                let mut k = 2usize;
+                                while k < fvs.len() {
+                                    let v2 = fvs[k];
+                                    if v2.kick != 0 {
+                                        let v0 = fvs[k - 2];
+                                        let v1 = fvs[k - 1];
+                                        let span_x = v0.fx.max(v1.fx).max(v2.fx)
+                                            - v0.fx.min(v1.fx).min(v2.fx);
+                                        let span_y = v0.fy.max(v1.fy).max(v2.fy)
+                                            - v0.fy.min(v1.fy).min(v2.fy);
+                                        if span_x <= 2048.0 && span_y <= 2048.0 {
+                                            let fc = if dc.gouraud { None } else { Some(v2.rgba) };
+                                            push_tri(
+                                                &mut vbuf_local,
+                                                emit_fv(v0, fc),
+                                                emit_fv(v1, fc),
+                                                emit_fv(v2, fc),
+                                            );
+                                        }
+                                    }
+                                    k += 3;
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        let [v0, v1, v2] = dc.vertices;
+                        let span_x = v0.fx.max(v1.fx).max(v2.fx) - v0.fx.min(v1.fx).min(v2.fx);
+                        let span_y = v0.fy.max(v1.fy).max(v2.fy) - v0.fy.min(v1.fy).min(v2.fy);
+                        if span_x <= 2048.0 && span_y <= 2048.0 {
+                            let flat_color = if dc.gouraud { None } else { Some(v2.rgba) };
+                            push_tri(
+                                &mut vbuf_local,
+                                to_gpu_vert(v0, flat_color, map_z(v0.z), tex_mode, dc.fog_enable),
+                                to_gpu_vert(v1, flat_color, map_z(v1.z), tex_mode, dc.fog_enable),
+                                to_gpu_vert(v2, flat_color, map_z(v2.z), tex_mode, dc.fog_enable),
+                            );
+                        }
                     }
                 }
                 PrimKind::Line | PrimKind::LineStrip => {
@@ -3140,13 +3616,42 @@ impl VulkanGsRenderer {
                         vertex_count: emitted,
                     });
                 }
+                if matches!(
+                    dc.prim,
+                    PrimKind::Triangle | PrimKind::TriStrip | PrimKind::TriFan
+                ) && tex_binding != TexBinding::Feedback
+                    && !(dc.test_1.ate && dc.test_1.afail == 0 && !dc.gouraud && !dc.textured)
+                {
+                    let inv_rgb_div = if tex_mode >= 0.5 && !(2.5..4.5).contains(&tex_mode) {
+                        INV_128
+                    } else {
+                        INV_255
+                    };
+                    fast_tri = Some(FastTriState {
+                        state_seq: dc.state_seq,
+                        rt,
+                        tex: tex_binding,
+                        inv_w2: 2.0 / w,
+                        inv_h2: 2.0 / h,
+                        uv_sx,
+                        uv_sy,
+                        inv_rgb_div,
+                        tex_mode,
+                        z_active,
+                        gouraud: dc.gouraud,
+                        fog_enable: dc.fog_enable,
+                    });
+                }
             }
         }
 
         let scene_vert_count = vbuf_local.len();
         // Force final MainFb alpha = 1.0 across the full viewport after all DST_ALPHA
         // draws complete so BGRA compositors (GPUI/Wayland) and DMA-BUF exports stay opaque.
-        if !vbuf_local.is_empty() && vbuf_local.len() + 3 <= MAX_GPU_VERTICES {
+        // Skip when FSR output is active since FSR shaders always write alpha = 1.0!
+        let fsr_forces_opaque = self.upscale.fsr_enabled && self.fsr_targets.is_some();
+        if !fsr_forces_opaque && !vbuf_local.is_empty() && vbuf_local.len() + 3 <= MAX_GPU_VERTICES
+        {
             let alpha_start = vbuf_local.len() as u32;
             let make_v = |x: f32, y: f32| GpuVertex {
                 pos_ndc: [x, y, 0.0],
@@ -3491,7 +3996,8 @@ impl VulkanGsRenderer {
                                     base_array_layer: 0,
                                     layer_count: 1,
                                 }];
-                                self.device.cmd_clear_attachments(self.cmd_buf, &att, &clr_rect);
+                                self.device
+                                    .cmd_clear_attachments(self.cmd_buf, &att, &clr_rect);
                             }
                             BatchOp::Draw {
                                 scissor,
@@ -3559,7 +4065,13 @@ impl VulkanGsRenderer {
                                     );
                                     bound_push = Some(push_words);
                                 }
-                                self.device.cmd_draw(self.cmd_buf, vertex_count, 1, first_vertex, 0);
+                                self.device.cmd_draw(
+                                    self.cmd_buf,
+                                    vertex_count,
+                                    1,
+                                    first_vertex,
+                                    0,
+                                );
                             }
                         }
                     }
@@ -3612,19 +4124,20 @@ impl VulkanGsRenderer {
                     },
                 }];
 
-                let rcas_src_ds = if need_spatial {
-                    // Stage 1: AMD FSR 1.0 EASU (12-tap edge-adaptive directional Lanczos2)
+                if need_spatial {
+                    // Single-pass fused AMD FSR 1.0 (EASU + RCAS) straight into `fsr.out_fb`!
+                    // Halves 1080p memory bandwidth on iGPUs by avoiding the intermediate 1080p pass.
                     let easu_rp = vk::RenderPassBeginInfo::default()
                         .render_pass(self.fsr_render_pass)
-                        .framebuffer(fsr.easu_fb)
+                        .framebuffer(fsr.out_fb)
                         .render_area(out_sc[0]);
                     let easu_vals: [f32; 8] = [
                         main_w as f32,
                         main_h as f32,
                         1.0 / (main_w as f32),
                         1.0 / (main_h as f32),
-                        out_w as f32,
-                        out_h as f32,
+                        self.upscale.fsr_sharpness,
+                        0.0,
                         1.0 / (out_w as f32),
                         1.0 / (out_h as f32),
                     ];
@@ -3663,65 +4176,53 @@ impl VulkanGsRenderer {
                         self.device.cmd_draw(self.cmd_buf, 3, 1, 0, 0);
                         self.device.cmd_end_render_pass(self.cmd_buf);
                     }
-                    self.cmd_image_barrier(
-                        fsr.easu_image,
-                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                        vk::PipelineStageFlags::FRAGMENT_SHADER,
-                        vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                        vk::AccessFlags::SHADER_READ,
-                    );
-                    self.fsr_easu_ds
                 } else {
-                    self.fsr_src_ds
-                };
-
-                // Stage 2: AMD FSR 1.0 RCAS (5-tap contrast-adaptive sharpening)
-                let rcas_rp = vk::RenderPassBeginInfo::default()
-                    .render_pass(self.fsr_render_pass)
-                    .framebuffer(fsr.out_fb)
-                    .render_area(out_sc[0]);
-                let rcas_vals: [f32; 4] = [
-                    1.0 / (out_w as f32),
-                    1.0 / (out_h as f32),
-                    self.upscale.fsr_sharpness,
-                    0.0,
-                ];
-                let mut rcas_bytes = [0u8; 16];
-                for (wi, &f) in rcas_vals.iter().enumerate() {
-                    rcas_bytes[wi * 4..wi * 4 + 4].copy_from_slice(&f.to_le_bytes());
-                }
-                unsafe {
-                    self.device.cmd_begin_render_pass(
-                        self.cmd_buf,
-                        &rcas_rp,
-                        vk::SubpassContents::INLINE,
-                    );
-                    self.device.cmd_bind_pipeline(
-                        self.cmd_buf,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        self.fsr_rcas_pipeline,
-                    );
-                    self.device.cmd_set_viewport(self.cmd_buf, 0, &out_vp);
-                    self.device.cmd_set_scissor(self.cmd_buf, 0, &out_sc);
-                    self.device.cmd_bind_descriptor_sets(
-                        self.cmd_buf,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        self.fsr_pipeline_layout,
-                        0,
-                        &[rcas_src_ds],
-                        &[],
-                    );
-                    self.device.cmd_push_constants(
-                        self.cmd_buf,
-                        self.fsr_pipeline_layout,
-                        vk::ShaderStageFlags::FRAGMENT,
-                        0,
-                        &rcas_bytes,
-                    );
-                    self.device.cmd_draw(self.cmd_buf, 3, 1, 0, 0);
-                    self.device.cmd_end_render_pass(self.cmd_buf);
+                    // 1:1 resolution with FSR enabled: standalone 5-tap RCAS sharpening pass
+                    let rcas_rp = vk::RenderPassBeginInfo::default()
+                        .render_pass(self.fsr_render_pass)
+                        .framebuffer(fsr.out_fb)
+                        .render_area(out_sc[0]);
+                    let rcas_vals: [f32; 4] = [
+                        1.0 / (out_w as f32),
+                        1.0 / (out_h as f32),
+                        self.upscale.fsr_sharpness,
+                        0.0,
+                    ];
+                    let mut rcas_bytes = [0u8; 16];
+                    for (wi, &f) in rcas_vals.iter().enumerate() {
+                        rcas_bytes[wi * 4..wi * 4 + 4].copy_from_slice(&f.to_le_bytes());
+                    }
+                    unsafe {
+                        self.device.cmd_begin_render_pass(
+                            self.cmd_buf,
+                            &rcas_rp,
+                            vk::SubpassContents::INLINE,
+                        );
+                        self.device.cmd_bind_pipeline(
+                            self.cmd_buf,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.fsr_rcas_pipeline,
+                        );
+                        self.device.cmd_set_viewport(self.cmd_buf, 0, &out_vp);
+                        self.device.cmd_set_scissor(self.cmd_buf, 0, &out_sc);
+                        self.device.cmd_bind_descriptor_sets(
+                            self.cmd_buf,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.fsr_pipeline_layout,
+                            0,
+                            &[self.fsr_src_ds],
+                            &[],
+                        );
+                        self.device.cmd_push_constants(
+                            self.cmd_buf,
+                            self.fsr_pipeline_layout,
+                            vk::ShaderStageFlags::FRAGMENT,
+                            0,
+                            &rcas_bytes,
+                        );
+                        self.device.cmd_draw(self.cmd_buf, 3, 1, 0, 0);
+                        self.device.cmd_end_render_pass(self.cmd_buf);
+                    }
                 }
                 final_image = fsr.out_image;
                 final_image_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
@@ -3792,14 +4293,18 @@ impl VulkanGsRenderer {
         }
 
         if out_rgba.is_some() {
-            let (src_stage, src_access) = if final_image_layout == vk::ImageLayout::TRANSFER_DST_OPTIMAL {
-                (vk::PipelineStageFlags::TRANSFER, vk::AccessFlags::TRANSFER_WRITE)
-            } else {
-                (
-                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                )
-            };
+            let (src_stage, src_access) =
+                if final_image_layout == vk::ImageLayout::TRANSFER_DST_OPTIMAL {
+                    (
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                    )
+                } else {
+                    (
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    )
+                };
             self.cmd_image_barrier(
                 final_image,
                 final_image_layout,
@@ -4309,13 +4814,17 @@ fn create_shader_module(device: &ash::Device, bytes: &[u8]) -> Result<vk::Shader
         .map_err(|e| format!("vkCreateShaderModule: {e}"))
 }
 
+type SelectedPhysicalDevice = (vk::PhysicalDevice, String, String, u32, u64, u32);
+
 fn select_physical_device(
     instance: &ash::Instance,
     devices: &[vk::PhysicalDevice],
-) -> Option<(vk::PhysicalDevice, String, u32)> {
-    let mut best: Option<(i32, vk::PhysicalDevice, String, u32)> = None;
+    pref: &GpuPreference,
+) -> Option<SelectedPhysicalDevice> {
+    let mut best: Option<(i32, SelectedPhysicalDevice)> = None;
     for &phys in devices {
         let props = unsafe { instance.get_physical_device_properties(phys) };
+        let mem_props = unsafe { instance.get_physical_device_memory_properties(phys) };
         let queues = unsafe { instance.get_physical_device_queue_family_properties(phys) };
         let Some((q_idx, _)) = queues.iter().enumerate().find(|(_, q)| {
             q.queue_flags
@@ -4323,21 +4832,77 @@ fn select_physical_device(
         }) else {
             continue;
         };
-        let score = match props.device_type {
-            vk::PhysicalDeviceType::DISCRETE_GPU => 100,
-            vk::PhysicalDeviceType::INTEGRATED_GPU => 50,
-            vk::PhysicalDeviceType::VIRTUAL_GPU => 25,
-            vk::PhysicalDeviceType::CPU => 10,
-            _ => 1,
-        };
         let name = CStr::from_bytes_until_nul(&props.device_name.map(|c| c as u8))
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|_| "Vulkan Device".to_string());
+        let kind = match props.device_type {
+            vk::PhysicalDeviceType::DISCRETE_GPU => "dGPU",
+            vk::PhysicalDeviceType::INTEGRATED_GPU => "iGPU",
+            vk::PhysicalDeviceType::VIRTUAL_GPU => "vGPU",
+            vk::PhysicalDeviceType::CPU => "CPU",
+            _ => "GPU",
+        }
+        .to_string();
+        let vram_bytes: u64 = (0..mem_props.memory_heap_count as usize)
+            .filter(|&i| {
+                mem_props.memory_heaps[i]
+                    .flags
+                    .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+            })
+            .map(|i| mem_props.memory_heaps[i].size)
+            .sum();
+        let vram_total_mib = vram_bytes / (1024 * 1024);
+
+        let score = match pref {
+            GpuPreference::Auto => match props.device_type {
+                vk::PhysicalDeviceType::DISCRETE_GPU => 100,
+                vk::PhysicalDeviceType::INTEGRATED_GPU => 50,
+                vk::PhysicalDeviceType::VIRTUAL_GPU => 25,
+                vk::PhysicalDeviceType::CPU => 10,
+                _ => 1,
+            },
+            GpuPreference::Integrated => match props.device_type {
+                vk::PhysicalDeviceType::INTEGRATED_GPU => 200,
+                vk::PhysicalDeviceType::DISCRETE_GPU => 50,
+                vk::PhysicalDeviceType::VIRTUAL_GPU => 25,
+                vk::PhysicalDeviceType::CPU => 10,
+                _ => 1,
+            },
+            GpuPreference::Discrete => match props.device_type {
+                vk::PhysicalDeviceType::DISCRETE_GPU => 200,
+                vk::PhysicalDeviceType::INTEGRATED_GPU => 50,
+                vk::PhysicalDeviceType::VIRTUAL_GPU => 25,
+                vk::PhysicalDeviceType::CPU => 10,
+                _ => 1,
+            },
+            GpuPreference::Match(needle) => {
+                let n = needle.to_ascii_lowercase();
+                if name.to_ascii_lowercase().contains(&n) {
+                    300
+                } else {
+                    match props.device_type {
+                        vk::PhysicalDeviceType::DISCRETE_GPU => 50,
+                        vk::PhysicalDeviceType::INTEGRATED_GPU => 40,
+                        _ => 10,
+                    }
+                }
+            }
+        };
         if best.as_ref().is_none_or(|b| score > b.0) {
-            best = Some((score, phys, name, q_idx as u32));
+            best = Some((
+                score,
+                (
+                    phys,
+                    name,
+                    kind,
+                    props.vendor_id,
+                    vram_total_mib,
+                    q_idx as u32,
+                ),
+            ));
         }
     }
-    best.map(|(_, phys, name, q)| (phys, name, q))
+    best.map(|(_, dev)| dev)
 }
 
 fn find_memory_type(

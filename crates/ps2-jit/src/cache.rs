@@ -6,7 +6,10 @@ use std::collections::HashMap;
 
 use ps2_core::Ps2Machine;
 
-use crate::ir::{BlockExit, BranchCond, CompiledBlock, IrOp, compile_block};
+use crate::ir::{
+    BlockExit, BranchCond, CompiledBlock, IrOp, MmiMulKind, MmiPackKind, MmiShiftKind,
+    MmiShuffleKind, MmiVec2Kind, compile_block,
+};
 
 /// Aggregate Dynarec / Micro-IR cache telemetry.
 #[derive(Debug, Clone, Copy, Default)]
@@ -158,6 +161,7 @@ impl BlockCache {
                 taken_pc,
                 fallthrough_pc,
                 delay_op,
+                likely,
             } => {
                 let taken = match cond {
                     BranchCond::Eq => {
@@ -173,7 +177,9 @@ impl BlockCache {
                     BranchCond::FpuFalse => (machine.ee.fcr31 & (1 << 23)) == 0,
                     BranchCond::FpuTrue => (machine.ee.fcr31 & (1 << 23)) != 0,
                 };
-                if let Some(ds) = delay_op {
+                if (!likely || taken)
+                    && let Some(ds) = delay_op
+                {
                     eval_ir_op(machine, ds, &mut interpreted_insns);
                 }
                 machine.ee.pc = if taken { taken_pc } else { fallthrough_pc };
@@ -352,6 +358,192 @@ fn eval_ir_op(machine: &mut Ps2Machine, op: IrOp, interpreted_insns: &mut u64) {
             let v = machine.ee.gpr[lhs as usize] ^ machine.ee.gpr[rhs as usize];
             machine.ee.set_gpr_u128(dst as usize, v);
         }
+        IrOp::MmiVec2 { kind, dst, rs, rt } => {
+            let a = machine.ee.gpr[rs as usize].to_le_bytes();
+            let b = machine.ee.gpr[rt as usize].to_le_bytes();
+            let mut out = [0u8; 16];
+            match kind {
+                MmiVec2Kind::Pnor => {
+                    let v = !(machine.ee.gpr[rs as usize] | machine.ee.gpr[rt as usize]);
+                    machine.ee.set_gpr_u128(dst as usize, v);
+                    return;
+                }
+                MmiVec2Kind::Paddh => {
+                    for i in 0..8 {
+                        let av = u16::from_le_bytes([a[i * 2], a[i * 2 + 1]]);
+                        let bv = u16::from_le_bytes([b[i * 2], b[i * 2 + 1]]);
+                        out[i * 2..i * 2 + 2].copy_from_slice(&av.wrapping_add(bv).to_le_bytes());
+                    }
+                }
+                MmiVec2Kind::Psubh => {
+                    for i in 0..8 {
+                        let av = u16::from_le_bytes([a[i * 2], a[i * 2 + 1]]);
+                        let bv = u16::from_le_bytes([b[i * 2], b[i * 2 + 1]]);
+                        out[i * 2..i * 2 + 2].copy_from_slice(&av.wrapping_sub(bv).to_le_bytes());
+                    }
+                }
+                MmiVec2Kind::Paddb => {
+                    for i in 0..16 {
+                        out[i] = a[i].wrapping_add(b[i]);
+                    }
+                }
+                MmiVec2Kind::Psubb => {
+                    for i in 0..16 {
+                        out[i] = a[i].wrapping_sub(b[i]);
+                    }
+                }
+                MmiVec2Kind::Pcpyld => {
+                    out[0..8].copy_from_slice(&b[0..8]);
+                    out[8..16].copy_from_slice(&a[0..8]);
+                }
+                MmiVec2Kind::Pcpyud => {
+                    out[0..8].copy_from_slice(&a[8..16]);
+                    out[8..16].copy_from_slice(&b[8..16]);
+                }
+                MmiVec2Kind::Pextlw => {
+                    out[0..4].copy_from_slice(&b[0..4]);
+                    out[4..8].copy_from_slice(&a[0..4]);
+                    out[8..12].copy_from_slice(&b[4..8]);
+                    out[12..16].copy_from_slice(&a[4..8]);
+                }
+                MmiVec2Kind::Pextuw => {
+                    out[0..4].copy_from_slice(&b[8..12]);
+                    out[4..8].copy_from_slice(&a[8..12]);
+                    out[8..12].copy_from_slice(&b[12..16]);
+                    out[12..16].copy_from_slice(&a[12..16]);
+                }
+                MmiVec2Kind::Pextlh => {
+                    for i in 0..4 {
+                        out[i * 4..i * 4 + 2].copy_from_slice(&b[i * 2..i * 2 + 2]);
+                        out[i * 4 + 2..i * 4 + 4].copy_from_slice(&a[i * 2..i * 2 + 2]);
+                    }
+                }
+                MmiVec2Kind::Pextuh => {
+                    for i in 0..4 {
+                        out[i * 4..i * 4 + 2].copy_from_slice(&b[8 + i * 2..8 + i * 2 + 2]);
+                        out[i * 4 + 2..i * 4 + 4].copy_from_slice(&a[8 + i * 2..8 + i * 2 + 2]);
+                    }
+                }
+                MmiVec2Kind::Pextlb => {
+                    for i in 0..8 {
+                        out[i * 2] = b[i];
+                        out[i * 2 + 1] = a[i];
+                    }
+                }
+                MmiVec2Kind::Pextub => {
+                    for i in 0..8 {
+                        out[i * 2] = b[8 + i];
+                        out[i * 2 + 1] = a[8 + i];
+                    }
+                }
+            }
+            machine
+                .ee
+                .set_gpr_u128(dst as usize, u128::from_le_bytes(out));
+        }
+        IrOp::MmiShift { kind, dst, src, sh } => {
+            let b = machine.ee.gpr[src as usize].to_le_bytes();
+            let mut out = [0u8; 16];
+            match kind {
+                MmiShiftKind::Psllw | MmiShiftKind::Psrlw | MmiShiftKind::Psraw => {
+                    for i in 0..4 {
+                        let v = u32::from_le_bytes([
+                            b[i * 4],
+                            b[i * 4 + 1],
+                            b[i * 4 + 2],
+                            b[i * 4 + 3],
+                        ]);
+                        let r = match kind {
+                            MmiShiftKind::Psllw => v.wrapping_shl(sh as u32),
+                            MmiShiftKind::Psrlw => v.wrapping_shr(sh as u32),
+                            _ => ((v as i32).wrapping_shr(sh as u32)) as u32,
+                        };
+                        out[i * 4..i * 4 + 4].copy_from_slice(&r.to_le_bytes());
+                    }
+                }
+                MmiShiftKind::Psllh | MmiShiftKind::Psrlh | MmiShiftKind::Psrah => {
+                    for i in 0..8 {
+                        let v = u16::from_le_bytes([b[i * 2], b[i * 2 + 1]]);
+                        let r = match kind {
+                            MmiShiftKind::Psllh => v.wrapping_shl(sh as u32),
+                            MmiShiftKind::Psrlh => v.wrapping_shr(sh as u32),
+                            _ => ((v as i16).wrapping_shr(sh as u32)) as u16,
+                        };
+                        out[i * 2..i * 2 + 2].copy_from_slice(&r.to_le_bytes());
+                    }
+                }
+            }
+            machine
+                .ee
+                .set_gpr_u128(dst as usize, u128::from_le_bytes(out));
+        }
+        IrOp::MmiMul {
+            kind,
+            dst,
+            lhs,
+            rhs,
+        } => match kind {
+            MmiMulKind::Mfhi1 => machine.ee.set_gpr_u64(dst as usize, machine.ee.hi1),
+            MmiMulKind::Mflo1 => machine.ee.set_gpr_u64(dst as usize, machine.ee.lo1),
+            MmiMulKind::Mthi1 => machine.ee.hi1 = machine.ee.gpr_u64(lhs as usize),
+            MmiMulKind::Mtlo1 => machine.ee.lo1 = machine.ee.gpr_u64(lhs as usize),
+            MmiMulKind::Mult1 => {
+                let prod = (machine.ee.gpr_i32(lhs as usize) as i64)
+                    .wrapping_mul(machine.ee.gpr_i32(rhs as usize) as i64);
+                machine.ee.lo1 = (prod as i32) as i64 as u64;
+                machine.ee.hi1 = ((prod >> 32) as i32) as i64 as u64;
+                machine.ee.set_gpr_u64(dst as usize, machine.ee.lo1);
+            }
+            MmiMulKind::Multu1 => {
+                let prod = (machine.ee.gpr_u32(lhs as usize) as u64)
+                    .wrapping_mul(machine.ee.gpr_u32(rhs as usize) as u64);
+                machine.ee.lo1 = (prod as i32) as i64 as u64;
+                machine.ee.hi1 = ((prod >> 32) as i32) as i64 as u64;
+                machine.ee.set_gpr_u64(dst as usize, machine.ee.lo1);
+            }
+            MmiMulKind::Madd | MmiMulKind::Madd1 => {
+                let (hi, lo) = if matches!(kind, MmiMulKind::Madd) {
+                    (machine.ee.hi, machine.ee.lo)
+                } else {
+                    (machine.ee.hi1, machine.ee.lo1)
+                };
+                let acc = ((hi as i32 as i64) << 32) | (lo as u32 as u64 as i64);
+                let prod = (machine.ee.gpr_i32(lhs as usize) as i64)
+                    .wrapping_mul(machine.ee.gpr_i32(rhs as usize) as i64);
+                let res = acc.wrapping_add(prod);
+                let nlo = (res as i32) as i64 as u64;
+                let nhi = ((res >> 32) as i32) as i64 as u64;
+                if matches!(kind, MmiMulKind::Madd) {
+                    machine.ee.lo = nlo;
+                    machine.ee.hi = nhi;
+                } else {
+                    machine.ee.lo1 = nlo;
+                    machine.ee.hi1 = nhi;
+                }
+                machine.ee.set_gpr_u64(dst as usize, nlo);
+            }
+            MmiMulKind::Maddu | MmiMulKind::Maddu1 => {
+                let (hi, lo) = if matches!(kind, MmiMulKind::Maddu) {
+                    (machine.ee.hi, machine.ee.lo)
+                } else {
+                    (machine.ee.hi1, machine.ee.lo1)
+                };
+                let acc = ((hi as u32 as u64) << 32) | (lo as u32 as u64);
+                let prod = (machine.ee.gpr_u32(lhs as usize) as u64)
+                    .wrapping_mul(machine.ee.gpr_u32(rhs as usize) as u64);
+                let res = acc.wrapping_add(prod);
+                let nlo = (res as i32) as i64 as u64;
+                let nhi = ((res >> 32) as i32) as i64 as u64;
+                if matches!(kind, MmiMulKind::Maddu) {
+                    machine.ee.lo = nlo;
+                    machine.ee.hi = nhi;
+                } else {
+                    machine.ee.lo1 = nlo;
+                    machine.ee.hi1 = nhi;
+                }
+                machine.ee.set_gpr_u64(dst as usize, nlo);
+            }
+        },
         IrOp::Slt { dst, lhs, rhs } => {
             let v = u64::from(machine.ee.gpr_i64(lhs as usize) < machine.ee.gpr_i64(rhs as usize));
             machine.ee.set_gpr_u64(dst as usize, v);
@@ -538,12 +730,134 @@ fn eval_ir_op(machine: &mut Ps2Machine, op: IrOp, interpreted_insns: &mut u64) {
         IrOp::Mtlo { src } => {
             machine.ee.lo = machine.ee.gpr_u64(src as usize);
         }
+        IrOp::Qmfc2 { rt, rd } => {
+            if rt != 0 {
+                let qw = machine.vu0.vf_as_u128(rd as usize);
+                machine.ee.set_gpr_u128(rt as usize, qw);
+            }
+        }
+        IrOp::Qmtc2 { rt, rd } => {
+            let qw = machine.ee.gpr[rt as usize];
+            machine.vu0.set_vf_u128(rd as usize, qw);
+        }
+        IrOp::Vu0Macro { word } => {
+            machine.vu0.exec_macro(word);
+        }
+        IrOp::Mfc0 { rt, rd } => {
+            machine.ee.set_gpr_u64(
+                rt as usize,
+                (machine.ee.cop0[rd as usize] as i32 as i64) as u64,
+            );
+        }
+        IrOp::MmiPack { kind, dst, rs, rt } => {
+            let a = machine.ee.gpr[rs as usize].to_le_bytes();
+            let b = machine.ee.gpr[rt as usize].to_le_bytes();
+            let mut out = [0u8; 16];
+            match kind {
+                MmiPackKind::Ppacw => {
+                    out[0..4].copy_from_slice(&b[0..4]);
+                    out[4..8].copy_from_slice(&b[8..12]);
+                    out[8..12].copy_from_slice(&a[0..4]);
+                    out[12..16].copy_from_slice(&a[8..12]);
+                }
+                MmiPackKind::Ppach => {
+                    for i in 0..4 {
+                        out[i * 2..i * 2 + 2].copy_from_slice(&b[i * 4..i * 4 + 2]);
+                        out[8 + i * 2..8 + i * 2 + 2].copy_from_slice(&a[i * 4..i * 4 + 2]);
+                    }
+                }
+                MmiPackKind::Ppacb => {
+                    for i in 0..8 {
+                        out[i] = b[i * 2];
+                        out[8 + i] = a[i * 2];
+                    }
+                }
+                MmiPackKind::Pinteh => {
+                    for i in 0..4 {
+                        out[i * 4..i * 4 + 2].copy_from_slice(&b[i * 4..i * 4 + 2]);
+                        out[i * 4 + 2..i * 4 + 4].copy_from_slice(&a[i * 4..i * 4 + 2]);
+                    }
+                }
+            }
+            machine
+                .ee
+                .set_gpr_u128(dst as usize, u128::from_le_bytes(out));
+        }
+        IrOp::MmiShuffle { kind, dst, rt } => {
+            let b = machine.ee.gpr[rt as usize].to_le_bytes();
+            let mut out = [0u8; 16];
+            match kind {
+                MmiShuffleKind::Prevh => {
+                    for lane in 0..2 {
+                        let base = lane * 8;
+                        for i in 0..4 {
+                            let src = base + (3 - i) * 2;
+                            out[base + i * 2..base + i * 2 + 2].copy_from_slice(&b[src..src + 2]);
+                        }
+                    }
+                }
+                MmiShuffleKind::Pcpyh => {
+                    for i in 0..4 {
+                        out[i * 2..i * 2 + 2].copy_from_slice(&b[0..2]);
+                        out[8 + i * 2..8 + i * 2 + 2].copy_from_slice(&b[8..10]);
+                    }
+                }
+                MmiShuffleKind::Pexeh => {
+                    out.copy_from_slice(&b);
+                    out[0..2].copy_from_slice(&b[4..6]);
+                    out[4..6].copy_from_slice(&b[0..2]);
+                    out[8..10].copy_from_slice(&b[12..14]);
+                    out[12..14].copy_from_slice(&b[8..10]);
+                }
+                MmiShuffleKind::Pexch => {
+                    out.copy_from_slice(&b);
+                    out[2..4].copy_from_slice(&b[4..6]);
+                    out[4..6].copy_from_slice(&b[2..4]);
+                    out[10..12].copy_from_slice(&b[12..14]);
+                    out[12..14].copy_from_slice(&b[10..12]);
+                }
+                MmiShuffleKind::Pexew => {
+                    out.copy_from_slice(&b);
+                    out[0..4].copy_from_slice(&b[8..12]);
+                    out[8..12].copy_from_slice(&b[0..4]);
+                }
+                MmiShuffleKind::Pexcw => {
+                    out.copy_from_slice(&b);
+                    out[4..8].copy_from_slice(&b[8..12]);
+                    out[8..12].copy_from_slice(&b[4..8]);
+                }
+                MmiShuffleKind::Prot3w => {
+                    out[0..4].copy_from_slice(&b[4..8]);
+                    out[4..8].copy_from_slice(&b[8..12]);
+                    out[8..12].copy_from_slice(&b[0..4]);
+                    out[12..16].copy_from_slice(&b[12..16]);
+                }
+            }
+            machine
+                .ee
+                .set_gpr_u128(dst as usize, u128::from_le_bytes(out));
+        }
+        IrOp::Qfsrv { dst, rs, rt } => {
+            let sh = machine.ee.sa & 0x7F;
+            let res = if sh == 0 {
+                machine.ee.gpr[rt as usize]
+            } else {
+                (machine.ee.gpr[rt as usize] >> sh) | (machine.ee.gpr[rs as usize] << (128 - sh))
+            };
+            machine.ee.set_gpr_u128(dst as usize, res);
+        }
         IrOp::Lw { pc, .. }
         | IrOp::Sw { pc, .. }
         | IrOp::Ld { pc, .. }
         | IrOp::Sd { pc, .. }
+        | IrOp::Ldl { pc, .. }
+        | IrOp::Ldr { pc, .. }
+        | IrOp::Sdl { pc, .. }
+        | IrOp::Sdr { pc, .. }
         | IrOp::Lq { pc, .. }
         | IrOp::Sq { pc, .. }
+        | IrOp::Lqc2 { pc, .. }
+        | IrOp::Sqc2 { pc, .. }
         | IrOp::Lb { pc, .. }
         | IrOp::Lbu { pc, .. }
         | IrOp::Lh { pc, .. }

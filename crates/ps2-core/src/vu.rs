@@ -325,6 +325,23 @@ impl VuUnit {
             let i_bit = (upper & (1 << 31)) != 0;
             let e_bit = (upper & (1 << 30)) != 0;
 
+            // Real PS2 VU hardware: `WAITQ` / `WAITP` in the Lower slot stalls the pipeline
+            // BEFORE the paired Upper instruction executes, so `MULq`/`ADDq`/etc. paired with
+            // `WAITQ` in the same VLIW cycle reads the newly-completed `Q` (not the stale one!).
+            if !i_bit && ((lower >> 25) & 0x7F) == 0x40 {
+                let lo_op6 = lower & 0x3F;
+                if (0x3C..=0x3F).contains(&lo_op6) {
+                    let lo_sub = (((lower >> 6) & 0x1F) << 2) | (lo_op6 & 3);
+                    if lo_sub == 0x3B && self.q_delay > 0 {
+                        self.q = self.q_pending;
+                        self.q_delay = 0;
+                    } else if lo_sub == 0x7B && self.p_delay > 0 {
+                        self.p = self.p_pending;
+                        self.p_delay = 0;
+                    }
+                }
+            }
+
             // Zero-copy parallel VLIW: only snapshot the single VF register written by Upper
             // (if Lower might read it) instead of copying the entire 512-byte VF register file.
             let upper_op6 = upper & 0x3F;
@@ -809,8 +826,7 @@ impl VuUnit {
                             bits |= 1 << 5;
                         }
                         if self.running {
-                            self.clip_pipe =
-                                (self.clip_pipe & 0x00FF_FFFF) | ((0x80 | bits) << 24);
+                            self.clip_pipe = (self.clip_pipe & 0x00FF_FFFF) | ((0x80 | bits) << 24);
                         } else {
                             self.clip_flags = ((self.clip_flags << 6) | bits) & 0x00FF_FFFF;
                         }
@@ -1400,30 +1416,38 @@ impl VuUnit {
         let t0 = self.prof_enabled.then(std::time::Instant::now);
         self.xgkick_count += 1;
         let mut cursor = start_qw;
-        let max_qwords = (self.data_mem.len() / 16).min(1024);
+        let dmem_qwords = self.data_mem.len() / 16;
+        let max_qwords = dmem_qwords.min(1024);
         let mut emitted = 0usize;
 
         while emitted < max_qwords {
             let tag_qw = self.read_data_qword(cursor);
             let tag = GifTag::decode(tag_qw);
-            gs.push_gif_qword(tag_qw);
-            cursor = cursor.wrapping_add(1);
-            emitted += 1;
-
             let data_qwords = match tag.format {
                 GifFormat::Packed => (tag.nloop as usize) * (tag.nreg as usize),
                 GifFormat::RegList => ((tag.nloop as usize) * (tag.nreg as usize)).div_ceil(2),
                 GifFormat::Image | GifFormat::Disable => tag.nloop as usize,
             };
-
-            for _ in 0..data_qwords {
-                if emitted >= max_qwords {
-                    break;
-                }
-                let qw = self.read_data_qword(cursor);
-                gs.push_gif_qword(qw);
+            let take_data = data_qwords.min(max_qwords.saturating_sub(emitted + 1));
+            let pkt_qwords = 1 + take_data;
+            let start_idx = (cursor as usize) & (dmem_qwords - 1);
+            if start_idx + pkt_qwords <= dmem_qwords {
+                // Contiguous VU1 Data RAM fast path -> batch PACKED/A+D/IMAGE GS ingestion
+                let b0 = start_idx * 16;
+                let b1 = b0 + pkt_qwords * 16;
+                gs.push_gif_qwords_slice(&self.data_mem[b0..b1]);
+                cursor = cursor.wrapping_add(pkt_qwords as u16);
+                emitted += pkt_qwords;
+            } else {
+                gs.push_gif_qword(tag_qw);
                 cursor = cursor.wrapping_add(1);
                 emitted += 1;
+                for _ in 0..take_data {
+                    let qw = self.read_data_qword(cursor);
+                    gs.push_gif_qword(qw);
+                    cursor = cursor.wrapping_add(1);
+                    emitted += 1;
+                }
             }
 
             if tag.eop {

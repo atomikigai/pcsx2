@@ -96,7 +96,12 @@ impl DualShock2 {
 
     /// Processes a single DualShock 2 SPI command packet and returns its reply bytes.
     pub fn process_packet(&mut self, cmd: &[u8]) -> Vec<u8> {
-        let len = cmd.len().max(5);
+        self.process_packet_sized(cmd, cmd.len())
+    }
+
+    /// Processes a DualShock 2 SPI command packet when the SIO2 descriptor requests `out_len` reply bytes.
+    pub fn process_packet_sized(&mut self, cmd: &[u8], out_len: usize) -> Vec<u8> {
+        let len = out_len.max(cmd.len()).max(5);
         let mut out = vec![0x00u8; len];
         if cmd.len() < 2 || cmd[0] != 0x01 {
             out.fill(0xFF);
@@ -761,7 +766,7 @@ impl Sio2 {
 
             let mut reply = if port == 0 && pkt.first() == Some(&0x01) {
                 acked = true;
-                self.pad0.process_packet(pkt)
+                self.pad0.process_packet_sized(pkt, out_len)
             } else if port == 0 && pkt.first() == Some(&0x81) && self.memcard0.inserted {
                 acked = true;
                 self.memcard0.process_packet(pkt)

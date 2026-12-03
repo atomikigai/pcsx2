@@ -17,8 +17,9 @@ use gpui_kit::RenderImage;
 use image::{Frame, RgbaImage};
 use ps2_core::{CdvdDiscType, Ps2Machine, Spu2Diagnostics, VideoStandard, ee::cop0};
 use ps2_gs::{
-    DeinterlaceMode, DrawCallRecord, UpscaleConfig, VulkanBackendInfo, VulkanGsRenderer,
-    probe_vulkan,
+    ColorTargetFormat, DeinterlaceMode, DrawCallRecord, GpuPreference, GsState,
+    HostResourceMonitor, HudTelemetry, UpscaleConfig, VulkanBackendInfo, VulkanGsRenderer,
+    draw_hud_overlay, probe_vulkan,
 };
 use ps2_jit::BlockCache;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -89,6 +90,34 @@ pub enum EngineMode {
     NativeX86Jit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PacingMode {
+    /// Lock to PS2 hardware standard (59.94 Hz NTSC / 50.00 Hz PAL).
+    HardwareNative,
+    /// Force smooth 60.00 Hz (PAL60 / 60 FPS target).
+    Fixed60Hz,
+    /// Uncapped (run as fast as hardware allows).
+    Uncapped,
+}
+
+impl PacingMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::HardwareNative => "Sync: Native",
+            Self::Fixed60Hz => "Sync: 60Hz",
+            Self::Uncapped => "Sync: Max",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::HardwareNative => Self::Fixed60Hz,
+            Self::Fixed60Hz => Self::Uncapped,
+            Self::Uncapped => Self::HardwareNative,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EmuLaunchConfig {
     pub primary: Option<String>,
@@ -96,6 +125,10 @@ pub struct EmuLaunchConfig {
     pub load_state: Option<String>,
     pub fast_boot: bool,
     pub console_mode: bool,
+    pub show_perf_hud: bool,
+    pub gpu_pref: GpuPreference,
+    pub upscale_cfg: UpscaleConfig,
+    pub pacing_mode: PacingMode,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -116,6 +149,8 @@ pub enum EmuCommand {
     LoadFile(PathBuf),
     SetEngine(EngineMode),
     ToggleVulkan,
+    CycleGpu,
+    CyclePacing,
     CycleResolutionScale,
     ToggleFsr,
     ToggleAudio,
@@ -241,6 +276,8 @@ pub struct PublishedState {
     pub engine_mode: EngineMode,
     pub use_vulkan_submit: bool,
     pub vulkan_available: bool,
+    pub gpu_pref: GpuPreference,
+    pub pacing_mode: PacingMode,
     pub upscale_cfg: UpscaleConfig,
     pub audio_muted: bool,
     pub audio_backend: &'static str,
@@ -319,13 +356,276 @@ impl Drop for EmuHandle {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct VkStatsSnapshot {
+    device_kind: String,
+    device_name: String,
+    vram_total_mib: u64,
+    native_bgra: bool,
+    dmabuf_capable: bool,
+    last_submit_us: u64,
+    cached_textures: u32,
+    frame_unique_textures: u32,
+    texture_uploads: u64,
+    gpu_triangles_drawn: u64,
+}
+
+impl VkStatsSnapshot {
+    fn from_vk(vk: &VulkanGsRenderer) -> Self {
+        Self {
+            device_kind: vk.stats.device_kind.clone(),
+            device_name: vk.stats.device_name.clone(),
+            vram_total_mib: vk.stats.vram_total_mib,
+            native_bgra: vk.stats.native_bgra,
+            dmabuf_capable: vk.stats.dmabuf_capable,
+            last_submit_us: vk.stats.last_submit_us,
+            cached_textures: vk.stats.cached_textures,
+            frame_unique_textures: vk.stats.frame_unique_textures,
+            texture_uploads: vk.stats.texture_uploads,
+            gpu_triangles_drawn: vk.stats.gpu_triangles_drawn,
+        }
+    }
+}
+
+struct MtgsHudInput {
+    fps: f32,
+    cpu_ms: f32,
+    internal_scale: u32,
+    internal_w: u32,
+    internal_h: u32,
+    fsr_enabled: bool,
+    audio_status: String,
+    frametime_history_ms: Vec<f32>,
+}
+
+enum MtgsVkJob {
+    Render {
+        pkt: Box<GsState>,
+        hud: Option<MtgsHudInput>,
+    },
+    SetUpscale(UpscaleConfig),
+    SwitchGpu {
+        pref: GpuPreference,
+        fb_w: u32,
+        fb_h: u32,
+        upscale: UpscaleConfig,
+    },
+    Shutdown,
+}
+
+struct MtgsVkDone {
+    pkt: Option<Box<GsState>>,
+    image: Option<Arc<RenderImage>>,
+    new_hashes: Vec<u64>,
+    stats: Option<VkStatsSnapshot>,
+    gfx_ms: f32,
+    tris: u32,
+    status_note: Option<String>,
+}
+
+struct MtgsVkWorker {
+    job_tx: mpsc::SyncSender<MtgsVkJob>,
+    done_rx: mpsc::Receiver<MtgsVkDone>,
+    handle: Option<JoinHandle<()>>,
+    free_pkt: Option<Box<GsState>>,
+    spare_pkt: Option<Box<GsState>>,
+    inflight: usize,
+}
+
+impl MtgsVkWorker {
+    fn spawn(vk: VulkanGsRenderer) -> (Self, VkStatsSnapshot) {
+        let initial_stats = VkStatsSnapshot::from_vk(&vk);
+        let (job_tx, job_rx) = mpsc::sync_channel::<MtgsVkJob>(2);
+        let (done_tx, done_rx) = mpsc::channel::<MtgsVkDone>();
+        let handle = thread::Builder::new()
+            .name("ps2-mtgs-vk".to_string())
+            .spawn(move || {
+                let mut host_mon = HostResourceMonitor::new();
+                let mut bgra_buf = Vec::new();
+                let mut vk_opt = Some(vk);
+                while let Ok(job) = job_rx.recv() {
+                    match job {
+                        MtgsVkJob::Render { pkt, hud } => {
+                            let t_g = Instant::now();
+                            let mut image = None;
+                            let mut new_hashes = Vec::new();
+                            let mut tris = 0u32;
+                            let mut stats = None;
+                            if let Some(vk_ref) = vk_opt.as_mut()
+                                && !pkt.presentable_draw_calls().is_empty()
+                                && let Ok(t) = vk_ref.render_scene(&pkt, Some(&mut bgra_buf))
+                            {
+                                let out_w = vk_ref.output_width();
+                                let out_h = vk_ref.output_height();
+                                tris = t;
+                                let _ = vk_ref.collect_resident_hashes(&mut new_hashes);
+                                if bgra_buf.len() == (out_w as usize) * (out_h as usize) * 4 {
+                                    if let Some(h) = hud {
+                                        let is_nv = vk_ref.stats.vendor_id == 0x10DE;
+                                        host_mon.sample_if_due(is_nv, false);
+                                        let frame_ms = if h.fps > 0.1 {
+                                            1000.0 / h.fps
+                                        } else {
+                                            h.cpu_ms.max(0.1)
+                                        };
+                                        let hud_data = HudTelemetry {
+                                            gpu_kind: vk_ref.stats.device_kind.clone(),
+                                            gpu_name: vk_ref.stats.device_name.clone(),
+                                            vram_used_mib: host_mon.gpu_vram_used_mib.unwrap_or(
+                                                vk_ref.stats.vram_bytes_allocated / (1024 * 1024),
+                                            ),
+                                            vram_total_mib: vk_ref.stats.vram_total_mib,
+                                            gpu_util_pct: host_mon.gpu_util_pct,
+                                            gpu_clock_mhz: host_mon.gpu_clock_mhz,
+                                            gpu_temp_c: host_mon.gpu_temp_c,
+                                            fps: h.fps,
+                                            frame_ms,
+                                            cpu_ms: h.cpu_ms,
+                                            gpu_hw_ms: (vk_ref.stats.last_gpu_us as f32) / 1000.0,
+                                            vk_prep_ms: (vk_ref.stats.last_prep_us as f32) / 1000.0,
+                                            cpu_util_pct: host_mon.cpu_util_pct,
+                                            ram_rss_mib: host_mon.ram_rss_mib,
+                                            internal_scale: h.internal_scale,
+                                            internal_w: h.internal_w,
+                                            internal_h: h.internal_h,
+                                            output_w: out_w,
+                                            output_h: out_h,
+                                            fsr_enabled: h.fsr_enabled,
+                                            triangles: tris,
+                                            audio_status: h.audio_status,
+                                            frametime_history_ms: h.frametime_history_ms,
+                                        };
+                                        draw_hud_overlay(
+                                            &mut bgra_buf,
+                                            out_w,
+                                            out_h,
+                                            true,
+                                            &hud_data,
+                                        );
+                                    }
+                                    let frame_bytes = std::mem::take(&mut bgra_buf);
+                                    if let Some(img_buf) =
+                                        RgbaImage::from_raw(out_w, out_h, frame_bytes)
+                                    {
+                                        image =
+                                            Some(Arc::new(RenderImage::new(SmallVec::from_buf([
+                                                Frame::new(img_buf),
+                                            ]))));
+                                    }
+                                }
+                                stats = Some(VkStatsSnapshot::from_vk(vk_ref));
+                            }
+                            let gfx_ms = t_g.elapsed().as_secs_f32() * 1000.0;
+                            let _ = done_tx.send(MtgsVkDone {
+                                pkt: Some(pkt),
+                                image,
+                                new_hashes,
+                                stats,
+                                gfx_ms,
+                                tris,
+                                status_note: None,
+                            });
+                        }
+                        MtgsVkJob::SetUpscale(cfg) => {
+                            if let Some(vk_ref) = vk_opt.as_mut() {
+                                vk_ref.set_upscale_config(cfg);
+                            }
+                        }
+                        MtgsVkJob::SwitchGpu {
+                            pref,
+                            fb_w,
+                            fb_h,
+                            upscale,
+                        } => {
+                            // Drop old Vulkan device before creating the new one.
+                            vk_opt = None;
+                            match VulkanGsRenderer::new_with_gpu(
+                                fb_w.max(1),
+                                fb_h.max(1),
+                                ColorTargetFormat::Bgra8888,
+                                pref,
+                            ) {
+                                Ok(mut new_vk) => {
+                                    new_vk.set_upscale_config(upscale);
+                                    let snap = VkStatsSnapshot::from_vk(&new_vk);
+                                    let note = format!(
+                                        "Vulkan GPU switched -> [{}] {} ({} MiB VRAM)",
+                                        snap.device_kind, snap.device_name, snap.vram_total_mib
+                                    );
+                                    vk_opt = Some(new_vk);
+                                    let _ = done_tx.send(MtgsVkDone {
+                                        pkt: None,
+                                        image: None,
+                                        new_hashes: Vec::new(),
+                                        stats: Some(snap),
+                                        gfx_ms: 0.0,
+                                        tris: 0,
+                                        status_note: Some(note),
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = done_tx.send(MtgsVkDone {
+                                        pkt: None,
+                                        image: None,
+                                        new_hashes: Vec::new(),
+                                        stats: None,
+                                        gfx_ms: 0.0,
+                                        tris: 0,
+                                        status_note: Some(format!("GPU switch failed: {err}")),
+                                    });
+                                }
+                            }
+                        }
+                        MtgsVkJob::Shutdown => break,
+                    }
+                }
+            })
+            .expect("failed to spawn ps2-mtgs-vk worker thread");
+        (
+            Self {
+                job_tx,
+                done_rx,
+                handle: Some(handle),
+                free_pkt: Some(Box::new(GsState::new())),
+                spare_pkt: Some(Box::new(GsState::new())),
+                inflight: 0,
+            },
+            initial_stats,
+        )
+    }
+
+    fn return_pkt(&mut self, pkt: Box<GsState>) {
+        if self.free_pkt.is_none() {
+            self.free_pkt = Some(pkt);
+        } else {
+            self.spare_pkt = Some(pkt);
+        }
+    }
+
+    fn take_pkt(&mut self) -> Option<Box<GsState>> {
+        self.free_pkt.take().or_else(|| self.spare_pkt.take())
+    }
+}
+
+impl Drop for MtgsVkWorker {
+    fn drop(&mut self) {
+        let _ = self.job_tx.send(MtgsVkJob::Shutdown);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 struct EmuWorker {
     machine: Ps2Machine,
     jit_cache: BlockCache,
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     native_jit: Option<NativeJit>,
-    vulkan_renderer: Option<VulkanGsRenderer>,
+    mtgs_vk: Option<MtgsVkWorker>,
+    vk_stats: Option<VkStatsSnapshot>,
     vulkan_info: VulkanBackendInfo,
+    gpu_pref: GpuPreference,
+    pacing_mode: PacingMode,
     audio_out: HostAudioOut,
     audio_scratch: Vec<(i16, i16)>,
 
@@ -354,6 +654,7 @@ struct EmuWorker {
     last_frame_done: Instant,
     last_cpu_ms: f32,
     last_gfx_ms: f32,
+    last_rendered_capture_gen: u64,
     prev_tex_uploads: u64,
     hud_tot_ring: [f32; HUD_HISTORY_LEN],
     hud_cpu_ring: [f32; HUD_HISTORY_LEN],
@@ -363,6 +664,8 @@ struct EmuWorker {
     hud_tex_window_start: Instant,
     hud_tex_window_base: u64,
     hud_tex_per_sec: u64,
+    host_mon: HostResourceMonitor,
+    last_frame_tris: u32,
 }
 
 impl EmuWorker {
@@ -438,11 +741,26 @@ impl EmuWorker {
             .unwrap_or(machine.ee.pc & !3);
 
         let prev_gpr = machine.ee.gpr;
-        let vulkan_renderer =
-            VulkanGsRenderer::new_bgra(machine.gs.fb_width, machine.gs.fb_height).ok();
-        let use_vulkan_submit = vulkan_renderer.is_some();
+        let mut vulkan_renderer = VulkanGsRenderer::new_with_gpu(
+            machine.gs.fb_width,
+            machine.gs.fb_height,
+            ColorTargetFormat::Bgra8888,
+            config.gpu_pref.clone(),
+        )
+        .ok();
+        if let Some(vk) = &mut vulkan_renderer {
+            vk.set_upscale_config(config.upscale_cfg);
+        }
+        let (mtgs_vk, vk_stats) = match vulkan_renderer {
+            Some(vk) => {
+                let (w, snap) = MtgsVkWorker::spawn(vk);
+                (Some(w), Some(snap))
+            }
+            None => (None, None),
+        };
+        let use_vulkan_submit = mtgs_vk.is_some();
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-        let native_jit = NativeJit::new(16 * 1024 * 1024).ok();
+        let native_jit = NativeJit::new(32 * 1024 * 1024).ok();
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         if native_jit.is_some()
             && let Ok(vu1_jit) = ps2_jit::Vu1NativeJit::new(4 * 1024 * 1024)
@@ -465,14 +783,17 @@ impl EmuWorker {
             jit_cache: BlockCache::new(),
             #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
             native_jit,
-            vulkan_renderer,
+            mtgs_vk,
+            vk_stats,
             vulkan_info,
+            gpu_pref: config.gpu_pref,
+            pacing_mode: config.pacing_mode,
             audio_out: HostAudioOut::new(),
             audio_scratch: Vec::with_capacity(1024),
             running: true,
             engine_mode: initial_engine,
             use_vulkan_submit,
-            upscale_cfg: UpscaleConfig::default(),
+            upscale_cfg: config.upscale_cfg,
             status_note,
             report,
             report_gen: 1,
@@ -482,7 +803,7 @@ impl EmuWorker {
             frame_image: None,
             inspect_req: InspectRequest {
                 console_mode: config.console_mode,
-                show_perf_hud: false,
+                show_perf_hud: config.show_perf_hud,
                 active_tab: ReTab::Disasm,
                 mem_region: MemViewRegion::EeCode,
                 disasm_base: initial_addr,
@@ -500,6 +821,7 @@ impl EmuWorker {
             last_frame_done: now,
             last_cpu_ms: 0.0,
             last_gfx_ms: 0.0,
+            last_rendered_capture_gen: u64::MAX,
             prev_tex_uploads: 0,
             hud_tot_ring: [0.0; HUD_HISTORY_LEN],
             hud_cpu_ring: [0.0; HUD_HISTORY_LEN],
@@ -509,6 +831,8 @@ impl EmuWorker {
             hud_tex_window_start: now,
             hud_tex_window_base: 0,
             hud_tex_per_sec: 0,
+            host_mon: HostResourceMonitor::new(),
+            last_frame_tris: 0,
         };
         worker.refresh_framebuffer_image();
         worker
@@ -572,7 +896,7 @@ impl EmuWorker {
                 self.emu_ms_avg = self.emu_ms_avg * 0.9 + emu_ms * 0.1;
             }
 
-            // Automatically lock frame pacing to PS2 hardware refresh (59.94 Hz NTSC / 50.00 Hz PAL).
+            // Pace presentation according to selected pacing mode (Native 59.94/50 Hz, 60 Hz, or Uncapped).
             let current_video_std = self.machine.video_standard();
             if current_video_std != active_video_std {
                 active_video_std = current_video_std;
@@ -580,62 +904,70 @@ impl EmuWorker {
                 paced_frames = 0;
             }
 
-            // Pace presentation to exact zero-drift console cadence (16.683 ms NTSC / 20.000 ms PAL).
-            // Presenting AT the deadline absorbs per-frame CPU/GPU variance so GPUI + Wayland VSync
-            // receive frames at a metronomic cadence without catch-up bursts after JIT spikes.
-            paced_frames += 1;
-            let target_ns = active_video_std.elapsed_ns_for_frames(paced_frames);
-            let next_deadline = pacing_origin + Duration::from_nanos(target_ns);
-            let mut now = Instant::now();
-
-            if next_deadline > now {
-                while let Some(rem) = next_deadline.checked_duration_since(now) {
-                    if rem <= PACE_SPIN_WINDOW {
-                        break;
+            if self.pacing_mode != PacingMode::Uncapped {
+                paced_frames += 1;
+                let target_ns = match self.pacing_mode {
+                    PacingMode::HardwareNative => {
+                        active_video_std.elapsed_ns_for_frames(paced_frames)
                     }
-                    match cmd_rx.recv_timeout(rem - PACE_SPIN_WINDOW) {
-                        Ok(EmuCommand::Shutdown) => return,
-                        Ok(cmd) => {
+                    PacingMode::Fixed60Hz => (paced_frames * 1_000_000_000) / 60,
+                    PacingMode::Uncapped => 0,
+                };
+                let next_deadline = pacing_origin + Duration::from_nanos(target_ns);
+                let mut now = Instant::now();
+
+                if next_deadline > now {
+                    while let Some(rem) = next_deadline.checked_duration_since(now) {
+                        if rem <= PACE_SPIN_WINDOW {
+                            break;
+                        }
+                        match cmd_rx.recv_timeout(rem - PACE_SPIN_WINDOW) {
+                            Ok(EmuCommand::Shutdown) => return,
+                            Ok(cmd) => {
+                                self.handle_command(cmd);
+                                if !self.running {
+                                    self.publish(&shared, &notify_tx);
+                                    break;
+                                }
+                            }
+                            Err(RecvTimeoutError::Timeout) => break,
+                            Err(RecvTimeoutError::Disconnected) => return,
+                        }
+                        now = Instant::now();
+                    }
+
+                    if !self.running {
+                        continue;
+                    }
+
+                    while Instant::now() < next_deadline {
+                        while let Ok(cmd) = cmd_rx.try_recv() {
+                            if matches!(cmd, EmuCommand::Shutdown) {
+                                return;
+                            }
                             self.handle_command(cmd);
                             if !self.running {
                                 self.publish(&shared, &notify_tx);
                                 break;
                             }
                         }
-                        Err(RecvTimeoutError::Timeout) => break,
-                        Err(RecvTimeoutError::Disconnected) => return,
-                    }
-                    now = Instant::now();
-                }
-
-                if !self.running {
-                    continue;
-                }
-
-                while Instant::now() < next_deadline {
-                    while let Ok(cmd) = cmd_rx.try_recv() {
-                        if matches!(cmd, EmuCommand::Shutdown) {
-                            return;
-                        }
-                        self.handle_command(cmd);
                         if !self.running {
-                            self.publish(&shared, &notify_tx);
                             break;
                         }
+                        thread::yield_now();
                     }
                     if !self.running {
-                        break;
+                        continue;
                     }
-                    thread::yield_now();
+                } else if now.duration_since(next_deadline) > PACE_RESYNC_THRESHOLD {
+                    // Clean resync after JIT compile stall or file load instead of bursting catch-up frames.
+                    pacing_origin = now;
+                    paced_frames = 0;
                 }
-                if !self.running {
-                    continue;
-                }
-            } else if now.duration_since(next_deadline) > PACE_RESYNC_THRESHOLD {
-                // Clean resync after JIT compile stall or file load instead of bursting catch-up frames.
-                pacing_origin = now;
-                paced_frames = 0;
             }
+
+            // Reap any newly completed MTGS Vulkan frame before publishing so UI gets fresh pixels.
+            self.reap_mtgs_done(false);
 
             let frame_done = Instant::now();
             let dt_ms = frame_done
@@ -655,9 +987,9 @@ impl EmuWorker {
             }
             if frame_done.duration_since(self.hud_tex_window_start) >= Duration::from_secs(1) {
                 let total = self
-                    .vulkan_renderer
+                    .vk_stats
                     .as_ref()
-                    .map(|v| v.stats.texture_uploads)
+                    .map(|v| v.texture_uploads)
                     .unwrap_or(0);
                 self.hud_tex_per_sec = total.saturating_sub(self.hud_tex_window_base);
                 self.hud_tex_window_base = total;
@@ -701,15 +1033,9 @@ impl EmuWorker {
         let p50_d = dts[n / 2];
         let p95_d = dts[(n * 95) / 100];
         let (vk_us, tex_up_total, dev) = self
-            .vulkan_renderer
+            .vk_stats
             .as_ref()
-            .map(|v| {
-                (
-                    v.stats.last_submit_us,
-                    v.stats.texture_uploads,
-                    v.stats.device_name.as_str(),
-                )
-            })
+            .map(|v| (v.last_submit_us, v.texture_uploads, v.device_name.as_str()))
             .unwrap_or((0, 0, "SW"));
         let tex_up_delta = tex_up_total.saturating_sub(self.prev_tex_uploads);
         self.prev_tex_uploads = tex_up_total;
@@ -779,12 +1105,50 @@ impl EmuWorker {
             }
             EmuCommand::SetEngine(mode) => self.engine_mode = mode,
             EmuCommand::ToggleVulkan => {
-                if self.vulkan_renderer.is_some() {
+                if self.mtgs_vk.is_some() {
                     self.use_vulkan_submit = !self.use_vulkan_submit;
                 }
             }
+            EmuCommand::CycleGpu => {
+                let next_pref = match self.gpu_pref {
+                    GpuPreference::Auto => GpuPreference::Integrated,
+                    GpuPreference::Integrated => GpuPreference::Discrete,
+                    _ => GpuPreference::Auto,
+                };
+                self.gpu_pref = next_pref.clone();
+                while self.mtgs_vk.as_ref().is_some_and(|m| m.inflight > 0) {
+                    self.reap_mtgs_done(true);
+                }
+                let sent = if let Some(mtgs) = &mut self.mtgs_vk {
+                    let ok = mtgs
+                        .job_tx
+                        .send(MtgsVkJob::SwitchGpu {
+                            pref: next_pref,
+                            fb_w: self.machine.gs.fb_width,
+                            fb_h: self.machine.gs.fb_height,
+                            upscale: self.upscale_cfg,
+                        })
+                        .is_ok();
+                    if ok {
+                        mtgs.inflight += 1;
+                    }
+                    ok
+                } else {
+                    false
+                };
+                if sent {
+                    self.reap_mtgs_done(true);
+                    self.machine.gs.clear_gpu_tex_hashes();
+                    self.last_rendered_capture_gen = u64::MAX;
+                    self.refresh_framebuffer_image();
+                }
+            }
+            EmuCommand::CyclePacing => {
+                self.pacing_mode = self.pacing_mode.next();
+                self.status_note = format!("Frame Pacing: {}", self.pacing_mode.label());
+            }
             EmuCommand::CycleResolutionScale => {
-                // Cycle: 1x Native -> 2x -> 3x -> 1080p (2x internal -> 1920x1080) -> 1x
+                // Cycle: 1x Native -> 2x -> 3x -> 1080p (1x+FSR iGPU) -> 1080p (2x dGPU) -> 1x
                 let next = match (
                     self.upscale_cfg.internal_scale,
                     self.upscale_cfg.output_resolution,
@@ -800,6 +1164,12 @@ impl EmuWorker {
                         ..self.upscale_cfg
                     },
                     (3, None) => UpscaleConfig {
+                        internal_scale: 1,
+                        output_resolution: Some((1920, 1080)),
+                        fsr_enabled: true,
+                        ..self.upscale_cfg
+                    },
+                    (1, Some((1920, 1080))) => UpscaleConfig {
                         internal_scale: 2,
                         output_resolution: Some((1920, 1080)),
                         ..self.upscale_cfg
@@ -811,9 +1181,10 @@ impl EmuWorker {
                     },
                 };
                 self.upscale_cfg = next;
-                if let Some(vk) = &mut self.vulkan_renderer {
-                    vk.set_upscale_config(next);
+                if let Some(mtgs) = &self.mtgs_vk {
+                    let _ = mtgs.job_tx.send(MtgsVkJob::SetUpscale(next));
                 }
+                self.last_rendered_capture_gen = u64::MAX;
                 self.status_note = if let Some((ow, oh)) = next.output_resolution {
                     format!("Resolution: {ow}x{oh} ({}x internal)", next.internal_scale)
                 } else {
@@ -823,9 +1194,10 @@ impl EmuWorker {
             }
             EmuCommand::ToggleFsr => {
                 self.upscale_cfg.fsr_enabled = !self.upscale_cfg.fsr_enabled;
-                if let Some(vk) = &mut self.vulkan_renderer {
-                    vk.set_upscale_config(self.upscale_cfg);
+                if let Some(mtgs) = &self.mtgs_vk {
+                    let _ = mtgs.job_tx.send(MtgsVkJob::SetUpscale(self.upscale_cfg));
                 }
+                self.last_rendered_capture_gen = u64::MAX;
                 self.status_note = if self.upscale_cfg.fsr_enabled {
                     format!(
                         "AMD FSR 1.0 (EASU + RCAS) ON · sharpness {:.0}%",
@@ -975,43 +1347,189 @@ impl EmuWorker {
         }
     }
 
-    fn refresh_framebuffer_image(&mut self) {
-        let mut out_w = self.machine.gs.fb_width.max(1);
-        let mut out_h = self.machine.gs.fb_height.max(1);
-        let mut bgra_buf = Vec::new();
+    fn reap_mtgs_done(&mut self, block_for_one: bool) {
+        let mut waited = false;
+        loop {
+            let msg = {
+                let Some(mtgs) = self.mtgs_vk.as_mut() else {
+                    return;
+                };
+                if mtgs.inflight == 0 {
+                    return;
+                }
+                if block_for_one && !waited {
+                    waited = true;
+                    mtgs.done_rx.recv().ok()
+                } else {
+                    mtgs.done_rx.try_recv().ok()
+                }
+            };
+            let Some(done) = msg else {
+                return;
+            };
+            if let Some(mtgs) = self.mtgs_vk.as_mut() {
+                mtgs.inflight = mtgs.inflight.saturating_sub(1);
+                if let Some(pkt) = done.pkt {
+                    mtgs.return_pkt(pkt);
+                }
+            }
+            if !done.new_hashes.is_empty() {
+                self.machine.gs.clear_gpu_tex_hashes();
+                for h in done.new_hashes {
+                    self.machine.gs.register_gpu_tex_hash(h);
+                }
+            }
+            if let Some(stats) = done.stats {
+                self.vk_stats = Some(stats);
+            }
+            if done.gfx_ms > 0.0 {
+                self.last_gfx_ms = done.gfx_ms;
+            }
+            if done.tris > 0 {
+                self.last_frame_tris = done.tris;
+            }
+            if let Some(img) = done.image {
+                self.frame_image = Some(img);
+            }
+            if let Some(note) = done.status_note {
+                self.status_note = note;
+            }
+        }
+    }
 
+    fn build_mtgs_hud_input(&self) -> Option<MtgsHudInput> {
+        if !self.inspect_req.show_perf_hud {
+            return None;
+        }
+        let audio_status = if self.audio_out.muted {
+            "SPU2 MUTED".to_string()
+        } else if self.audio_out.frames_dropped > 0 {
+            format!("SPU2 48kHz drop={}", self.audio_out.frames_dropped)
+        } else {
+            "SPU2 48kHz OK".to_string()
+        };
+        let n = self.hud_count.min(60);
+        let mut hist = Vec::with_capacity(n);
+        let start = if self.hud_count >= n {
+            (self.hud_cursor + HUD_HISTORY_LEN - n) % HUD_HISTORY_LEN
+        } else {
+            0
+        };
+        for i in 0..n {
+            hist.push(self.hud_tot_ring[(start + i) % HUD_HISTORY_LEN].clamp(0.1, 100.0));
+        }
+        Some(MtgsHudInput {
+            fps: self.measured_fps,
+            cpu_ms: self.last_cpu_ms,
+            internal_scale: self.upscale_cfg.internal_scale,
+            internal_w: self.machine.gs.fb_width.max(1) * self.upscale_cfg.internal_scale,
+            internal_h: self.machine.gs.fb_height.max(1) * self.upscale_cfg.internal_scale,
+            fsr_enabled: self.upscale_cfg.fsr_enabled,
+            audio_status,
+            frametime_history_ms: hist,
+        })
+    }
+
+    fn submit_frame_mtgs(&mut self, synchronous: bool) {
+        self.reap_mtgs_done(false);
         let prefer_sw_blit = self.machine.gs.presentable_fb_blits() > 0
             && self.machine.gs.presentable_draw_calls().len() <= 2;
-        let used_gpu_raster = self.use_vulkan_submit
+        let cur_cap_gen = self.machine.gs.frame_capture_gen();
+
+        if self.use_vulkan_submit
             && !prefer_sw_blit
-            && self.vulkan_renderer.as_mut().is_some_and(|vk| {
-                if self.machine.gs.presentable_draw_calls().is_empty() {
-                    return false;
-                }
-                if vk.render_scene(&self.machine.gs, Some(&mut bgra_buf)).is_ok() {
-                    out_w = vk.output_width();
-                    out_h = vk.output_height();
-                    bgra_buf.len() == (out_w as usize) * (out_h as usize) * 4
-                } else {
-                    false
-                }
-            });
-
-        if used_gpu_raster {
-            if let Some(vk) = &mut self.vulkan_renderer {
-                vk.sync_resident_hashes(&mut self.machine.gs);
+            && self.mtgs_vk.is_some()
+            && !self.machine.gs.presentable_draw_calls().is_empty()
+        {
+            if self.frame_image.is_some()
+                && cur_cap_gen != 0
+                && cur_cap_gen == self.last_rendered_capture_gen
+            {
+                // Duplicate VBlank on a 25/30 FPS title: reuse last rendered GPU frame at 0.00 ms!
+                return;
             }
-            self.machine.gs.mark_frame_presented();
-        } else {
-            out_w = self.machine.gs.fb_width.max(1);
-            out_h = self.machine.gs.fb_height.max(1);
-            self.machine.gs.scanout_bgra(&mut bgra_buf);
+            // Ensure a free recycled shadow GsState slot (back-pressure at 1 frame in flight).
+            if self
+                .mtgs_vk
+                .as_ref()
+                .is_some_and(|m| m.free_pkt.is_none() && m.spare_pkt.is_none())
+            {
+                self.reap_mtgs_done(true);
+            }
+            let pkt_opt = self.mtgs_vk.as_mut().and_then(MtgsVkWorker::take_pkt);
+            if let Some(mut pkt) = pkt_opt {
+                self.machine.gs.take_completed_frame_into(&mut pkt);
+                self.machine.gs.mark_frame_presented();
+                self.last_rendered_capture_gen = cur_cap_gen;
+                let hud = self.build_mtgs_hud_input();
+                if let Some(mtgs) = self.mtgs_vk.as_mut()
+                    && mtgs.job_tx.send(MtgsVkJob::Render { pkt, hud }).is_ok()
+                {
+                    mtgs.inflight += 1;
+                }
+                if synchronous {
+                    while self.mtgs_vk.as_ref().is_some_and(|m| m.inflight > 0) {
+                        self.reap_mtgs_done(true);
+                    }
+                }
+                return;
+            }
         }
 
-        if let Some(img_buf) = RgbaImage::from_raw(out_w, out_h, bgra_buf) {
-            let render_img = Arc::new(RenderImage::new(SmallVec::from_buf([Frame::new(img_buf)])));
-            self.frame_image = Some(render_img);
+        // Software SIMD scanout fallback (or 2D framebuffer blit scenes).
+        self.last_rendered_capture_gen = u64::MAX;
+        let out_w = self.machine.gs.fb_width.max(1);
+        let out_h = self.machine.gs.fb_height.max(1);
+        let mut bgra_buf = Vec::new();
+        self.machine.gs.scanout_bgra(&mut bgra_buf);
+        if self.inspect_req.show_perf_hud && !bgra_buf.is_empty() {
+            self.host_mon.sample_if_due(false, false);
+            let frame_ms = (self.last_cpu_ms + self.last_gfx_ms).max(0.1);
+            self.host_mon.push_frametime_ms(frame_ms);
+            let hud_data = HudTelemetry {
+                gpu_kind: "SW".to_string(),
+                gpu_name: "GS Software SIMD".to_string(),
+                vram_used_mib: 0,
+                vram_total_mib: 0,
+                gpu_util_pct: None,
+                gpu_clock_mhz: None,
+                gpu_temp_c: self.host_mon.gpu_temp_c,
+                fps: self.measured_fps,
+                frame_ms: if self.measured_fps > 0.1 {
+                    1000.0 / self.measured_fps
+                } else {
+                    frame_ms
+                },
+                cpu_ms: self.last_cpu_ms,
+                gpu_hw_ms: 0.0,
+                vk_prep_ms: 0.0,
+                cpu_util_pct: self.host_mon.cpu_util_pct,
+                ram_rss_mib: self.host_mon.ram_rss_mib,
+                internal_scale: 1,
+                internal_w: out_w,
+                internal_h: out_h,
+                output_w: out_w,
+                output_h: out_h,
+                fsr_enabled: false,
+                triangles: 0,
+                audio_status: if self.audio_out.muted {
+                    "SPU2 MUTED".to_string()
+                } else {
+                    "SPU2 48kHz OK".to_string()
+                },
+                frametime_history_ms: self.host_mon.history(),
+            };
+            draw_hud_overlay(&mut bgra_buf, out_w, out_h, true, &hud_data);
         }
+        if let Some(img_buf) = RgbaImage::from_raw(out_w, out_h, bgra_buf) {
+            self.frame_image = Some(Arc::new(RenderImage::new(SmallVec::from_buf([
+                Frame::new(img_buf),
+            ]))));
+        }
+    }
+
+    fn refresh_framebuffer_image(&mut self) {
+        self.submit_frame_mtgs(true);
     }
 
     fn tick_frame(&mut self) {
@@ -1020,7 +1538,7 @@ impl EmuWorker {
         let prefer_sw_blit = self.machine.gs.presentable_fb_blits() > 0
             && self.machine.gs.presentable_draw_calls().len() <= 2;
         self.machine.gs.skip_main_fb_sw_raster =
-            self.use_vulkan_submit && self.vulkan_renderer.is_some() && !prefer_sw_blit;
+            self.use_vulkan_submit && self.mtgs_vk.is_some() && !prefer_sw_blit;
         self.machine.spu2.audio_stream_enabled = !self.audio_out.muted;
         match self.engine_mode {
             EngineMode::Interpreter => {
@@ -1051,17 +1569,7 @@ impl EmuWorker {
                             && !self.machine.ee.halted
                             && self.machine.gs.stats.frames_presented == start_frame
                         {
-                            let to_ev = self
-                                .machine
-                                .scheduler
-                                .next_event_cycle()
-                                .saturating_sub(self.machine.scheduler.cycle());
-                            let slice = if to_ev <= 8_192 {
-                                to_ev.clamp(256, 8_192) as u32
-                            } else {
-                                65_536
-                            };
-                            let step = native.execute_budget(&mut self.machine, slice) as u64;
+                            let step = native.execute_budget(&mut self.machine, 65_536) as u64;
                             if step == 0 {
                                 break;
                             }
@@ -1084,17 +1592,39 @@ impl EmuWorker {
             }
         }
         self.last_cpu_ms = t_cpu.elapsed().as_secs_f32() * 1000.0;
-        let t_gfx = Instant::now();
-        self.refresh_framebuffer_image();
-        self.last_gfx_ms = t_gfx.elapsed().as_secs_f32() * 1000.0;
+        // True 2-Core MTGS: dispatch completed frame asynchronously to Core 1 Vulkan worker!
+        self.submit_frame_mtgs(false);
         if !self.audio_out.muted {
             self.machine
                 .spu2
                 .drain_audio_stream(&mut self.audio_scratch);
             if !self.audio_scratch.is_empty() {
-                self.audio_out.push_stereo(&self.audio_scratch);
+                if self.pacing_mode == PacingMode::Fixed60Hz && self.audio_scratch.len() > 820 {
+                    // Resample PAL 960-sample/frame stream cleanly to 800 samples/frame (exact 48 kHz @ 60 Hz)
+                    // so PAL60 playback never overflows the PipeWire/ALSA 48 kHz sink.
+                    let src_len = self.audio_scratch.len();
+                    let dst_len = 800usize;
+                    let mut resampled = Vec::with_capacity(dst_len);
+                    for i in 0..dst_len {
+                        let pos = (i as f32) * ((src_len - 1) as f32) / ((dst_len - 1) as f32);
+                        let idx = (pos as usize).min(src_len - 1);
+                        let next = (idx + 1).min(src_len - 1);
+                        let frac = pos - (idx as f32);
+                        let (l0, r0) = self.audio_scratch[idx];
+                        let (l1, r1) = self.audio_scratch[next];
+                        let l = (l0 as f32 + (l1 as f32 - l0 as f32) * frac).round() as i16;
+                        let r = (r0 as f32 + (r1 as f32 - r0 as f32) * frac).round() as i16;
+                        resampled.push((l, r));
+                    }
+                    self.audio_out.push_stereo(&resampled);
+                } else {
+                    self.audio_out.push_stereo(&self.audio_scratch);
+                }
             } else if self.machine.spu2.active_voice_count() > 0 {
-                let fallback_samples = self.machine.video_standard().audio_samples_per_frame();
+                let fallback_samples = match self.pacing_mode {
+                    PacingMode::Fixed60Hz => 800,
+                    _ => self.machine.video_standard().audio_samples_per_frame(),
+                };
                 let pcm = self.machine.spu2.mix_samples(fallback_samples);
                 self.audio_out.push_stereo(pcm);
             }
@@ -1110,17 +1640,17 @@ impl EmuWorker {
 
     fn primary_gpu_label(&self) -> String {
         if self.use_vulkan_submit
-            && let Some(vk) = &self.vulkan_renderer
+            && let Some(vk) = &self.vk_stats
         {
-            let mode = match (vk.stats.native_bgra, vk.stats.dmabuf_capable) {
-                (true, true) => "Vulkan BGRA · DMA-BUF",
-                (true, false) => "Vulkan BGRA",
-                (false, true) => "Vulkan · DMA-BUF",
-                (false, false) => "Vulkan (ash)",
+            let mode = match (vk.native_bgra, vk.dmabuf_capable) {
+                (true, true) => "MTGS Vulkan BGRA · DMA-BUF",
+                (true, false) => "MTGS Vulkan BGRA",
+                (false, true) => "MTGS Vulkan · DMA-BUF",
+                (false, false) => "MTGS Vulkan (ash)",
             };
             format!(
-                "{mode} · {} ({} us · {} tex)",
-                vk.stats.device_name, vk.stats.last_submit_us, vk.stats.cached_textures
+                "{mode} · [{}] {} ({} us · {} tex)",
+                vk.device_kind, vk.device_name, vk.last_submit_us, vk.cached_textures
             )
         } else if let Some(dev) = self.vulkan_info.devices.first() {
             format!("SW SIMD · GPU: {}", dev.name)
@@ -1133,14 +1663,14 @@ impl EmuWorker {
         let gs = &self.machine.gs;
         let ee = &self.machine.ee;
         let (uniq_tex, cached_tex, sub_us, gpu_triangles) = self
-            .vulkan_renderer
+            .vk_stats
             .as_ref()
             .map(|v| {
                 (
-                    v.stats.frame_unique_textures,
-                    v.stats.cached_textures,
-                    v.stats.last_submit_us,
-                    v.stats.gpu_triangles_drawn,
+                    v.frame_unique_textures,
+                    v.cached_textures,
+                    v.last_submit_us,
+                    v.gpu_triangles_drawn,
                 )
             })
             .unwrap_or((0, 0, 0, 0));
@@ -1218,7 +1748,9 @@ impl EmuWorker {
             running: self.running,
             engine_mode: self.engine_mode,
             use_vulkan_submit: self.use_vulkan_submit,
-            vulkan_available: self.vulkan_renderer.is_some(),
+            vulkan_available: self.mtgs_vk.is_some(),
+            gpu_pref: self.gpu_pref.clone(),
+            pacing_mode: self.pacing_mode,
             upscale_cfg: self.upscale_cfg,
             audio_muted: self.audio_out.muted,
             audio_backend: self.audio_out.backend_name,

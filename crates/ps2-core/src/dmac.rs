@@ -965,8 +965,7 @@ impl Dmac {
                 let ram = mem.ram();
                 if resolved.region == MemRegion::MainRam && paddr + byte_len <= ram.len() {
                     let slice = &ram[paddr..paddr + byte_len];
-                    let (consumed_bytes, hit_unmask) =
-                        vif1.push_bytes_slice(slice, vu1, Some(gs));
+                    let (consumed_bytes, hit_unmask) = vif1.push_bytes_slice(slice, vu1, Some(gs));
                     let full_qw = (consumed_bytes >> 4) as u32;
                     let rem_bytes = consumed_bytes & 15;
                     let qwords_advanced = full_qw + u32::from(rem_bytes != 0);
@@ -980,9 +979,8 @@ impl Dmac {
                         let qw_base = (full_qw as usize) * 16;
                         let qw_slice = &slice[qw_base..qw_base + 16];
                         for w in 0..4 {
-                            self.vif1_word_buf[w] = u32::from_le_bytes(
-                                qw_slice[w * 4..w * 4 + 4].try_into().unwrap(),
-                            );
+                            self.vif1_word_buf[w] =
+                                u32::from_le_bytes(qw_slice[w * 4..w * 4 + 4].try_into().unwrap());
                         }
                         self.vif1_word_idx = (rem_bytes >> 2) as u8;
                         self.vif1_word_len = 4;

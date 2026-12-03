@@ -127,6 +127,7 @@ pub struct EeCpu {
     pub(crate) pending_exception_pc: Option<u32>,
     pub halted: bool,
     pub icache_invalidated: bool,
+    pub last_icache_pc: u32,
     pub last_syscall: Option<SyscallEvent>,
     pub kernel: EeKernel,
 }
@@ -158,6 +159,7 @@ impl EeCpu {
             pending_exception_pc: None,
             halted: false,
             icache_invalidated: false,
+            last_icache_pc: 0,
             last_syscall: None,
             kernel: EeKernel::new(),
         };
@@ -832,9 +834,11 @@ impl EeCpu {
             }
             // CACHE / PREF (no-op in architectural model)
             0x2F => {
-                // CACHE instruction: signal JIT code cache invalidation on I-cache ops (0x07/0x0B/0x0C)
-                if matches!(rt, 0x07 | 0x0B | 0x0C) {
+                // CACHE instruction: signal JIT code cache verification on true I-cache ops
+                // (`0x07` IXIN / `0x0B` BHINBT). `0x0C` (BFH) only flushes the hardware BTAC.
+                if matches!(rt, 0x07 | 0x0B) {
                     self.icache_invalidated = true;
+                    self.last_icache_pc = pc;
                 }
             }
             0x33 => {}
@@ -1538,6 +1542,15 @@ impl EeCpu {
         let b = self.gpr[rt].to_le_bytes();
         let mut out = [0u8; 16];
         match sa {
+            0x0A => {
+                // PINTH: interleave lower 4 halfwords of rt with upper 4 halfwords of rs
+                let a = self.gpr[rs].to_le_bytes();
+                for i in 0..4 {
+                    out[i * 4..i * 4 + 2].copy_from_slice(&b[i * 2..i * 2 + 2]);
+                    out[i * 4 + 2..i * 4 + 4].copy_from_slice(&a[8 + i * 2..8 + i * 2 + 2]);
+                }
+                self.set_gpr_u128(rd, u128::from_le_bytes(out));
+            }
             0x0E => {
                 // PCPYLD: [rs[0..64], rt[0..64]]
                 let lo = self.gpr[rt] & u64::MAX as u128;
@@ -1589,6 +1602,15 @@ impl EeCpu {
         let b = self.gpr[rt].to_le_bytes();
         let mut out = [0u8; 16];
         match sa {
+            0x0A => {
+                // PINTEH: interleave even halfwords (low 16 bits of each 32-bit word) of rt and rs
+                let a = self.gpr[rs].to_le_bytes();
+                for i in 0..4 {
+                    out[i * 4..i * 4 + 2].copy_from_slice(&b[i * 4..i * 4 + 2]);
+                    out[i * 4 + 2..i * 4 + 4].copy_from_slice(&a[i * 4..i * 4 + 2]);
+                }
+                self.set_gpr_u128(rd, u128::from_le_bytes(out));
+            }
             0x0E => {
                 // PCPYUD: [rt[64..128], rs[64..128]]
                 let lo = self.gpr[rs] >> 64;

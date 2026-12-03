@@ -173,7 +173,7 @@ impl Tlb {
                 continue;
             }
             if overlaps_spr {
-                if !e.scratchpad() || vpn_base != SPR_BASE || ps != 0x4000 {
+                if !e.scratchpad() || vpn_base != SPR_BASE {
                     self.identity_main_ram = false;
                     return;
                 }

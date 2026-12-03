@@ -452,8 +452,8 @@ pub fn encode_machine(machine: &Ps2Machine) -> Vec<u8> {
     w.i32(machine.gs.scissor.1);
     w.i32(machine.gs.scissor.2);
     w.i32(machine.gs.scissor.3);
-    w.u64(machine.gs.test_1.raw);
-    w.u64(machine.gs.zbuf_1.raw);
+    w.u64(machine.gs.test_1.encode());
+    w.u64(machine.gs.zbuf_1.encode());
     w.u64(machine.gs.stats.frames_presented);
     w.u64(machine.gs.stats.draw_calls);
     w.u64(machine.gs.stats.pixels_rasterized);
@@ -801,6 +801,7 @@ pub fn decode_machine(machine: &mut Ps2Machine, bytes: &[u8]) -> CoreResult<()> 
             v.active = r.bool()?;
         }
     }
+    machine.spu2.restore_active_voices_after_load();
 
     // 9. SIO2
     machine.sio2.pad0.buttons = r.u16()?;

@@ -4217,3 +4217,500 @@ fn path3_mskpath3_interleaved_texture_streaming_and_vulkan_alpha_modes() {
         );
     }
 }
+
+#[test]
+fn vu1_clip_4cycle_pipeline_and_ee_vu0_macro_jit_parity_plus_vulkan_fsr_mtgs() {
+    use ps2_core::{Ps2Machine, vu::VuUnit};
+    use ps2_gs::{GsState, UpscaleConfig, VulkanGsRenderer, software::reg as gs_reg};
+
+    // 1. VU1 4-cycle CLIPw.xyz pipeline latency: Interpreter vs Vu1NativeJit exact parity!
+    let mk_clip_vu = || {
+        let mut vu = VuUnit::new_vu1();
+        // vf1 = (2.0, -3.0, 0.5, 1.0), vf2 = (0.0, 0.0, 0.0, 1.5)
+        // Expected CLIPw.xyz(vf1, vf2): x > 1.5 (+x bit0), y < -1.5 (-y bit3), z in [-1.5,1.5] -> 0b001001 = 0x09!
+        vu.vf[1] = [2.0, -3.0, 0.5, 1.0];
+        vu.vf[2] = [0.0, 0.0, 0.0, 1.5];
+        let enc_clip = |fs: u32, ft: u32| -> u32 {
+            (0xE << 21) | (ft << 16) | (fs << 11) | (0x07 << 6) | 0x3F
+        };
+        let nop_up = 0x0000_02FFu32; // NOP (sub=0x2F)
+        let nop_lo = 0x8000_033Cu32; // Lower NOP
+        let fcget = |it: u32| -> u32 { (0x1Cu32 << 25) | ((it & 0xF) << 16) };
+        let prog: [(u32, u32); 8] = [
+            (nop_lo, enc_clip(1, 2)),     // pc=0: CLIPw.xyz vf1, vf2 -> stage 3
+            (fcget(1), nop_up),           // pc=1: too early -> vi1 == 0
+            (nop_lo, nop_up),             // pc=2: stage 2 -> 1
+            (nop_lo, nop_up),             // pc=3: stage 1 -> 0
+            (fcget(2), nop_up),           // pc=4: committed! vi2 == 0x09
+            (nop_lo, nop_up | (1 << 30)), // pc=5: E-bit stop
+            (nop_lo, nop_up),             // pc=6: delay slot
+            (nop_lo, nop_up),
+        ];
+        for (i, (lo, up)) in prog.iter().enumerate() {
+            vu.code_mem_mut()[i * 8..i * 8 + 4].copy_from_slice(&lo.to_le_bytes());
+            vu.code_mem_mut()[i * 8 + 4..i * 8 + 8].copy_from_slice(&up.to_le_bytes());
+        }
+        vu.code_gen = vu.code_gen.wrapping_add(1);
+        vu
+    };
+    let mut vu_ref = mk_clip_vu();
+    vu_ref.run_microprogram(0, None, 64);
+    assert_eq!(
+        vu_ref.vi[1], 0,
+        "CLIPw.xyz must not be visible after 1 cycle"
+    );
+    assert_eq!(
+        vu_ref.vi[2] & 0x3F,
+        0x09,
+        "CLIPw.xyz must commit +x|-y (0x09) after 4 cycles"
+    );
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    {
+        let mut vu_jit_unit = mk_clip_vu();
+        let mut vu_jit = ps2_jit::Vu1NativeJit::new(1024 * 1024).expect("Vu1NativeJit");
+        vu_jit.run_native(&mut vu_jit_unit, 0).expect("run_native");
+        assert_eq!(
+            vu_jit_unit.vi[1], vu_ref.vi[1],
+            "VU1 JIT CLIP early-read parity"
+        );
+        assert_eq!(
+            vu_jit_unit.vi[2], vu_ref.vi[2],
+            "VU1 JIT CLIP 4-cycle parity"
+        );
+        assert_eq!(
+            vu_jit_unit.clip_flags, vu_ref.clip_flags,
+            "VU1 JIT clip_flags parity"
+        );
+    }
+
+    // 2. EE Native JIT parity for Uncached RAM (0x20/0x30), Scratchpad (0x7000), Branch-Likely,
+    //    and native SSE2 LQC2/SQC2/QMTC2/QMFC2/VU0 Macro vector ops!
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    {
+        let build_ee_test = || {
+            let mut m = Ps2Machine::new();
+            // Seed two 4x f32 vectors in Main RAM at 0x0001_0000 and 0x0001_0010
+            let v_a: [f32; 4] = [1.5, -2.0, 3.25, 4.0];
+            let v_b: [f32; 4] = [2.0, 5.0, -1.25, 0.5];
+            for i in 0..4 {
+                m.mem.ram_mut()[0x10000 + i * 4..0x10004 + i * 4]
+                    .copy_from_slice(&v_a[i].to_le_bytes());
+                m.mem.ram_mut()[0x10010 + i * 4..0x10014 + i * 4]
+                    .copy_from_slice(&v_b[i].to_le_bytes());
+            }
+            let code: [u32; 16] = [
+                0x3C08_2001, // lui $t0, 0x2001       (uncached RAM 0x2001_0000)
+                0x3C09_7000, // lui $t1, 0x7000       (Scratchpad 0x7000_0000)
+                0xD901_0000, // lqc2 $vf1, 0($t0)     (load v_a from uncached RAM!)
+                0xD902_0010, // lqc2 $vf2, 16($t0)    (load v_b from uncached RAM!)
+                0x4BE2_08E8, // vadd.xyzw $vf3, $vf1, $vf2  (op=0x12, rs=0x1F, ft=2, fs=1, fd=3, op6=0x28)
+                0xF923_0000, // sqc2 $vf3, 0($t1)     (store to Scratchpad 0x7000_0000!)
+                0x482A_1800, // qmfc2 $t2, $vf3
+                0x48AA_2000, // qmtc2 $t2, $vf4
+                0x4BE1_212A, // vmul.xyzw $vf4, $vf4, $vf1 (fd=4, fs=4, ft=1, op6=0x2A)
+                0x3C0B_3001, // lui $t3, 0x3001       (uncached accelerated RAM 0x3001_0000)
+                0xF964_0020, // sqc2 $vf4, 32($t3)    (store result to 0x3001_0020 -> 0x0001_0020!)
+                0x240C_0000, // addiu $t4, $zero, 0
+                0x5180_0001, // beql $t4, $zero, +1   (taken -> executes delay slot!)
+                0x240C_002A, // addiu $t4, $zero, 42
+                0x5580_0001, // bnel $t4, $zero, +1   (taken -> executes delay slot!)
+                0x258C_0001, // addiu $t4, $t4, 1     ($t4 = 43)
+            ];
+            let base = 0x0000_2000usize;
+            for (i, w) in code.iter().enumerate() {
+                m.mem.ram_mut()[base + i * 4..base + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            m.ee.pc = base as u32;
+            m
+        };
+        let mut m_ref = build_ee_test();
+        let mut m_jit = build_ee_test();
+        for _ in 0..16 {
+            m_ref.step();
+        }
+        let mut jit = ps2_jit::NativeJit::new(2 * 1024 * 1024).expect("NativeJit");
+        let mut ran = 0u32;
+        while m_jit.ee.pc < 0x0000_2040 && ran < 64 {
+            ran += jit.execute_budget(&mut m_jit, 16);
+        }
+        assert_eq!(
+            m_jit.ee.gpr_u32(12),
+            43,
+            "Branch-Likely delay slot execution"
+        );
+        assert_eq!(m_jit.ee.gpr_u32(12), m_ref.ee.gpr_u32(12));
+        assert_eq!(
+            &m_jit.mem.scratchpad()[0..16],
+            &m_ref.mem.scratchpad()[0..16],
+            "Scratchpad SQC2 parity"
+        );
+        assert_eq!(
+            &m_jit.mem.ram()[0x10020..0x10030],
+            &m_ref.mem.ram()[0x10020..0x10030],
+            "Uncached-accelerated SQC2 + VU0 macro VMUL parity"
+        );
+    }
+
+    // 3. MTGS `take_completed_frame_into` dirty-page VRAM sync + Vulkan 2x IR -> 1080p Fused FSR!
+    let mut gs = GsState::new();
+    gs.fb_width = 512;
+    gs.fb_height = 448;
+    gs.disp_base_bytes = Some(0);
+    gs.skip_main_fb_sw_raster = true;
+    gs.write_internal_reg(gs_reg::FRAME_1, 8 << 16); // FBW=8 (512px)
+    gs.write_internal_reg(gs_reg::SCISSOR_1, 511u64 << 16 | (447u64 << 48));
+    // Draw a crisp red-to-blue gradient sprite across the 512x448 screen
+    gs.write_internal_reg(gs_reg::PRIM, 6);
+    gs.write_internal_reg(gs_reg::RGBAQ, 0x8020_60E0);
+    gs.write_internal_reg(gs_reg::XYZ2, 0);
+    gs.write_internal_reg(gs_reg::XYZ2, (512 * 16) | ((448 * 16) << 16));
+    gs.begin_vblank();
+
+    let mut shadow = GsState::new();
+    assert!(
+        gs.take_completed_frame_into(&mut shadow),
+        "first MTGS handoff must capture completed frame"
+    );
+    assert!(
+        !gs.take_completed_frame_into(&mut shadow),
+        "duplicate VBlank with unchanged capture_gen must skip handoff"
+    );
+    assert_eq!(shadow.presentable_draw_calls().len(), 1);
+
+    if let Ok(mut vk) = VulkanGsRenderer::new(512, 448) {
+        vk.set_upscale_config(UpscaleConfig {
+            internal_scale: 2,
+            output_resolution: Some((1920, 1080)),
+            fsr_enabled: true,
+            fsr_sharpness: 0.8,
+        });
+        let mut rgba = Vec::new();
+        vk.render_scene(&shadow, Some(&mut rgba))
+            .expect("Vulkan 2x IR -> 1080p fused FSR render");
+        assert_eq!(vk.output_width(), 1920);
+        assert_eq!(vk.output_height(), 1080);
+        assert_eq!(rgba.len(), 1920 * 1080 * 4);
+        let mid = (540 * 1920 + 960) * 4;
+        assert!(
+            rgba[mid] >= 0xD0
+                && rgba[mid + 1] >= 0x50
+                && rgba[mid + 2] <= 0x30
+                && rgba[mid + 3] == 0xFF,
+            "1080p FSR center pixel must preserve opaque color: got {:?}",
+            &rgba[mid..mid + 4]
+        );
+    }
+}
+
+#[test]
+fn ee_mmi_pinteh_qfsrv_unaligned_jit_parity_spu2_bcr_sweep_ds2_pressure_and_hud_overlay() {
+    use ps2_gs::{GpuPreference, HudTelemetry, draw_hud_overlay};
+
+    // 1. Native x86_64 EE JIT vs reference interpreter bit-for-bit parity on EA-MT audio MMI
+    // (`PINTEH`, `PINTH`, `QFSRV`, `PCPYH`, `PPACH`) + branchless fastmem `LDL`/`LDR`/`SDL`/`SDR`
+    // + coalesced `CACHE 0x07` I-cache verification (unchanged code stays cached, SMC invalidates).
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    {
+        let mut m_ref = Ps2Machine::new();
+        let mut m_jit = Ps2Machine::new();
+        let base = 0x0000_3000u32;
+
+        // Seed 128-bit input vectors in $t0 (8) and $t1 (9), plus unaligned RAM buffer at 0x0001_4000
+        let v_rs: u128 = 0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF01;
+        let v_rt: u128 = 0xA0A1_B0B1_C0C1_D0D1_E0E1_F0F1_1234_5678;
+        for m in [&mut m_ref, &mut m_jit] {
+            m.ee.pc = base;
+            m.ee.gpr[8] = v_rs;
+            m.ee.gpr[9] = v_rt;
+            m.ee.gpr[4] = 0x0001_4000;
+            m.ee.gpr[5] = 0x0123_4567_89AB_CDEFu128;
+            for i in 0..32u32 {
+                m.mem.ram_mut()[0x14000 + i as usize] = (i as u8).wrapping_mul(17).wrapping_add(3);
+            }
+        }
+
+        let program: [u32; 14] = [
+            // MTSAB $zero, 4 (SA = 32 bits)
+            (0x01 << 26) | (0x18 << 16) | 4,
+            // PINTEH $t2 (10), $t0 (8), $t1 (9) -> EA-MT stereo sample interleave
+            (0x1C << 26) | (8 << 21) | (9 << 16) | (10 << 11) | (0x0A << 6) | 0x29,
+            // PINTH $t3 (11), $t0 (8), $t1 (9)
+            (0x1C << 26) | (8 << 21) | (9 << 16) | (11 << 11) | (0x0A << 6) | 0x28,
+            // QFSRV $t4 (12), $t0 (8), $t1 (9)
+            (0x1C << 26) | (8 << 21) | (9 << 16) | (12 << 11) | (0x1B << 6) | 0x28,
+            // PCPYH $t5 (13), $t1 (9)
+            (0x1C << 26) | (9 << 16) | (13 << 11) | (0x1B << 6) | 0x29,
+            // PPACH $t6 (14), $t0 (8), $t1 (9)
+            (0x1C << 26) | (8 << 21) | (9 << 16) | (14 << 11) | (0x17 << 6) | 0x09,
+            // Unaligned 64-bit store/load pair: SDL/SDR $a1 (5) to 3($a0), then LDL/LDR into $t7 (15)
+            (0x2C << 26) | (4 << 21) | (5 << 16) | 10, // SDL $a1, 10($a0)
+            (0x2D << 26) | (4 << 21) | (5 << 16) | 3,  // SDR $a1, 3($a0)
+            (0x1A << 26) | (4 << 21) | (15 << 16) | 10, // LDL $t7, 10($a0)
+            (0x1B << 26) | (4 << 21) | (15 << 16) | 3, // LDR $t7, 3($a0)
+            // CACHE 0x07 (IXIN) -> must verify and keep cache intact when no code changed
+            (0x2F << 26) | (0x07 << 16),
+            // ADDIU $s0 (16), $zero, 77
+            (0x09 << 26) | (16 << 16) | 77,
+            0x0000_0000,
+            0x0000_0000,
+        ];
+        for m in [&mut m_ref, &mut m_jit] {
+            for (i, &w) in program.iter().enumerate() {
+                m.mem.patch_u32(base + (i as u32) * 4, w);
+            }
+        }
+        let end_pc = base + (program.len() as u32) * 4;
+        while m_ref.ee.pc < end_pc {
+            m_ref.step();
+        }
+        let mut jit = ps2_jit::NativeJit::new(2 * 1024 * 1024).expect("NativeJit");
+        let mut ran = 0u32;
+        while m_jit.ee.pc < end_pc && ran < 64 {
+            ran += jit.execute_budget(&mut m_jit, 16);
+        }
+        for reg in [10usize, 11, 12, 13, 14, 15, 16] {
+            assert_eq!(
+                m_jit.ee.gpr[reg], m_ref.ee.gpr[reg],
+                "EE JIT vs interpreter mismatch on GPR[{reg}]"
+            );
+        }
+        assert_eq!(
+            m_jit.ee.gpr[15] as u64, 0x0123_4567_89AB_CDEFu64,
+            "Unaligned SDL/SDR + LDL/LDR roundtrip must be exact"
+        );
+        // Verify self-modifying code + CACHE 0x07 DOES invalidate & execute the new word
+        let smc_pc = base + 11 * 4; // ADDIU $s0, $zero, 77 -> patch to 99
+        m_jit.mem.patch_u32(smc_pc, (0x09 << 26) | (16 << 16) | 99);
+        m_jit.ee.pc = base + 10 * 4; // Re-run CACHE 0x07 then patched ADDIU
+        while m_jit.ee.pc < end_pc {
+            jit.execute_budget(&mut m_jit, 16);
+        }
+        assert_eq!(
+            m_jit.ee.gpr_u32(16),
+            99,
+            "Coalesced I-cache verify must invalidate when a compiled RAM block is modified"
+        );
+    }
+
+    // 2. SPU2 IOP 16-bit BCR DMA write into Sound RAM + BVOLL/MMIX + volume sweep (0xB01B) zero-clip
+    {
+        let mut m = Ps2Machine::new();
+        // Stage a valid 16-byte PS-ADPCM block in IOP RAM at 0x0001_0000
+        let adpcm_block: [u8; 16] = [
+            0x02, 0x02, 0x33, 0x55, 0x22, 0x44, 0x11, 0x33, 0xEE, 0xCC, 0xDD, 0xBB, 0x00, 0x11,
+            0xFF, 0xEE,
+        ];
+        m.mem.iop_ram_mut()[0x10000..0x10010].copy_from_slice(&adpcm_block);
+        // Program SPU2 Core 0 TSA = 0x005000 (halfwords = 0x2800), Core 0 ATTR = DMA Write (0x0020 | 0xC000)
+        m.spu2.write16(0x1A8, 0x0000); // TSAH
+        m.spu2.write16(0x1AA, 0x2800); // TSAL -> byte addr 0x5000
+        m.spu2.write16(0x19A, 0xC020); // Core 0 ATTR: enabled + DMA write
+        // Write IOP DMA4 (SPU2 Core 0) MADR=0x10000, BCR via TWO 16-bit SH writes (BS=4 words, BA=1 block), CHCR=0x0100_0201
+        m.iop.write32(
+            0x1F80_10C0,
+            0x0001_0000,
+            &mut m.mem,
+            &mut m.hw.sif,
+            &mut m.spu2,
+            &mut m.sio2,
+            &mut m.cdvd,
+        );
+        m.iop.write16(
+            0x1F80_10C4,
+            0x0004,
+            &mut m.mem,
+            &mut m.hw.sif,
+            &mut m.spu2,
+            &mut m.sio2,
+            &mut m.cdvd,
+        );
+        m.iop.write16(
+            0x1F80_10C6,
+            0x0001,
+            &mut m.mem,
+            &mut m.hw.sif,
+            &mut m.spu2,
+            &mut m.sio2,
+            &mut m.cdvd,
+        );
+        m.iop.write32(
+            0x1F80_10C8,
+            0x0100_0201,
+            &mut m.mem,
+            &mut m.hw.sif,
+            &mut m.spu2,
+            &mut m.sio2,
+            &mut m.cdvd,
+        );
+        assert_eq!(
+            &m.spu2.ram()[0x5000..0x5010],
+            &adpcm_block,
+            "IOP 16-bit SH writes to DMA4 BCR.bs/ba must populate SPU2 Sound RAM"
+        );
+
+        // Configure Voice 0 with hardware sweep-decrease volume (`0xB01B`) and verify it decays cleanly without clipping
+        m.spu2.write16(0x760, 0x3FFF); // Core 0 MVOLL
+        m.spu2.write16(0x762, 0x3FFF); // Core 0 MVOLR
+        m.spu2.write16(0x76C, 0x7FFF); // Core 0 BVOLL (ADMA volume address fix)
+        m.spu2.write16(0x76E, 0x7FFF); // Core 0 BVOLR
+        m.spu2.write16(0x198, 0x0FFF); // Core 0 MMIX
+        m.spu2.write16(0x000, 0x3FFF); // V0 VOLL = +100%
+        m.spu2.write16(0x002, 0x3FFF); // V0 VOLR = +100%
+        m.spu2.write16(0x004, 0x1000); // V0 PITCH = 48 kHz
+        m.spu2.write16(0x006, 0x000F); // V0 ADSR1 fast attack
+        m.spu2.write16(0x008, 0x0000); // V0 ADSR2
+        m.spu2.write16(0x1C0, 0x0000); // V0 SSAH
+        m.spu2.write16(0x1C2, 0x2800); // V0 SSAL -> 0x5000
+        m.spu2.write16(0x1A0, 0x0001); // KON Voice 0
+        // Now write hardware decrease sweep 0xB01B (bit15=sweep, bit13=decrease)
+        m.spu2.write16(0x000, 0xB01B);
+        m.spu2.write16(0x002, 0xB01B);
+        let pcm = m.spu2.mix_samples(2048);
+        let tail_peak = pcm[1536..]
+            .iter()
+            .map(|&(l, r)| l.saturating_abs().max(r.saturating_abs()))
+            .max()
+            .unwrap_or(0);
+        let clipped = pcm
+            .iter()
+            .filter(|&&(l, r)| l.saturating_abs() >= 32760 || r.saturating_abs() >= 32760)
+            .count();
+        assert_eq!(clipped, 0, "SPU2 sweep-decrease voice must never clip");
+        assert!(
+            tail_peak < 1000,
+            "SPU2 decrease sweep 0xB01B must decay toward zero, got tail_peak={tail_peak}"
+        );
+    }
+
+    // 3. DualShock 2 SIO2 `in_len < out_len` (5 -> 21 bytes, 0x79 pressure mode)
+    {
+        let mut sio2 = ps2_core::Sio2::new();
+        sio2.pad0.analog_mode = true;
+        sio2.pad0.pressure_mode = true;
+        sio2.pad0.set_button(ps2_core::sio2::button::CROSS, true);
+        // Descriptor: port=0, in_len=5, out_len=21
+        let desc = (5u32 << 8) | (21u32 << 18);
+        sio2.write32(0x00, desc);
+        for b in [0x01u8, 0x42, 0x00, 0x00, 0x00] {
+            sio2.write8(0x60, b);
+        }
+        sio2.write32(0x68, 0x01); // START_TRANSFER
+        let mut reply = [0u8; 21];
+        for slot in &mut reply {
+            *slot = sio2.read8(0x64);
+        }
+        assert_eq!(reply[1], 0x79, "must report 0x79 DualShock 2 pressure mode");
+        assert_eq!(
+            &reply[5..9],
+            &[0x80, 0x80, 0x80, 0x80],
+            "analog sticks must stay centered when in_len < out_len"
+        );
+        assert_eq!(
+            reply[15], 0xFF,
+            "CROSS pressure byte must be 0xFF when pressed even when in_len=5, out_len=21"
+        );
+        assert_eq!(reply[16], 0x00, "SQUARE pressure byte must remain 0x00");
+    }
+
+    // 4. MangoHud-style resource overlay compositing + GPU preference parser
+    {
+        assert_eq!(GpuPreference::parse("igpu"), GpuPreference::Integrated);
+        assert_eq!(GpuPreference::parse("dgpu"), GpuPreference::Discrete);
+        assert_eq!(GpuPreference::parse("auto"), GpuPreference::Auto);
+
+        let w = 640u32;
+        let h = 360u32;
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        let hud = HudTelemetry {
+            gpu_kind: "iGPU".to_string(),
+            gpu_name: "Intel(R) Graphics (RPL-S)".to_string(),
+            vram_used_mib: 120,
+            vram_total_mib: 23834,
+            gpu_util_pct: Some(52.0),
+            gpu_clock_mhz: Some(700),
+            gpu_temp_c: Some(41),
+            fps: 60.2,
+            frame_ms: 16.6,
+            cpu_ms: 14.3,
+            gpu_hw_ms: 7.4,
+            vk_prep_ms: 3.1,
+            cpu_util_pct: 120.0,
+            ram_rss_mib: 245,
+            internal_scale: 1,
+            internal_w: 512,
+            internal_h: 508,
+            output_w: 1920,
+            output_h: 1080,
+            fsr_enabled: true,
+            triangles: 32500,
+            audio_status: "SPU2 48kHz OK".to_string(),
+            frametime_history_ms: vec![16.1; 40],
+        };
+        draw_hud_overlay(&mut bgra, w, h, true, &hud);
+        let non_zero_pixels = bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 0 || px[1] > 0 || px[2] > 0)
+            .count();
+        assert!(
+            non_zero_pixels > 4000,
+            "HUD overlay must draw visible panel, text, and sparkline (got {non_zero_pixels} px)"
+        );
+    }
+
+    // 5. Real PS2 VU1 hardware parity: `WAITQ` paired with `MULq` in the same VLIW cycle
+    // (as used by EA's frustum clipper at 0x596/0x598/0x59A in NFS Most Wanted) MUST commit the
+    // pending `DIV` result to `Q` BEFORE `MULq` executes, in BOTH interpreter and `Vu1NativeJit`.
+    {
+        let nop_up = 0x0000_02FFu32;
+        let nop_lo = 0x8000_033Cu32;
+        // DIV Q, vf0.w, vf12.z (fs=0 fsf=3, ft=12 ftf=2, top=0x40, sub=0x38 -> (0x0E<<6)|0x3C)
+        let div_vf12z = (0x40 << 25) | (2 << 23) | (3 << 21) | (12 << 16) | (0x0E << 6) | 0x3C;
+        // WAITQ (top=0x40, sub=0x3B -> (0x0E<<6)|0x3F)
+        let waitq_lo = (0x40 << 25) | (0x0E << 6) | 0x3F;
+        // MULq.xy vf12, vf12, Q (dest=0xC, ft=0, fs=12, fd=12, op6=0x1C)
+        let mulq_vf12 = (0xC << 21) | (12 << 11) | (12 << 6) | 0x1C;
+        let ebit_nop = nop_up | (1 << 30);
+
+        let prog: [(u32, u32); 4] = [
+            (div_vf12z, nop_up),   // T=0: start DIV Q = 1.0 / 4.0 = 0.25 (q_delay = 7)
+            (waitq_lo, mulq_vf12), // T=1: WAITQ commits 0.25 BEFORE MULq.xy vf12 *= Q!
+            (nop_lo, ebit_nop),    // T=2: E-bit stop
+            (nop_lo, nop_up),      // T=3: E-bit delay slot
+        ];
+
+        let run_vu1 = |use_jit: bool| -> [f32; 4] {
+            let mut m = Ps2Machine::new();
+            m.vu1.q = 10.0; // Stale Q from previous vertex!
+            m.vu1.vf[12] = [8.0, 12.0, 4.0, 1.0];
+            for (idx, &(lo, up)) in prog.iter().enumerate() {
+                let off = idx * 8;
+                m.vu1.code_mem_mut()[off..off + 4].copy_from_slice(&lo.to_le_bytes());
+                m.vu1.code_mem_mut()[off + 4..off + 8].copy_from_slice(&up.to_le_bytes());
+            }
+            m.vu1.code_gen += 1;
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+            if use_jit {
+                let jit = ps2_jit::Vu1NativeJit::new(512 * 1024).expect("Vu1NativeJit");
+                m.vu1.set_jit_executor(Some(Box::new(jit)));
+            }
+            let _ = use_jit;
+            m.vu1.run_microprogram(0, None, 64);
+            m.vu1.vf[12]
+        };
+
+        let ref_vf12 = run_vu1(false);
+        let jit_vf12 = run_vu1(true);
+        assert_eq!(
+            ref_vf12,
+            [2.0, 3.0, 4.0, 1.0],
+            "VU1 interpreter: WAITQ must commit Q=0.25 before paired MULq (not stale Q=10.0)"
+        );
+        assert_eq!(
+            jit_vf12, ref_vf12,
+            "Vu1NativeJit must match interpreter bit-for-bit on MULq | WAITQ VLIW pair"
+        );
+    }
+}

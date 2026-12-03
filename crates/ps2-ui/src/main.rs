@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use emu_thread::{
     EmuCommand, EmuHandle, EmuLaunchConfig, EngineMode, HUD_HISTORY_LEN, InspectRequest,
-    MAX_INSPECT_DRAWS, MemViewRegion, PublishedState, ReTab,
+    MAX_INSPECT_DRAWS, MemViewRegion, PacingMode, PublishedState, ReTab,
 };
 use gpui_kit::assets::{AllAssets, IconName as LucideIcon};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -20,7 +20,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{actions, prelude::FluentBuilder as _, *};
 use ps2_core::{ADMA_FIFO_CAPACITY, CdvdDiscType, GPR_NAMES, pad_button};
-use ps2_gs::DeinterlaceMode;
+use ps2_gs::{DeinterlaceMode, GpuPreference, UpscaleConfig};
 use ps2_jit::HostCpuCaps;
 use ps2_re::{InsnCategory, decode_insn};
 
@@ -57,6 +57,9 @@ impl Ps2Studio {
         let mut fast_boot = false;
         let mut console_mode = false;
         let mut show_perf_hud = false;
+        let mut gpu_pref = GpuPreference::from_env();
+        let mut upscale_cfg = UpscaleConfig::default();
+        let mut pacing_mode = PacingMode::HardwareNative;
         let mut i = 0;
         while i < args.len() {
             match args[i].as_str() {
@@ -72,6 +75,32 @@ impl Ps2Studio {
                     load_state = Some(args[i + 1].clone());
                     i += 2;
                 }
+                "--gpu" if i + 1 < args.len() => {
+                    gpu_pref = GpuPreference::parse(&args[i + 1]);
+                    i += 2;
+                }
+                "--scale" if i + 1 < args.len() => {
+                    if let Ok(s) = args[i + 1].parse::<u32>() {
+                        upscale_cfg.internal_scale = s.clamp(1, 4);
+                    }
+                    i += 2;
+                }
+                "--output-res" if i + 1 < args.len() => {
+                    if let Some((w_s, h_s)) = args[i + 1]
+                        .split_once('x')
+                        .or_else(|| args[i + 1].split_once('X'))
+                        && let (Ok(w), Ok(h)) = (w_s.parse::<u32>(), h_s.parse::<u32>())
+                        && w >= 64
+                        && h >= 64
+                    {
+                        upscale_cfg.output_resolution = Some((w, h));
+                    }
+                    i += 2;
+                }
+                "--fsr" => {
+                    upscale_cfg.fsr_enabled = true;
+                    i += 1;
+                }
                 "--fast-boot" => {
                     fast_boot = true;
                     i += 1;
@@ -83,6 +112,18 @@ impl Ps2Studio {
                 "--hud" => {
                     show_perf_hud = true;
                     i += 1;
+                }
+                "--unlock-fps" => {
+                    pacing_mode = PacingMode::Uncapped;
+                    i += 1;
+                }
+                "--target-fps" if i + 1 < args.len() => {
+                    pacing_mode = match args[i + 1].as_str() {
+                        "0" | "max" | "off" => PacingMode::Uncapped,
+                        "60" => PacingMode::Fixed60Hz,
+                        _ => PacingMode::HardwareNative,
+                    };
+                    i += 2;
                 }
                 other if !other.starts_with("--") && primary.is_none() => {
                     primary = Some(other.to_string());
@@ -100,6 +141,10 @@ impl Ps2Studio {
             load_state,
             fast_boot,
             console_mode,
+            show_perf_hud,
+            gpu_pref,
+            upscale_cfg,
+            pacing_mode,
         });
         let state = emu.snapshot();
         let selected_fn_idx = state
@@ -398,37 +443,39 @@ impl Ps2Studio {
                                 cx.notify();
                             })),
                     )
-                    .child(
-                        Button::new("btn-step-1")
-                            .small()
-                            .icon(Icon::new(LucideIcon::StepForward))
-                            .label("Step")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.emu.send(EmuCommand::StepInsns(1));
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("btn-step-100")
-                            .small()
-                            .label("x100")
-                            .tooltip("Step 100 EE instructions")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.emu.send(EmuCommand::StepInsns(100));
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("btn-frame")
-                            .small()
-                            .icon(Icon::new(LucideIcon::SkipForward))
-                            .label("+1f")
-                            .tooltip("Advance one PS2 frame")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.emu.send(EmuCommand::TickOneFrame);
-                                cx.notify();
-                            })),
-                    )
+                    .when(!self.console_mode, |bar| {
+                        bar.child(
+                            Button::new("btn-step-1")
+                                .small()
+                                .icon(Icon::new(LucideIcon::StepForward))
+                                .label("Step")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.emu.send(EmuCommand::StepInsns(1));
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("btn-step-100")
+                                .small()
+                                .label("x100")
+                                .tooltip("Step 100 EE instructions")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.emu.send(EmuCommand::StepInsns(100));
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("btn-frame")
+                                .small()
+                                .icon(Icon::new(LucideIcon::SkipForward))
+                                .label("+1f")
+                                .tooltip("Advance one PS2 frame")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.emu.send(EmuCommand::TickOneFrame);
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("btn-reset")
                             .small()
@@ -478,19 +525,50 @@ impl Ps2Studio {
                             })),
                     )
                     .child(
+                        Button::new("btn-gpu-select")
+                            .small()
+                            .ghost()
+                            .label(match self.state.gpu_pref {
+                                GpuPreference::Auto => "GPU: Auto",
+                                GpuPreference::Integrated => "GPU: iGPU",
+                                GpuPreference::Discrete => "GPU: dGPU",
+                                _ => "GPU: Custom",
+                            })
+                            .tooltip("Switch live Vulkan GPU (Auto / Intel iGPU / RTX dGPU)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.state.vulkan_available {
+                                    this.emu.send(EmuCommand::CycleGpu);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("btn-pacing")
+                            .small()
+                            .ghost()
+                            .label(self.state.pacing_mode.label())
+                            .tooltip("Cycle frame pacing (Native 50/59.94Hz / Fixed 60Hz / Max)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.emu.send(EmuCommand::CyclePacing);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
                         Button::new("btn-res-scale")
                             .small()
                             .ghost()
-                            .label(match (
-                                self.state.upscale_cfg.internal_scale,
-                                self.state.upscale_cfg.output_resolution,
-                            ) {
-                                (_, Some((_, 1080))) => "1080p",
-                                (2, None) => "2x IR",
-                                (3, None) => "3x IR",
-                                (4, None) => "4x IR",
-                                _ => "1x IR",
-                            })
+                            .label(
+                                match (
+                                    self.state.upscale_cfg.internal_scale,
+                                    self.state.upscale_cfg.output_resolution,
+                                ) {
+                                    (_, Some((_, 1080))) => "1080p",
+                                    (2, None) => "2x IR",
+                                    (3, None) => "3x IR",
+                                    (4, None) => "4x IR",
+                                    _ => "1x IR",
+                                },
+                            )
                             .tooltip("Cycle internal resolution scaling (1x / 2x / 3x / 1080p)")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.emu.send(EmuCommand::CycleResolutionScale);
@@ -2083,14 +2161,20 @@ impl Render for Ps2Studio {
 
         let toolbar = self.render_toolbar(cx);
         let main_body = if self.console_mode {
-            // Authentic PlayStation 2 4:3 CRT TV display aspect ratio (unsquishes
-            // 640x224 NTSC / 640x256 PAL interlaced field framebuffers vertically 2x).
+            // Respect explicit widescreen output resolution (e.g. 1920x1080 = 16:9), or fall back
+            // to authentic PlayStation 2 4:3 CRT display aspect ratio for native scanout.
             let vp = window.viewport_size();
             let avail_w = f32::from(vp.width).max(320.0);
-            let avail_h = (f32::from(vp.height) - 96.0).max(240.0);
-            let crt_w = (avail_h * (4.0 / 3.0)).min(avail_w);
-            let crt_h = crt_w * (3.0 / 4.0);
-            let console_hud = if self.show_perf_hud {
+            let avail_h = (f32::from(vp.height) - 112.0).max(240.0);
+            let aspect = match self.state.upscale_cfg.output_resolution {
+                Some((ow, oh)) if ow > 0 && oh > 0 => (ow as f32) / (oh as f32),
+                _ => 4.0 / 3.0,
+            };
+            let crt_w = (avail_h * aspect).min(avail_w);
+            let crt_h = crt_w / aspect;
+            // The MangoHud-style resource/GPU/FPS overlay is composited directly onto the
+            // framebuffer by the MTGS worker when `show_perf_hud` is active, avoiding double HUDs.
+            let console_hud = if self.show_perf_hud && self.frame_image.is_none() {
                 Some(self.render_perf_hud_overlay())
             } else {
                 None
@@ -2313,7 +2397,7 @@ fn main() {
         cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
 
         let window_options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(1280.), px(800.)), cx)),
+            window_bounds: Some(WindowBounds::centered(None, size(px(1440.), px(880.)), cx)),
             ..TitleBar::window_options()
         };
 

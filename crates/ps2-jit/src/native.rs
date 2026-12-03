@@ -8,15 +8,43 @@
 #![allow(unsafe_code)]
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use ps2_core::{MAIN_RAM_SIZE, Ps2Machine};
 
 use crate::code_buffer::ExecCodeCache;
 use crate::iop_jit::IopNativeJit;
-use crate::ir::{BlockExit, BranchCond, IrOp, compile_block};
+use crate::ir::{
+    BlockExit, BranchCond, IrOp, MmiMulKind, MmiPackKind, MmiShiftKind, MmiShuffleKind,
+    MmiVec2Kind, compile_block,
+};
 use crate::x86_emitter::{Jcc, Reg64, X86Emitter};
 
+/// Zero-SipHash multiplicative hasher for `u32` MIPS PC keys in the JIT block map.
+#[derive(Default)]
+struct PcFxHasher(u64);
+
+impl Hasher for PcFxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = u64::from(i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type PcHashMap<V> = HashMap<u32, V, BuildHasherDefault<PcFxHasher>>;
+
 const L1_CACHE_SLOTS: usize = 65_536;
+const L1_DISPATCH_SLOTS: usize = 65_536;
 
 /// ABI struct passed in `rdi` to every Tier-2 compiled native x86_64 block.
 ///
@@ -36,6 +64,8 @@ const L1_CACHE_SLOTS: usize = 65_536;
 /// - `80`: `fcr31_ptr` (`*mut u32`, points to `machine.ee.fcr31`)
 /// - `88`: `spr_ptr` (`*mut u8`, points to `machine.mem.scratchpad_mut()`)
 /// - `96`: `dispatch_lut` (`*const DispatchSlot`, inline L1 cross-block dispatch table)
+/// - `104`: `vu0_vf_ptr` (`*mut [f32; 4]`, points to `machine.vu0.vf[0]`)
+/// - `112`: `vu0_acc_ptr` (`*mut [f32; 4]`, points to `machine.vu0.acc`)
 #[repr(C)]
 struct JitRuntimeCtx {
     gpr_ptr: *mut u128,
@@ -53,6 +83,12 @@ struct JitRuntimeCtx {
     fcr31_ptr: *mut u32,
     spr_ptr: *mut u8,
     dispatch_lut: *const DispatchSlot,
+    vu0_vf_ptr: *mut [f32; 4],
+    vu0_acc_ptr: *mut [f32; 4],
+    hi1_ptr: *mut u64,
+    lo1_ptr: *mut u64,
+    cop0_ptr: *const u32,
+    sa_ptr: *const u32,
 }
 
 #[repr(C)]
@@ -107,16 +143,18 @@ struct NativeBlockEntry {
     code_offset: usize,
     body_offset: usize,
     end_pc: u32,
+    code_hash: u64,
+    word_count: u16,
     uses_native_next_pc: bool,
     ends_with_slow_cf: bool,
     chainable: bool,
 }
 
-/// 3-slot block-local host register cache (`R8`, `R9`, `R11`) eliminating redundant
+/// 5-slot block-local host register cache (`R8`, `R9`, `R11`, `Rsi`, `Rdi`) eliminating redundant
 /// `[r12 + reg*16]` reloads and store-to-load forwarding stalls inside hot blocks.
 #[derive(Default)]
 struct RegCache {
-    slots: [Option<CachedReg>; 3],
+    slots: [Option<CachedReg>; 5],
     lru_clock: u32,
     pub hits: u64,
 }
@@ -128,7 +166,7 @@ struct CachedReg {
     last_used: u32,
 }
 
-const CACHE_HOST_REGS: [Reg64; 3] = [Reg64::R8, Reg64::R9, Reg64::R11];
+const CACHE_HOST_REGS: [Reg64; 5] = [Reg64::R8, Reg64::R9, Reg64::R11, Reg64::Rsi, Reg64::Rdi];
 
 impl RegCache {
     fn read_gpr(&mut self, em: &mut X86Emitter, guest: u8) -> Reg64 {
@@ -280,60 +318,155 @@ fn emit_slow_call(em: &mut X86Emitter, pc: u32) {
 pub struct NativeJit {
     code_cache: ExecCodeCache,
     l1_lut: Box<[Option<NativeBlockEntry>; L1_CACHE_SLOTS]>,
-    l1_dispatch: Box<[DispatchSlot; L1_CACHE_SLOTS]>,
-    blocks: HashMap<u32, NativeBlockEntry>,
+    l1_dispatch: Box<[DispatchSlot; L1_DISPATCH_SLOTS]>,
+    blocks: PcHashMap<NativeBlockEntry>,
+    pending_links: PcHashMap<Vec<usize>>,
     pub iop_jit: IopNativeJit,
     pub stats: NativeJitStats,
     pub prof_enabled: bool,
     pub prof_iop_ns: u64,
     pub prof_sync_ns: u64,
+    pending_icache_verify: bool,
+    pending_icache_pc: u32,
     max_block_insns: usize,
 }
 
 impl NativeJit {
-    /// Creates a new Tier-2 native Dynarec with a `code_cache_bytes` W^X `mmap` code cache.
+    /// Creates a new Tier-2 native Dynarec with a `code_cache_bytes` W^X `mmap` code cache,
+    /// split 50/50 into a hot block region and an out-of-line cold slow-path stub region.
     pub fn new(code_cache_bytes: usize) -> Result<Self, String> {
+        let cap = code_cache_bytes.max(128 * 1024);
         Ok(Self {
-            code_cache: ExecCodeCache::new(code_cache_bytes)?,
-            l1_lut: Box::new([None; L1_CACHE_SLOTS]),
-            l1_dispatch: Box::new([DispatchSlot::EMPTY; L1_CACHE_SLOTS]),
-            blocks: HashMap::with_capacity(1024),
+            code_cache: ExecCodeCache::new_split(cap, cap / 2)?,
+            l1_lut: vec![None; L1_CACHE_SLOTS]
+                .into_boxed_slice()
+                .try_into()
+                .expect("L1 LUT exact size"),
+            l1_dispatch: vec![DispatchSlot::EMPTY; L1_DISPATCH_SLOTS]
+                .into_boxed_slice()
+                .try_into()
+                .expect("L1 dispatch exact size"),
+            blocks: PcHashMap::with_capacity_and_hasher(2048, BuildHasherDefault::default()),
+            pending_links: PcHashMap::default(),
             iop_jit: IopNativeJit::new(2 * 1024 * 1024)?,
             stats: NativeJitStats::default(),
             prof_enabled: false,
             prof_iop_ns: 0,
             prof_sync_ns: 0,
+            pending_icache_verify: false,
+            pending_icache_pc: 0,
             max_block_insns: 64,
         })
     }
 
+    #[inline]
+    fn l1_lut_idx(pc: u32) -> usize {
+        (((pc >> 2) ^ (pc >> 18)) as usize) & (L1_CACHE_SLOTS - 1)
+    }
+
+    #[inline]
+    fn l1_dispatch_idx(pc: u32) -> usize {
+        (((pc >> 2) ^ (pc >> 18)) as usize) & (L1_DISPATCH_SLOTS - 1)
+    }
+
+    fn clear_dispatch_from_blocks(&mut self) {
+        for &pc in self.blocks.keys() {
+            self.l1_dispatch[Self::l1_dispatch_idx(pc)] = DispatchSlot::EMPTY;
+        }
+    }
+
     pub fn clear(&mut self) {
+        self.clear_dispatch_from_blocks();
         self.blocks.clear();
+        self.pending_links.clear();
         self.l1_lut.fill(None);
-        self.l1_dispatch.fill(DispatchSlot::EMPTY);
         self.code_cache.reset();
         self.iop_jit.clear();
+        self.pending_icache_verify = false;
         self.stats = NativeJitStats::default();
+    }
+
+    #[inline]
+    fn hash_guest_words(machine: &Ps2Machine, start_pc: u32, word_count: u16) -> u64 {
+        let mut h = 0xCBF2_9CE4_8422_2325u64;
+        let paddr = (start_pc & 0x1FFF_FFFF) as usize;
+        let n = word_count as usize;
+        if machine.ee.tlb.is_identity_main_ram() && paddr + n * 4 <= MAIN_RAM_SIZE {
+            let ram = machine.mem.ram();
+            for i in 0..n {
+                let off = paddr + i * 4;
+                let w = u32::from_le_bytes([ram[off], ram[off + 1], ram[off + 2], ram[off + 3]]);
+                h ^= w as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01B3);
+            }
+        } else {
+            for i in 0..n {
+                let w = machine.mem.fetch_u32(start_pc.wrapping_add((i * 4) as u32));
+                h ^= w as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01B3);
+            }
+        }
+        h
+    }
+
+    fn any_compiled_ram_block_modified(&self, machine: &Ps2Machine) -> bool {
+        let identity = machine.ee.tlb.is_identity_main_ram();
+        let ram = machine.mem.ram();
+        for entry in self.blocks.values() {
+            let paddr = (entry.start_pc & 0x1FFF_FFFF) as usize;
+            if paddr >= MAIN_RAM_SIZE {
+                // BIOS ROM is read-only.
+                continue;
+            }
+            let n = entry.word_count as usize;
+            let mut h = 0xCBF2_9CE4_8422_2325u64;
+            if identity && paddr + n * 4 <= MAIN_RAM_SIZE {
+                for i in 0..n {
+                    let off = paddr + i * 4;
+                    let w =
+                        u32::from_le_bytes([ram[off], ram[off + 1], ram[off + 2], ram[off + 3]]);
+                    h ^= w as u64;
+                    h = h.wrapping_mul(0x0000_0100_0000_01B3);
+                }
+            } else {
+                for i in 0..n {
+                    let w = machine
+                        .mem
+                        .fetch_u32(entry.start_pc.wrapping_add((i * 4) as u32));
+                    h ^= w as u64;
+                    h = h.wrapping_mul(0x0000_0100_0000_01B3);
+                }
+            }
+            if h != entry.code_hash {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn invalidate_page(&mut self, addr: u32) {
         let page = addr & !0xFFF;
-        self.blocks
-            .retain(|&start_pc, _| (start_pc & !0xFFF) != page);
-        for (slot, dslot) in self.l1_lut.iter_mut().zip(self.l1_dispatch.iter_mut()) {
-            if let Some(e) = slot
-                && (e.start_pc & !0xFFF) == page
-            {
-                *slot = None;
-                *dslot = DispatchSlot::EMPTY;
-            }
+        let has_hit = self
+            .blocks
+            .keys()
+            .any(|&start_pc| (start_pc & !0xFFF) == page);
+        if has_hit {
+            // Direct cross-block links in the hot code cache may target blocks on `page`;
+            // flush the code cache so no stale direct jump survives a live RAM hot-patch.
+            self.clear_dispatch_from_blocks();
+            self.blocks.clear();
+            self.pending_links.clear();
+            self.l1_lut.fill(None);
+            self.code_cache.reset();
         }
     }
 
     #[inline]
-    fn set_l1_slot(&mut self, idx: usize, entry: NativeBlockEntry) {
-        self.l1_lut[idx] = Some(entry);
-        self.l1_dispatch[idx] = if entry.chainable {
+    fn set_l1_slot(&mut self, entry: NativeBlockEntry) {
+        let lut_idx = Self::l1_lut_idx(entry.start_pc);
+        let disp_idx = Self::l1_dispatch_idx(entry.start_pc);
+        self.l1_lut[lut_idx] = Some(entry);
+        self.l1_dispatch[disp_idx] = if entry.chainable {
             DispatchSlot {
                 tag_pc: entry.start_pc,
                 _pad: 0,
@@ -346,7 +479,7 @@ impl NativeJit {
 
     #[inline]
     fn lookup_or_compile(&mut self, machine: &Ps2Machine, start_pc: u32) -> NativeBlockEntry {
-        let idx = ((start_pc >> 2) as usize) & (L1_CACHE_SLOTS - 1);
+        let idx = Self::l1_lut_idx(start_pc);
         if let Some(entry) = self.l1_lut[idx]
             && entry.start_pc == start_pc
         {
@@ -354,13 +487,13 @@ impl NativeJit {
             return entry;
         }
         if let Some(&entry) = self.blocks.get(&start_pc) {
-            self.set_l1_slot(idx, entry);
+            self.set_l1_slot(entry);
             self.stats.cache_hits += 1;
             return entry;
         }
         let compiled = self.compile_native_block(machine, start_pc);
         self.blocks.insert(start_pc, compiled);
-        self.set_l1_slot(idx, compiled);
+        self.set_l1_slot(compiled);
         compiled
     }
 
@@ -380,7 +513,7 @@ impl NativeJit {
     /// Batches peripheral timer/IOP/scheduler syncs across small blocks (up to 256 EE cycles)
     /// while flushing immediately on scheduler events, SIF DMA activity, IRQs, or I-cache flushes.
     pub fn execute_budget(&mut self, machine: &mut Ps2Machine, instruction_budget: u32) -> u32 {
-        const PERIPH_SYNC_QUANTUM: u64 = 2048;
+        const PERIPH_SYNC_QUANTUM: u64 = 8192;
         let mut total = 0u32;
         let mut pending_sync = 0u64;
         machine.ee.check_interrupts(&machine.dmac, &machine.hw);
@@ -442,17 +575,37 @@ impl NativeJit {
     }
 
     fn execute_native_slice(&mut self, machine: &mut Ps2Machine, budget: u32) -> u32 {
-        // Invalidate compiled blocks when EE flushes I-cache (`CACHE` instruction / `FlushCache`).
+        // Coalesce I-cache invalidation bursts (e.g. BIOS `FlushCache(2)` 256-line `CACHE 0x07`
+        // loops) and only flush the native code cache when at least one compiled RAM block's
+        // instruction words actually changed. Eliminates millions of spurious recompiles during
+        // DVD audio/world streaming while preserving 100% accuracy for overlays & SMC.
         if machine.ee.icache_invalidated {
             machine.ee.icache_invalidated = false;
             machine.dmac.ram_code_dirty = false;
-            self.blocks.clear();
-            self.l1_lut.fill(None);
-            self.l1_dispatch.fill(DispatchSlot::EMPTY);
-            self.code_cache.reset();
+            self.pending_icache_verify = true;
+            self.pending_icache_pc = machine.ee.last_icache_pc;
         }
 
         let start_pc = machine.ee.pc & !3;
+        if self.pending_icache_verify {
+            let near_cache_loop = start_pc.abs_diff(self.pending_icache_pc) <= 64;
+            let flush = if !near_cache_loop {
+                self.pending_icache_verify = false;
+                self.any_compiled_ram_block_modified(machine)
+            } else if let Some(&entry) = self.blocks.get(&start_pc) {
+                Self::hash_guest_words(machine, entry.start_pc, entry.word_count) != entry.code_hash
+            } else {
+                false
+            };
+            if flush {
+                self.pending_icache_verify = false;
+                self.clear_dispatch_from_blocks();
+                self.blocks.clear();
+                self.pending_links.clear();
+                self.l1_lut.fill(None);
+                self.code_cache.reset();
+            }
+        }
         let entry = self.lookup_or_compile(machine, start_pc);
 
         let fastmem_limit = if machine.ee.tlb.is_identity_main_ram() {
@@ -463,6 +616,8 @@ impl NativeJit {
 
         let before_insns = machine.ee.insns_executed;
         let spr_ptr = machine.mem.scratchpad_mut().as_mut_ptr();
+        let vu0_vf_ptr = machine.vu0.vf.as_mut_ptr();
+        let vu0_acc_ptr = std::ptr::from_mut(&mut machine.vu0.acc);
         let mut ctx = JitRuntimeCtx {
             gpr_ptr: machine.ee.gpr.as_mut_ptr(),
             ram_ptr: machine.mem.ram_mut().as_mut_ptr(),
@@ -471,7 +626,7 @@ impl NativeJit {
             fastmem_limit,
             next_pc: entry.end_pc,
             executed_insns: 0,
-            budget: budget.clamp(1, 2048),
+            budget: budget.clamp(1, 8192),
             fpr_ptr: machine.ee.fpr.as_mut_ptr(),
             hi_ptr: std::ptr::from_mut(&mut machine.ee.hi),
             lo_ptr: std::ptr::from_mut(&mut machine.ee.lo),
@@ -479,6 +634,12 @@ impl NativeJit {
             fcr31_ptr: std::ptr::from_mut(&mut machine.ee.fcr31),
             spr_ptr,
             dispatch_lut: self.l1_dispatch.as_ptr(),
+            vu0_vf_ptr,
+            vu0_acc_ptr,
+            hi1_ptr: std::ptr::from_mut(&mut machine.ee.hi1),
+            lo1_ptr: std::ptr::from_mut(&mut machine.ee.lo1),
+            cop0_ptr: machine.ee.cop0.as_ptr(),
+            sa_ptr: std::ptr::from_ref(&machine.ee.sa),
         };
 
         // SAFETY: `entry.code_offset` was emitted into `self.code_cache` for this epoch and
@@ -509,8 +670,26 @@ impl NativeJit {
 
     fn compile_native_block(&mut self, machine: &Ps2Machine, start_pc: u32) -> NativeBlockEntry {
         let ir = compile_block(&machine.mem, start_pc, self.max_block_insns);
+        // Ensure both hot and cold regions have ample room BEFORE emitting so all hot<->cold
+        // PC-relative offsets are exact with zero post-pass relocation!
+        if self.code_cache.next_aligned_offset() + 32_768 > self.code_cache.hot_capacity_bytes()
+            || self.code_cache.next_aligned_cold_offset() + 65_536
+                > self.code_cache.capacity_bytes()
+        {
+            self.clear_dispatch_from_blocks();
+            self.blocks.clear();
+            self.pending_links.clear();
+            self.l1_lut.fill(None);
+            self.code_cache.reset();
+        }
         let predicted_base = self.code_cache.next_aligned_offset();
-        let mut em = X86Emitter::with_capacity(ir.ops.len() * 24 + 128);
+        let cold_base = self.code_cache.next_aligned_cold_offset();
+        let mut em = X86Emitter::with_capacity(ir.ops.len() * 16 + 128);
+        let mut cold = ColdStubs {
+            em: X86Emitter::with_capacity(256),
+            hot_base: predicted_base,
+            cold_base,
+        };
         let mut reg_cache = RegCache::default();
 
         // Prologue: 5 callee-saved pushes -> 48 bytes -> 16-byte stack aligned for System V calls!
@@ -535,6 +714,7 @@ impl NativeJit {
         for &op in &ir.ops {
             emit_ir_op(
                 &mut em,
+                &mut cold,
                 &mut reg_cache,
                 op,
                 &mut native_ops,
@@ -547,11 +727,49 @@ impl NativeJit {
 
         let mut uses_native_next_pc = false;
         let mut ends_with_slow_cf = false;
+        let mut needs_indirect_dispatch = false;
+        let mut new_pending_links: Vec<(u32, usize)> = Vec::new();
+        let can_direct_link = !ir.has_sys_fallback;
+
+        // Emits a 6-byte direct PC-relative `jg target_body` if budget remains (`R15d > 0`).
+        // If `target_pc` is not compiled yet, emits a `jg +0` placeholder and queues it for
+        // instant O(1) back-patching the moment `target_pc` is compiled!
+        let emit_direct_link = |em: &mut X86Emitter,
+                                target_pc: u32,
+                                blocks: &PcHashMap<NativeBlockEntry>,
+                                stats: &mut NativeJitStats,
+                                pending: &mut Vec<(u32, usize)>| {
+            if !can_direct_link {
+                return;
+            }
+            if target_pc == start_pc {
+                stats.self_chained_loops += 1;
+                em.cmp_ri32(Reg64::R15, 0);
+                em.jcc_to(Jcc::G, loop_body_pos);
+            } else if let Some(target_entry) = blocks.get(&target_pc)
+                && target_entry.chainable
+            {
+                stats.cross_block_chains += 1;
+                em.cmp_ri32(Reg64::R15, 0);
+                em.jcc_abs_cache_offset(Jcc::G, predicted_base, target_entry.body_offset);
+            } else {
+                em.cmp_ri32(Reg64::R15, 0);
+                let patch = em.jcc_rel32(Jcc::G);
+                pending.push((target_pc, predicted_base + patch.disp_offset()));
+            }
+        };
 
         match ir.exit {
             BlockExit::Fallthrough => {
                 uses_native_next_pc = true;
                 reg_cache.flush_all(&mut em);
+                emit_direct_link(
+                    &mut em,
+                    ir.end_pc,
+                    &self.blocks,
+                    &mut self.stats,
+                    &mut new_pending_links,
+                );
                 em.store32_imm(Reg64::Rbx, 36, ir.end_pc);
             }
             BlockExit::SlowControlFlow => {
@@ -572,6 +790,7 @@ impl NativeJit {
                 if let Some(ds) = delay_op {
                     emit_ir_op(
                         &mut em,
+                        &mut cold,
                         &mut reg_cache,
                         ds,
                         &mut native_ops,
@@ -581,19 +800,13 @@ impl NativeJit {
                 reg_cache.flush_all(&mut em);
                 native_ops += 1;
 
-                // Direct native self-loop OR cross-block chaining inside W^X code cache!
-                if target_pc == start_pc && fallback_ops == 0 {
-                    self.stats.self_chained_loops += 1;
-                    em.cmp_ri32(Reg64::R15, 0);
-                    em.jcc_to(Jcc::G, loop_body_pos);
-                } else if let Some(target_entry) = self.blocks.get(&target_pc)
-                    && !target_entry.ends_with_slow_cf
-                    && predicted_base + em.pos() + 64 < self.code_cache.capacity_bytes()
-                {
-                    self.stats.cross_block_chains += 1;
-                    em.cmp_ri32(Reg64::R15, 0);
-                    em.jcc_abs_cache_offset(Jcc::G, predicted_base, target_entry.body_offset);
-                }
+                emit_direct_link(
+                    &mut em,
+                    target_pc,
+                    &self.blocks,
+                    &mut self.stats,
+                    &mut new_pending_links,
+                );
                 em.store32_imm(Reg64::Rbx, 36, target_pc);
             }
             BlockExit::JumpReg {
@@ -603,6 +816,7 @@ impl NativeJit {
                 delay_op,
             } => {
                 uses_native_next_pc = true;
+                needs_indirect_dispatch = true;
                 // Read target register BEFORE executing delay slot (exact MIPS semantics!)
                 let target_host = reg_cache.read_gpr(&mut em, reg);
                 em.store32(Reg64::Rbx, 36, target_host);
@@ -613,6 +827,7 @@ impl NativeJit {
                 if let Some(ds) = delay_op {
                     emit_ir_op(
                         &mut em,
+                        &mut cold,
                         &mut reg_cache,
                         ds,
                         &mut native_ops,
@@ -629,12 +844,18 @@ impl NativeJit {
                 taken_pc,
                 fallthrough_pc,
                 delay_op,
+                likely,
             } => {
                 uses_native_next_pc = true;
+                // Load branch operands into scratch regs BEFORE flushing so `flush_all` never
+                // disturbs EFLAGS and we can branch directly to linked taken/fallthrough blocks!
                 let jcc = match cond {
                     BranchCond::FpuFalse | BranchCond::FpuTrue => {
                         em.load64(Reg64::R10, Reg64::Rbx, 80); // fcr31_ptr
                         em.load32(Reg64::Rax, Reg64::R10, 0);
+                        if likely || delay_op.is_none() {
+                            reg_cache.flush_all(&mut em);
+                        }
                         em.test_ri32(Reg64::Rax, 1 << 23);
                         if cond == BranchCond::FpuFalse {
                             Jcc::E
@@ -647,8 +868,15 @@ impl NativeJit {
                         em.mov_rr64(Reg64::Rax, rs_h);
                         if matches!(cond, BranchCond::Eq | BranchCond::Ne) {
                             let rt_h = reg_cache.read_gpr(&mut em, rt);
-                            em.cmp_rr64(Reg64::Rax, rt_h);
+                            em.mov_rr64(Reg64::Rcx, rt_h);
+                            if likely || delay_op.is_none() {
+                                reg_cache.flush_all(&mut em);
+                            }
+                            em.cmp_rr64(Reg64::Rax, Reg64::Rcx);
                         } else {
+                            if likely || delay_op.is_none() {
+                                reg_cache.flush_all(&mut em);
+                            }
                             em.test_rr64(Reg64::Rax, Reg64::Rax);
                         }
                         match cond {
@@ -662,49 +890,122 @@ impl NativeJit {
                         }
                     }
                 };
-                let taken_jump = em.jcc_rel32(jcc);
-                em.store32_imm(Reg64::Rbx, 36, fallthrough_pc);
-                let after_cond = em.jmp_rel32();
-                em.patch_here(taken_jump);
-                em.store32_imm(Reg64::Rbx, 36, taken_pc);
-                em.patch_here(after_cond);
-
-                if let Some(ds) = delay_op {
-                    emit_ir_op(
+                if likely {
+                    // Branch-Likely (`BEQL`/`BNEL`/`BC1TL`/etc.): execute delay slot ONLY if taken!
+                    let taken_jump = em.jcc_rel32(jcc);
+                    emit_direct_link(
                         &mut em,
-                        &mut reg_cache,
-                        ds,
-                        &mut native_ops,
-                        &mut fallback_ops,
+                        fallthrough_pc,
+                        &self.blocks,
+                        &mut self.stats,
+                        &mut new_pending_links,
                     );
-                }
-                reg_cache.flush_all(&mut em);
-                native_ops += 1;
+                    em.store32_imm(Reg64::Rbx, 36, fallthrough_pc);
+                    let after_cond = em.jmp_rel32();
+                    em.patch_here(taken_jump);
+                    if let Some(ds) = delay_op {
+                        emit_ir_op(
+                            &mut em,
+                            &mut cold,
+                            &mut reg_cache,
+                            ds,
+                            &mut native_ops,
+                            &mut fallback_ops,
+                        );
+                        reg_cache.flush_all(&mut em);
+                    }
+                    emit_direct_link(
+                        &mut em,
+                        taken_pc,
+                        &self.blocks,
+                        &mut self.stats,
+                        &mut new_pending_links,
+                    );
+                    em.store32_imm(Reg64::Rbx, 36, taken_pc);
+                    em.patch_here(after_cond);
+                    native_ops += 1;
+                } else if delay_op.is_none() {
+                    // Common NOP delay slot: zero `[rbx+36]` traffic on direct-linked fast paths!
+                    let taken_jump = em.jcc_rel32(jcc);
+                    emit_direct_link(
+                        &mut em,
+                        fallthrough_pc,
+                        &self.blocks,
+                        &mut self.stats,
+                        &mut new_pending_links,
+                    );
+                    em.store32_imm(Reg64::Rbx, 36, fallthrough_pc);
+                    let after_cond = em.jmp_rel32();
+                    em.patch_here(taken_jump);
+                    emit_direct_link(
+                        &mut em,
+                        taken_pc,
+                        &self.blocks,
+                        &mut self.stats,
+                        &mut new_pending_links,
+                    );
+                    em.store32_imm(Reg64::Rbx, 36, taken_pc);
+                    em.patch_here(after_cond);
+                    native_ops += 1;
+                } else {
+                    let taken_jump = em.jcc_rel32(jcc);
+                    em.store32_imm(Reg64::Rbx, 36, fallthrough_pc);
+                    let after_cond = em.jmp_rel32();
+                    em.patch_here(taken_jump);
+                    em.store32_imm(Reg64::Rbx, 36, taken_pc);
+                    em.patch_here(after_cond);
 
-                // Self-loop chaining on conditional backward branch (`bne/beq ... -> start_pc`)!
-                if taken_pc == start_pc && fallback_ops == 0 {
-                    self.stats.self_chained_loops += 1;
-                    em.load32(Reg64::Rax, Reg64::Rbx, 36);
-                    em.cmp_ri32(Reg64::Rax, start_pc);
-                    let not_loop = em.jcc_rel32(Jcc::Ne);
-                    em.cmp_ri32(Reg64::R15, 0);
-                    em.jcc_to(Jcc::G, loop_body_pos);
-                    em.patch_here(not_loop);
+                    if let Some(ds) = delay_op {
+                        emit_ir_op(
+                            &mut em,
+                            &mut cold,
+                            &mut reg_cache,
+                            ds,
+                            &mut native_ops,
+                            &mut fallback_ops,
+                        );
+                    }
+                    reg_cache.flush_all(&mut em);
+                    native_ops += 1;
+
+                    if can_direct_link {
+                        em.load32(Reg64::Rax, Reg64::Rbx, 36);
+                        em.cmp_ri32(Reg64::Rax, taken_pc);
+                        let is_taken = em.jcc_rel32(Jcc::E);
+                        emit_direct_link(
+                            &mut em,
+                            fallthrough_pc,
+                            &self.blocks,
+                            &mut self.stats,
+                            &mut new_pending_links,
+                        );
+                        let to_epi = em.jmp_rel32();
+                        em.patch_here(is_taken);
+                        emit_direct_link(
+                            &mut em,
+                            taken_pc,
+                            &self.blocks,
+                            &mut self.stats,
+                            &mut new_pending_links,
+                        );
+                        em.patch_here(to_epi);
+                    }
                 }
             }
         }
 
-        // Inline O(1) L1 cross-block dispatch (`l1_dispatch[(next_pc >> 2) & 0xFFFF]`):
-        // Keeps execution inside pure x86_64 code across branches, calls, fallthroughs,
-        // and `jr $ra` returns for the entire budget without returning to Rust!
-        let chainable = uses_native_next_pc && !ends_with_slow_cf && fallback_ops == 0;
-        if chainable {
+        // Inline O(1) L1 indirect dispatch (`JR`/`JALR` only — static jumps/branches use direct rel32 links!):
+        let chainable = uses_native_next_pc && !ends_with_slow_cf && !ir.has_sys_fallback;
+        if chainable && needs_indirect_dispatch {
             em.cmp_ri32(Reg64::R15, 0);
             let budget_done = em.jcc_rel32(Jcc::Le);
             em.load32(Reg64::Rax, Reg64::Rbx, 36); // eax = next_pc
             em.mov_rr32(Reg64::Rcx, Reg64::Rax);
             em.shr_ri32(Reg64::Rcx, 2);
-            em.and_ri32(Reg64::Rcx, (L1_CACHE_SLOTS as u32) - 1);
+            em.mov_rr32(Reg64::Rdx, Reg64::Rax);
+            em.shr_ri32(Reg64::Rdx, 18);
+            em.xor_rr64(Reg64::Rcx, Reg64::Rdx);
+            em.and_ri32(Reg64::Rcx, (L1_DISPATCH_SLOTS as u32) - 1);
             em.shl_ri64(Reg64::Rcx, 4); // * 16 bytes per DispatchSlot
             em.load64(Reg64::Rdx, Reg64::Rbx, 96); // rdx = l1_dispatch ptr
             em.add_rr64(Reg64::Rdx, Reg64::Rcx); // rdx = &l1_dispatch[idx]
@@ -729,18 +1030,26 @@ impl NativeJit {
         em.ret();
 
         let code = em.bytes();
-        let code_offset = match self.code_cache.write_block(code) {
-            Some(off) => off,
-            None => {
-                self.blocks.clear();
-                self.l1_lut.fill(None);
-                self.l1_dispatch.fill(DispatchSlot::EMPTY);
-                self.code_cache.reset();
-                self.code_cache
-                    .write_block(code)
-                    .expect("fresh code cache fits block")
-            }
-        };
+        let code_offset = self
+            .code_cache
+            .write_block(code)
+            .expect("pre-checked hot code cache fits block");
+        debug_assert_eq!(code_offset, predicted_base);
+        self.code_cache.register_perf_symbol(
+            code_offset,
+            code.len(),
+            &format!("ee_jit::0x{start_pc:08X}"),
+        );
+        let cold_off = self
+            .code_cache
+            .write_cold_block(cold.em.bytes())
+            .expect("pre-checked cold code cache fits stubs");
+        debug_assert_eq!(cold_off, cold_base);
+        self.code_cache.register_perf_symbol(
+            cold_off,
+            cold.em.bytes().len(),
+            &format!("ee_jit_cold::0x{start_pc:08X}"),
+        );
 
         self.stats.blocks_compiled += 1;
         self.stats.cache_misses += 1;
@@ -751,11 +1060,29 @@ impl NativeJit {
         self.stats.fallback_ops_emitted += fallback_ops;
         self.stats.reg_cache_hits += reg_cache.hits;
 
+        let body_offset = code_offset + loop_body_pos;
+        for (tgt_pc, patch_off) in new_pending_links {
+            self.pending_links
+                .entry(tgt_pc)
+                .or_default()
+                .push(patch_off);
+        }
+        if chainable && let Some(waiters) = self.pending_links.remove(&start_pc) {
+            for patch_off in waiters {
+                self.code_cache.patch_rel32(patch_off, body_offset);
+                self.stats.cross_block_chains += 1;
+            }
+        }
+
+        let word_count = ((ir.end_pc.wrapping_sub(start_pc) >> 2).clamp(1, 256)) as u16;
+        let code_hash = Self::hash_guest_words(machine, start_pc, word_count);
         NativeBlockEntry {
             start_pc,
             code_offset,
-            body_offset: code_offset + loop_body_pos,
+            body_offset,
             end_pc: ir.end_pc,
+            code_hash,
+            word_count,
             uses_native_next_pc,
             ends_with_slow_cf,
             chainable,
@@ -763,8 +1090,15 @@ impl NativeJit {
     }
 }
 
+struct ColdStubs {
+    em: X86Emitter,
+    hot_base: usize,
+    cold_base: usize,
+}
+
 fn emit_ir_op(
     em: &mut X86Emitter,
+    cold: &mut ColdStubs,
     rc: &mut RegCache,
     op: IrOp,
     native_ops: &mut u64,
@@ -925,9 +1259,201 @@ fn emit_ir_op(
             em.movdqu_store(Reg64::R12, (dst as i32) * 16, 0);
             *native_ops += 1;
         }
-        // === Fastmem Loads/Stores with pinned `R14d` limit & ZERO hot-path cache flush! ===
-        // Handles Cached (0x00xx), Uncached (0x20xx), Uncached Accelerated (0x30xx) Main RAM,
-        // and Scratchpad (0x7000_0000..0x7000_3FF0) all natively without slow-path C calls!
+        IrOp::MmiVec2 { kind, dst, rs, rt } => {
+            rc.flush_and_evict(em, rs);
+            rc.flush_and_evict(em, rt);
+            rc.flush_and_evict(em, dst);
+            match kind {
+                MmiVec2Kind::Pnor => {
+                    em.movdqu_load(0, Reg64::R12, (rs as i32) * 16);
+                    em.movdqu_load(1, Reg64::R12, (rt as i32) * 16);
+                    em.por_rr(0, 1);
+                    em.pcmpeqd_rr(1, 1);
+                    em.pxor_rr(0, 1);
+                }
+                MmiVec2Kind::Paddh => {
+                    em.movdqu_load(0, Reg64::R12, (rs as i32) * 16);
+                    em.movdqu_load(1, Reg64::R12, (rt as i32) * 16);
+                    em.paddw_rr(0, 1);
+                }
+                MmiVec2Kind::Psubh => {
+                    em.movdqu_load(0, Reg64::R12, (rs as i32) * 16);
+                    em.movdqu_load(1, Reg64::R12, (rt as i32) * 16);
+                    em.psubw_rr(0, 1);
+                }
+                MmiVec2Kind::Paddb => {
+                    em.movdqu_load(0, Reg64::R12, (rs as i32) * 16);
+                    em.movdqu_load(1, Reg64::R12, (rt as i32) * 16);
+                    em.paddb_rr(0, 1);
+                }
+                MmiVec2Kind::Psubb => {
+                    em.movdqu_load(0, Reg64::R12, (rs as i32) * 16);
+                    em.movdqu_load(1, Reg64::R12, (rt as i32) * 16);
+                    em.psubb_rr(0, 1);
+                }
+                MmiVec2Kind::Pcpyld => {
+                    // [rs[0..64], rt[0..64]] -> punpcklqdq(xmm0=rt, xmm1=rs)
+                    em.movdqu_load(0, Reg64::R12, (rt as i32) * 16);
+                    em.movdqu_load(1, Reg64::R12, (rs as i32) * 16);
+                    em.punpcklqdq_rr(0, 1);
+                }
+                MmiVec2Kind::Pcpyud => {
+                    // [rt[64..128], rs[64..128]] -> punpckhqdq(xmm0=rs, xmm1=rt)
+                    em.movdqu_load(0, Reg64::R12, (rs as i32) * 16);
+                    em.movdqu_load(1, Reg64::R12, (rt as i32) * 16);
+                    em.punpckhqdq_rr(0, 1);
+                }
+                MmiVec2Kind::Pextlw => {
+                    em.movdqu_load(0, Reg64::R12, (rt as i32) * 16);
+                    em.movdqu_load(1, Reg64::R12, (rs as i32) * 16);
+                    em.punpckldq_rr(0, 1);
+                }
+                MmiVec2Kind::Pextuw => {
+                    em.movdqu_load(0, Reg64::R12, (rt as i32) * 16);
+                    em.movdqu_load(1, Reg64::R12, (rs as i32) * 16);
+                    em.punpckhdq_rr(0, 1);
+                }
+                MmiVec2Kind::Pextlh => {
+                    em.movdqu_load(0, Reg64::R12, (rt as i32) * 16);
+                    em.movdqu_load(1, Reg64::R12, (rs as i32) * 16);
+                    em.punpcklwd_rr(0, 1);
+                }
+                MmiVec2Kind::Pextuh => {
+                    em.movdqu_load(0, Reg64::R12, (rt as i32) * 16);
+                    em.movdqu_load(1, Reg64::R12, (rs as i32) * 16);
+                    em.punpckhwd_rr(0, 1);
+                }
+                MmiVec2Kind::Pextlb => {
+                    em.movdqu_load(0, Reg64::R12, (rt as i32) * 16);
+                    em.movdqu_load(1, Reg64::R12, (rs as i32) * 16);
+                    em.punpcklbw_rr(0, 1);
+                }
+                MmiVec2Kind::Pextub => {
+                    em.movdqu_load(0, Reg64::R12, (rt as i32) * 16);
+                    em.movdqu_load(1, Reg64::R12, (rs as i32) * 16);
+                    em.punpckhbw_rr(0, 1);
+                }
+            }
+            em.movdqu_store(Reg64::R12, (dst as i32) * 16, 0);
+            *native_ops += 1;
+        }
+        IrOp::MmiShift { kind, dst, src, sh } => {
+            rc.flush_and_evict(em, src);
+            rc.flush_and_evict(em, dst);
+            em.movdqu_load(0, Reg64::R12, (src as i32) * 16);
+            match kind {
+                MmiShiftKind::Psllw => em.pshift_d_imm(0, 6, sh),
+                MmiShiftKind::Psrlw => em.pshift_d_imm(0, 2, sh),
+                MmiShiftKind::Psraw => em.pshift_d_imm(0, 4, sh),
+                MmiShiftKind::Psllh => em.pshift_w_imm(0, 6, sh),
+                MmiShiftKind::Psrlh => em.pshift_w_imm(0, 2, sh),
+                MmiShiftKind::Psrah => em.pshift_w_imm(0, 4, sh),
+            }
+            em.movdqu_store(Reg64::R12, (dst as i32) * 16, 0);
+            *native_ops += 1;
+        }
+        IrOp::MmiMul {
+            kind,
+            dst,
+            lhs,
+            rhs,
+        } => {
+            match kind {
+                MmiMulKind::Mfhi1 => {
+                    em.load64(Reg64::R10, Reg64::Rbx, 120);
+                    em.load64(Reg64::Rax, Reg64::R10, 0);
+                    let d = rc.write_gpr(em, dst);
+                    em.mov_rr64(d, Reg64::Rax);
+                }
+                MmiMulKind::Mflo1 => {
+                    em.load64(Reg64::R10, Reg64::Rbx, 128);
+                    em.load64(Reg64::Rax, Reg64::R10, 0);
+                    let d = rc.write_gpr(em, dst);
+                    em.mov_rr64(d, Reg64::Rax);
+                }
+                MmiMulKind::Mthi1 => {
+                    let s = rc.read_gpr(em, lhs);
+                    em.load64(Reg64::R10, Reg64::Rbx, 120);
+                    em.store64(Reg64::R10, 0, s);
+                }
+                MmiMulKind::Mtlo1 => {
+                    let s = rc.read_gpr(em, lhs);
+                    em.load64(Reg64::R10, Reg64::Rbx, 128);
+                    em.store64(Reg64::R10, 0, s);
+                }
+                MmiMulKind::Mult1 | MmiMulKind::Multu1 => {
+                    let signed = matches!(kind, MmiMulKind::Mult1);
+                    let l = rc.read_gpr(em, lhs);
+                    if signed {
+                        em.movsxd_rr(Reg64::Rax, l);
+                    } else {
+                        em.mov_rr32(Reg64::Rax, l);
+                    }
+                    let r = rc.read_gpr(em, rhs);
+                    if signed {
+                        em.movsxd_rr(Reg64::Rcx, r);
+                    } else {
+                        em.mov_rr32(Reg64::Rcx, r);
+                    }
+                    em.imul_rr64(Reg64::Rax, Reg64::Rcx);
+                    em.movsxd_rr(Reg64::Rdx, Reg64::Rax);
+                    em.load64(Reg64::R10, Reg64::Rbx, 128); // lo1_ptr
+                    em.store64(Reg64::R10, 0, Reg64::Rdx);
+                    em.shr64_imm(Reg64::Rax, 32);
+                    em.movsxd_rr(Reg64::Rax, Reg64::Rax);
+                    em.load64(Reg64::R10, Reg64::Rbx, 120); // hi1_ptr
+                    em.store64(Reg64::R10, 0, Reg64::Rax);
+                    if dst != 0 {
+                        let d = rc.write_gpr(em, dst);
+                        em.mov_rr64(d, Reg64::Rdx);
+                    }
+                }
+                MmiMulKind::Madd | MmiMulKind::Maddu | MmiMulKind::Madd1 | MmiMulKind::Maddu1 => {
+                    let signed = matches!(kind, MmiMulKind::Madd | MmiMulKind::Madd1);
+                    let (hi_off, lo_off) = if matches!(kind, MmiMulKind::Madd | MmiMulKind::Maddu) {
+                        (56i32, 64i32)
+                    } else {
+                        (120i32, 128i32)
+                    };
+                    let l = rc.read_gpr(em, lhs);
+                    if signed {
+                        em.movsxd_rr(Reg64::Rax, l);
+                    } else {
+                        em.mov_rr32(Reg64::Rax, l);
+                    }
+                    let r = rc.read_gpr(em, rhs);
+                    if signed {
+                        em.movsxd_rr(Reg64::Rcx, r);
+                    } else {
+                        em.mov_rr32(Reg64::Rcx, r);
+                    }
+                    em.imul_rr64(Reg64::Rax, Reg64::Rcx); // rax = prod
+                    // acc = ((hi as u32 as u64) << 32) | (lo as u32 as u64)
+                    em.load64(Reg64::R10, Reg64::Rbx, hi_off);
+                    em.load32(Reg64::Rdx, Reg64::R10, 0);
+                    em.shl64_imm(Reg64::Rdx, 32);
+                    em.load64(Reg64::R10, Reg64::Rbx, lo_off);
+                    em.load32(Reg64::Rcx, Reg64::R10, 0);
+                    em.or_rr64(Reg64::Rdx, Reg64::Rcx);
+                    em.add_rr64(Reg64::Rax, Reg64::Rdx); // rax = acc + prod
+                    // store lo = sign_ext_32(eax)
+                    em.movsxd_rr(Reg64::Rdx, Reg64::Rax);
+                    em.store64(Reg64::R10, 0, Reg64::Rdx); // R10 still holds lo_ptr!
+                    // store hi = sign_ext_32(rax >> 32)
+                    em.shr64_imm(Reg64::Rax, 32);
+                    em.movsxd_rr(Reg64::Rax, Reg64::Rax);
+                    em.load64(Reg64::R10, Reg64::Rbx, hi_off);
+                    em.store64(Reg64::R10, 0, Reg64::Rax);
+                    if dst != 0 {
+                        let d = rc.write_gpr(em, dst);
+                        em.mov_rr64(d, Reg64::Rdx);
+                    }
+                }
+            }
+            *native_ops += 1;
+        }
+        // === Fastmem Loads/Stores with pinned `R14d` limit & OUT-OF-LINE cold stubs! ===
+        // Hot path is ~18 bytes with ZERO `jmp done` branch and ZERO cold bytes polluting L1 I-cache!
         IrOp::Lw {
             pc,
             dst,
@@ -940,33 +1466,35 @@ fn emit_ir_op(
                 em.add_ri32(Reg64::Rax, offset as i32);
             }
             em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.and_ri32(Reg64::Rcx, 0xDFFF_FFFF);
+            em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
             em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            let slow = em.jae_rel32();
-            let ram_hit = em.pos();
+            let cold_entry = cold.cold_base + cold.em.pos();
+            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
+            let ram_hit = cold.hot_base + em.pos();
             em.load32_sx_indexed(Reg64::Rdx, Reg64::R13, Reg64::Rcx);
-            let done = em.jmp_rel32();
-            em.patch_here(slow);
-            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.sub_ri32(Reg64::Rcx, 0x3000_0000);
-            em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            em.jcc_to(Jcc::B, ram_hit);
-            em.test_rr64(Reg64::R14, Reg64::R14);
-            let spr_miss0 = em.jcc_rel32(Jcc::E);
-            em.sub_ri32(Reg64::Rax, 0x7000_0000);
-            em.cmp_ri32(Reg64::Rax, 0x3FF0);
-            let spr_miss1 = em.jae_rel32();
-            em.load64(Reg64::Rcx, Reg64::Rbx, 88);
-            em.load32_sx_indexed(Reg64::Rdx, Reg64::Rcx, Reg64::Rax);
-            let spr_done = em.jmp_rel32();
-            em.patch_here(spr_miss0);
-            em.patch_here(spr_miss1);
-            rc.emit_cold_spill(em);
-            emit_slow_call(em, pc);
-            em.load64(Reg64::Rdx, Reg64::R12, (dst as i32) * 16);
-            rc.emit_cold_reload(em);
-            em.patch_here(done);
-            em.patch_here(spr_done);
+            let resume = cold.hot_base + em.pos();
+            // Out-of-line cold stub (upper 16 MiB)
+            cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
+            cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
+            cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
+            cold.em
+                .jcc_abs_cache_offset(Jcc::B, cold.cold_base, ram_hit);
+            cold.em.test_rr64(Reg64::R14, Reg64::R14);
+            let spr_miss0 = cold.em.jcc_rel32(Jcc::E);
+            cold.em.sub_ri32(Reg64::Rax, 0x7000_0000);
+            cold.em.cmp_ri32(Reg64::Rax, 0x3FF0);
+            let spr_miss1 = cold.em.jae_rel32();
+            cold.em.load64(Reg64::Rcx, Reg64::Rbx, 88);
+            cold.em
+                .load32_sx_indexed(Reg64::Rdx, Reg64::Rcx, Reg64::Rax);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
+            cold.em.patch_here(spr_miss0);
+            cold.em.patch_here(spr_miss1);
+            rc.emit_cold_spill(&mut cold.em);
+            emit_slow_call(&mut cold.em, pc);
+            cold.em.load64(Reg64::Rdx, Reg64::R12, (dst as i32) * 16);
+            rc.emit_cold_reload(&mut cold.em);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
             let d = rc.write_gpr(em, dst);
             em.mov_rr64(d, Reg64::Rdx);
             *native_ops += 1;
@@ -984,32 +1512,32 @@ fn emit_ir_op(
             }
             let s = rc.read_gpr(em, src);
             em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.and_ri32(Reg64::Rcx, 0xDFFF_FFFF);
+            em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
             em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            let slow = em.jae_rel32();
-            let ram_hit = em.pos();
+            let cold_entry = cold.cold_base + cold.em.pos();
+            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
+            let ram_hit = cold.hot_base + em.pos();
             em.store32_indexed(Reg64::R13, Reg64::Rcx, s);
-            let done = em.jmp_rel32();
-            em.patch_here(slow);
-            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.sub_ri32(Reg64::Rcx, 0x3000_0000);
-            em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            em.jcc_to(Jcc::B, ram_hit);
-            em.test_rr64(Reg64::R14, Reg64::R14);
-            let spr_miss0 = em.jcc_rel32(Jcc::E);
-            em.sub_ri32(Reg64::Rax, 0x7000_0000);
-            em.cmp_ri32(Reg64::Rax, 0x3FF0);
-            let spr_miss1 = em.jae_rel32();
-            em.load64(Reg64::Rcx, Reg64::Rbx, 88);
-            em.store32_indexed(Reg64::Rcx, Reg64::Rax, s);
-            let spr_done = em.jmp_rel32();
-            em.patch_here(spr_miss0);
-            em.patch_here(spr_miss1);
-            rc.emit_cold_spill(em);
-            emit_slow_call(em, pc);
-            rc.emit_cold_reload(em);
-            em.patch_here(done);
-            em.patch_here(spr_done);
+            let resume = cold.hot_base + em.pos();
+            cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
+            cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
+            cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
+            cold.em
+                .jcc_abs_cache_offset(Jcc::B, cold.cold_base, ram_hit);
+            cold.em.test_rr64(Reg64::R14, Reg64::R14);
+            let spr_miss0 = cold.em.jcc_rel32(Jcc::E);
+            cold.em.sub_ri32(Reg64::Rax, 0x7000_0000);
+            cold.em.cmp_ri32(Reg64::Rax, 0x3FF0);
+            let spr_miss1 = cold.em.jae_rel32();
+            cold.em.load64(Reg64::Rcx, Reg64::Rbx, 88);
+            cold.em.store32_indexed(Reg64::Rcx, Reg64::Rax, s);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
+            cold.em.patch_here(spr_miss0);
+            cold.em.patch_here(spr_miss1);
+            rc.emit_cold_spill(&mut cold.em);
+            emit_slow_call(&mut cold.em, pc);
+            rc.emit_cold_reload(&mut cold.em);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
             *native_ops += 1;
         }
         IrOp::Ld {
@@ -1024,33 +1552,33 @@ fn emit_ir_op(
                 em.add_ri32(Reg64::Rax, offset as i32);
             }
             em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.and_ri32(Reg64::Rcx, 0xDFFF_FFFF);
+            em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
             em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            let slow = em.jae_rel32();
-            let ram_hit = em.pos();
+            let cold_entry = cold.cold_base + cold.em.pos();
+            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
+            let ram_hit = cold.hot_base + em.pos();
             em.load64_indexed(Reg64::Rdx, Reg64::R13, Reg64::Rcx);
-            let done = em.jmp_rel32();
-            em.patch_here(slow);
-            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.sub_ri32(Reg64::Rcx, 0x3000_0000);
-            em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            em.jcc_to(Jcc::B, ram_hit);
-            em.test_rr64(Reg64::R14, Reg64::R14);
-            let spr_miss0 = em.jcc_rel32(Jcc::E);
-            em.sub_ri32(Reg64::Rax, 0x7000_0000);
-            em.cmp_ri32(Reg64::Rax, 0x3FF0);
-            let spr_miss1 = em.jae_rel32();
-            em.load64(Reg64::Rcx, Reg64::Rbx, 88);
-            em.load64_indexed(Reg64::Rdx, Reg64::Rcx, Reg64::Rax);
-            let spr_done = em.jmp_rel32();
-            em.patch_here(spr_miss0);
-            em.patch_here(spr_miss1);
-            rc.emit_cold_spill(em);
-            emit_slow_call(em, pc);
-            em.load64(Reg64::Rdx, Reg64::R12, (dst as i32) * 16);
-            rc.emit_cold_reload(em);
-            em.patch_here(done);
-            em.patch_here(spr_done);
+            let resume = cold.hot_base + em.pos();
+            cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
+            cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
+            cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
+            cold.em
+                .jcc_abs_cache_offset(Jcc::B, cold.cold_base, ram_hit);
+            cold.em.test_rr64(Reg64::R14, Reg64::R14);
+            let spr_miss0 = cold.em.jcc_rel32(Jcc::E);
+            cold.em.sub_ri32(Reg64::Rax, 0x7000_0000);
+            cold.em.cmp_ri32(Reg64::Rax, 0x3FF0);
+            let spr_miss1 = cold.em.jae_rel32();
+            cold.em.load64(Reg64::Rcx, Reg64::Rbx, 88);
+            cold.em.load64_indexed(Reg64::Rdx, Reg64::Rcx, Reg64::Rax);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
+            cold.em.patch_here(spr_miss0);
+            cold.em.patch_here(spr_miss1);
+            rc.emit_cold_spill(&mut cold.em);
+            emit_slow_call(&mut cold.em, pc);
+            cold.em.load64(Reg64::Rdx, Reg64::R12, (dst as i32) * 16);
+            rc.emit_cold_reload(&mut cold.em);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
             let d = rc.write_gpr(em, dst);
             em.mov_rr64(d, Reg64::Rdx);
             *native_ops += 1;
@@ -1068,32 +1596,32 @@ fn emit_ir_op(
             }
             let s = rc.read_gpr(em, src);
             em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.and_ri32(Reg64::Rcx, 0xDFFF_FFFF);
+            em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
             em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            let slow = em.jae_rel32();
-            let ram_hit = em.pos();
+            let cold_entry = cold.cold_base + cold.em.pos();
+            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
+            let ram_hit = cold.hot_base + em.pos();
             em.store64_indexed(Reg64::R13, Reg64::Rcx, s);
-            let done = em.jmp_rel32();
-            em.patch_here(slow);
-            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.sub_ri32(Reg64::Rcx, 0x3000_0000);
-            em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            em.jcc_to(Jcc::B, ram_hit);
-            em.test_rr64(Reg64::R14, Reg64::R14);
-            let spr_miss0 = em.jcc_rel32(Jcc::E);
-            em.sub_ri32(Reg64::Rax, 0x7000_0000);
-            em.cmp_ri32(Reg64::Rax, 0x3FF0);
-            let spr_miss1 = em.jae_rel32();
-            em.load64(Reg64::Rcx, Reg64::Rbx, 88);
-            em.store64_indexed(Reg64::Rcx, Reg64::Rax, s);
-            let spr_done = em.jmp_rel32();
-            em.patch_here(spr_miss0);
-            em.patch_here(spr_miss1);
-            rc.emit_cold_spill(em);
-            emit_slow_call(em, pc);
-            rc.emit_cold_reload(em);
-            em.patch_here(done);
-            em.patch_here(spr_done);
+            let resume = cold.hot_base + em.pos();
+            cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
+            cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
+            cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
+            cold.em
+                .jcc_abs_cache_offset(Jcc::B, cold.cold_base, ram_hit);
+            cold.em.test_rr64(Reg64::R14, Reg64::R14);
+            let spr_miss0 = cold.em.jcc_rel32(Jcc::E);
+            cold.em.sub_ri32(Reg64::Rax, 0x7000_0000);
+            cold.em.cmp_ri32(Reg64::Rax, 0x3FF0);
+            let spr_miss1 = cold.em.jae_rel32();
+            cold.em.load64(Reg64::Rcx, Reg64::Rbx, 88);
+            cold.em.store64_indexed(Reg64::Rcx, Reg64::Rax, s);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
+            cold.em.patch_here(spr_miss0);
+            cold.em.patch_here(spr_miss1);
+            rc.emit_cold_spill(&mut cold.em);
+            emit_slow_call(&mut cold.em, pc);
+            rc.emit_cold_reload(&mut cold.em);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
             *native_ops += 1;
         }
         IrOp::Lq {
@@ -1109,32 +1637,32 @@ fn emit_ir_op(
             }
             em.and_ri32(Reg64::Rax, !0xF);
             em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.and_ri32(Reg64::Rcx, 0xDFFF_FFFF);
+            em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
             em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            let slow = em.jae_rel32();
-            let ram_hit = em.pos();
+            let cold_entry = cold.cold_base + cold.em.pos();
+            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
+            let ram_hit = cold.hot_base + em.pos();
             em.movdqu_load_indexed(0, Reg64::R13, Reg64::Rcx);
             em.movdqu_store(Reg64::R12, (dst as i32) * 16, 0);
-            let done = em.jmp_rel32();
-            em.patch_here(slow);
-            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.sub_ri32(Reg64::Rcx, 0x3000_0000);
-            em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            em.jcc_to(Jcc::B, ram_hit);
-            em.test_rr64(Reg64::R14, Reg64::R14);
-            let spr_miss0 = em.jcc_rel32(Jcc::E);
-            em.sub_ri32(Reg64::Rax, 0x7000_0000);
-            em.cmp_ri32(Reg64::Rax, 0x3FF0);
-            let spr_miss1 = em.jae_rel32();
-            em.load64(Reg64::Rcx, Reg64::Rbx, 88);
-            em.movdqu_load_indexed(0, Reg64::Rcx, Reg64::Rax);
-            em.movdqu_store(Reg64::R12, (dst as i32) * 16, 0);
-            let spr_done = em.jmp_rel32();
-            em.patch_here(spr_miss0);
-            em.patch_here(spr_miss1);
-            emit_slow_call(em, pc);
-            em.patch_here(done);
-            em.patch_here(spr_done);
+            let resume = cold.hot_base + em.pos();
+            cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
+            cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
+            cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
+            cold.em
+                .jcc_abs_cache_offset(Jcc::B, cold.cold_base, ram_hit);
+            cold.em.test_rr64(Reg64::R14, Reg64::R14);
+            let spr_miss0 = cold.em.jcc_rel32(Jcc::E);
+            cold.em.sub_ri32(Reg64::Rax, 0x7000_0000);
+            cold.em.cmp_ri32(Reg64::Rax, 0x3FF0);
+            let spr_miss1 = cold.em.jae_rel32();
+            cold.em.load64(Reg64::Rcx, Reg64::Rbx, 88);
+            cold.em.movdqu_load_indexed(0, Reg64::Rcx, Reg64::Rax);
+            cold.em.movdqu_store(Reg64::R12, (dst as i32) * 16, 0);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
+            cold.em.patch_here(spr_miss0);
+            cold.em.patch_here(spr_miss1);
+            emit_slow_call(&mut cold.em, pc);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
             *native_ops += 1;
         }
         IrOp::Sq {
@@ -1150,32 +1678,32 @@ fn emit_ir_op(
             }
             em.and_ri32(Reg64::Rax, !0xF);
             em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.and_ri32(Reg64::Rcx, 0xDFFF_FFFF);
+            em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
             em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            let slow = em.jae_rel32();
-            let ram_hit = em.pos();
+            let cold_entry = cold.cold_base + cold.em.pos();
+            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
+            let ram_hit = cold.hot_base + em.pos();
             em.movdqu_load(0, Reg64::R12, (src as i32) * 16);
             em.movdqu_store_indexed(Reg64::R13, Reg64::Rcx, 0);
-            let done = em.jmp_rel32();
-            em.patch_here(slow);
-            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.sub_ri32(Reg64::Rcx, 0x3000_0000);
-            em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            em.jcc_to(Jcc::B, ram_hit);
-            em.test_rr64(Reg64::R14, Reg64::R14);
-            let spr_miss0 = em.jcc_rel32(Jcc::E);
-            em.sub_ri32(Reg64::Rax, 0x7000_0000);
-            em.cmp_ri32(Reg64::Rax, 0x3FF0);
-            let spr_miss1 = em.jae_rel32();
-            em.load64(Reg64::Rcx, Reg64::Rbx, 88);
-            em.movdqu_load(0, Reg64::R12, (src as i32) * 16);
-            em.movdqu_store_indexed(Reg64::Rcx, Reg64::Rax, 0);
-            let spr_done = em.jmp_rel32();
-            em.patch_here(spr_miss0);
-            em.patch_here(spr_miss1);
-            emit_slow_call(em, pc);
-            em.patch_here(done);
-            em.patch_here(spr_done);
+            let resume = cold.hot_base + em.pos();
+            cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
+            cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
+            cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
+            cold.em
+                .jcc_abs_cache_offset(Jcc::B, cold.cold_base, ram_hit);
+            cold.em.test_rr64(Reg64::R14, Reg64::R14);
+            let spr_miss0 = cold.em.jcc_rel32(Jcc::E);
+            cold.em.sub_ri32(Reg64::Rax, 0x7000_0000);
+            cold.em.cmp_ri32(Reg64::Rax, 0x3FF0);
+            let spr_miss1 = cold.em.jae_rel32();
+            cold.em.load64(Reg64::Rcx, Reg64::Rbx, 88);
+            cold.em.movdqu_load(0, Reg64::R12, (src as i32) * 16);
+            cold.em.movdqu_store_indexed(Reg64::Rcx, Reg64::Rax, 0);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
+            cold.em.patch_here(spr_miss0);
+            cold.em.patch_here(spr_miss1);
+            emit_slow_call(&mut cold.em, pc);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
             *native_ops += 1;
         }
         IrOp::Slt { dst, lhs, rhs } | IrOp::Sltu { dst, lhs, rhs } => {
@@ -1284,36 +1812,36 @@ fn emit_ir_op(
                 em.add_ri32(Reg64::Rax, offset as i32);
             }
             em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.and_ri32(Reg64::Rcx, 0xDFFF_FFFF);
+            em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
             em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            let slow = em.jae_rel32();
-            let ram_hit = em.pos();
+            let cold_entry = cold.cold_base + cold.em.pos();
+            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
+            let ram_hit = cold.hot_base + em.pos();
             em.load32_indexed(Reg64::Rdx, Reg64::R13, Reg64::Rcx);
             em.load64(Reg64::R10, Reg64::Rbx, 48);
             em.store32(Reg64::R10, (ft as i32) * 4, Reg64::Rdx);
-            let done = em.jmp_rel32();
-            em.patch_here(slow);
-            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.sub_ri32(Reg64::Rcx, 0x3000_0000);
-            em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            em.jcc_to(Jcc::B, ram_hit);
-            em.test_rr64(Reg64::R14, Reg64::R14);
-            let spr_miss0 = em.jcc_rel32(Jcc::E);
-            em.sub_ri32(Reg64::Rax, 0x7000_0000);
-            em.cmp_ri32(Reg64::Rax, 0x3FF0);
-            let spr_miss1 = em.jae_rel32();
-            em.load64(Reg64::Rcx, Reg64::Rbx, 88);
-            em.load32_indexed(Reg64::Rdx, Reg64::Rcx, Reg64::Rax);
-            em.load64(Reg64::R10, Reg64::Rbx, 48);
-            em.store32(Reg64::R10, (ft as i32) * 4, Reg64::Rdx);
-            let spr_done = em.jmp_rel32();
-            em.patch_here(spr_miss0);
-            em.patch_here(spr_miss1);
-            rc.emit_cold_spill(em);
-            emit_slow_call(em, pc);
-            rc.emit_cold_reload(em);
-            em.patch_here(done);
-            em.patch_here(spr_done);
+            let resume = cold.hot_base + em.pos();
+            cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
+            cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
+            cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
+            cold.em
+                .jcc_abs_cache_offset(Jcc::B, cold.cold_base, ram_hit);
+            cold.em.test_rr64(Reg64::R14, Reg64::R14);
+            let spr_miss0 = cold.em.jcc_rel32(Jcc::E);
+            cold.em.sub_ri32(Reg64::Rax, 0x7000_0000);
+            cold.em.cmp_ri32(Reg64::Rax, 0x3FF0);
+            let spr_miss1 = cold.em.jae_rel32();
+            cold.em.load64(Reg64::Rcx, Reg64::Rbx, 88);
+            cold.em.load32_indexed(Reg64::Rdx, Reg64::Rcx, Reg64::Rax);
+            cold.em.load64(Reg64::R10, Reg64::Rbx, 48);
+            cold.em.store32(Reg64::R10, (ft as i32) * 4, Reg64::Rdx);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
+            cold.em.patch_here(spr_miss0);
+            cold.em.patch_here(spr_miss1);
+            rc.emit_cold_spill(&mut cold.em);
+            emit_slow_call(&mut cold.em, pc);
+            rc.emit_cold_reload(&mut cold.em);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
             *native_ops += 1;
         }
         IrOp::Swc1 {
@@ -1328,36 +1856,36 @@ fn emit_ir_op(
                 em.add_ri32(Reg64::Rax, offset as i32);
             }
             em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.and_ri32(Reg64::Rcx, 0xDFFF_FFFF);
+            em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
             em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            let slow = em.jae_rel32();
-            let ram_hit = em.pos();
+            let cold_entry = cold.cold_base + cold.em.pos();
+            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
+            let ram_hit = cold.hot_base + em.pos();
             em.load64(Reg64::R10, Reg64::Rbx, 48);
             em.load32(Reg64::Rdx, Reg64::R10, (ft as i32) * 4);
             em.store32_indexed(Reg64::R13, Reg64::Rcx, Reg64::Rdx);
-            let done = em.jmp_rel32();
-            em.patch_here(slow);
-            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.sub_ri32(Reg64::Rcx, 0x3000_0000);
-            em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            em.jcc_to(Jcc::B, ram_hit);
-            em.test_rr64(Reg64::R14, Reg64::R14);
-            let spr_miss0 = em.jcc_rel32(Jcc::E);
-            em.sub_ri32(Reg64::Rax, 0x7000_0000);
-            em.cmp_ri32(Reg64::Rax, 0x3FF0);
-            let spr_miss1 = em.jae_rel32();
-            em.load64(Reg64::Rcx, Reg64::Rbx, 88);
-            em.load64(Reg64::R10, Reg64::Rbx, 48);
-            em.load32(Reg64::Rdx, Reg64::R10, (ft as i32) * 4);
-            em.store32_indexed(Reg64::Rcx, Reg64::Rax, Reg64::Rdx);
-            let spr_done = em.jmp_rel32();
-            em.patch_here(spr_miss0);
-            em.patch_here(spr_miss1);
-            rc.emit_cold_spill(em);
-            emit_slow_call(em, pc);
-            rc.emit_cold_reload(em);
-            em.patch_here(done);
-            em.patch_here(spr_done);
+            let resume = cold.hot_base + em.pos();
+            cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
+            cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
+            cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
+            cold.em
+                .jcc_abs_cache_offset(Jcc::B, cold.cold_base, ram_hit);
+            cold.em.test_rr64(Reg64::R14, Reg64::R14);
+            let spr_miss0 = cold.em.jcc_rel32(Jcc::E);
+            cold.em.sub_ri32(Reg64::Rax, 0x7000_0000);
+            cold.em.cmp_ri32(Reg64::Rax, 0x3FF0);
+            let spr_miss1 = cold.em.jae_rel32();
+            cold.em.load64(Reg64::Rcx, Reg64::Rbx, 88);
+            cold.em.load64(Reg64::R10, Reg64::Rbx, 48);
+            cold.em.load32(Reg64::Rdx, Reg64::R10, (ft as i32) * 4);
+            cold.em.store32_indexed(Reg64::Rcx, Reg64::Rax, Reg64::Rdx);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
+            cold.em.patch_here(spr_miss0);
+            cold.em.patch_here(spr_miss1);
+            rc.emit_cold_spill(&mut cold.em);
+            emit_slow_call(&mut cold.em, pc);
+            rc.emit_cold_reload(&mut cold.em);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
             *native_ops += 1;
         }
         IrOp::XorI64 { dst, src, imm } => {
@@ -1510,10 +2038,11 @@ fn emit_ir_op(
                 em.add_ri32(Reg64::Rax, offset as i32);
             }
             em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.and_ri32(Reg64::Rcx, 0xDFFF_FFFF);
+            em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
             em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            let slow = em.jae_rel32();
-            let ram_hit = em.pos();
+            let cold_entry = cold.cold_base + cold.em.pos();
+            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
+            let ram_hit = cold.hot_base + em.pos();
             match op {
                 IrOp::Lb { .. } => em.load8_sx_indexed(Reg64::Rdx, Reg64::R13, Reg64::Rcx),
                 IrOp::Lbu { .. } => em.load8_zx_indexed(Reg64::Rdx, Reg64::R13, Reg64::Rcx),
@@ -1521,34 +2050,37 @@ fn emit_ir_op(
                 IrOp::Lhu { .. } => em.load16_zx_indexed(Reg64::Rdx, Reg64::R13, Reg64::Rcx),
                 _ => unreachable!(),
             }
-            let done = em.jmp_rel32();
-            em.patch_here(slow);
-            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.sub_ri32(Reg64::Rcx, 0x3000_0000);
-            em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            em.jcc_to(Jcc::B, ram_hit);
-            em.test_rr64(Reg64::R14, Reg64::R14);
-            let spr_miss0 = em.jcc_rel32(Jcc::E);
-            em.sub_ri32(Reg64::Rax, 0x7000_0000);
-            em.cmp_ri32(Reg64::Rax, 0x3FF0);
-            let spr_miss1 = em.jae_rel32();
-            em.load64(Reg64::Rcx, Reg64::Rbx, 88);
+            let resume = cold.hot_base + em.pos();
+            cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
+            cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
+            cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
+            cold.em
+                .jcc_abs_cache_offset(Jcc::B, cold.cold_base, ram_hit);
+            cold.em.test_rr64(Reg64::R14, Reg64::R14);
+            let spr_miss0 = cold.em.jcc_rel32(Jcc::E);
+            cold.em.sub_ri32(Reg64::Rax, 0x7000_0000);
+            cold.em.cmp_ri32(Reg64::Rax, 0x3FF0);
+            let spr_miss1 = cold.em.jae_rel32();
+            cold.em.load64(Reg64::Rcx, Reg64::Rbx, 88);
             match op {
-                IrOp::Lb { .. } => em.load8_sx_indexed(Reg64::Rdx, Reg64::Rcx, Reg64::Rax),
-                IrOp::Lbu { .. } => em.load8_zx_indexed(Reg64::Rdx, Reg64::Rcx, Reg64::Rax),
-                IrOp::Lh { .. } => em.load16_sx_indexed(Reg64::Rdx, Reg64::Rcx, Reg64::Rax),
-                IrOp::Lhu { .. } => em.load16_zx_indexed(Reg64::Rdx, Reg64::Rcx, Reg64::Rax),
+                IrOp::Lb { .. } => cold.em.load8_sx_indexed(Reg64::Rdx, Reg64::Rcx, Reg64::Rax),
+                IrOp::Lbu { .. } => cold.em.load8_zx_indexed(Reg64::Rdx, Reg64::Rcx, Reg64::Rax),
+                IrOp::Lh { .. } => cold
+                    .em
+                    .load16_sx_indexed(Reg64::Rdx, Reg64::Rcx, Reg64::Rax),
+                IrOp::Lhu { .. } => cold
+                    .em
+                    .load16_zx_indexed(Reg64::Rdx, Reg64::Rcx, Reg64::Rax),
                 _ => unreachable!(),
             }
-            let spr_done = em.jmp_rel32();
-            em.patch_here(spr_miss0);
-            em.patch_here(spr_miss1);
-            rc.emit_cold_spill(em);
-            emit_slow_call(em, pc);
-            em.load64(Reg64::Rdx, Reg64::R12, (dst as i32) * 16);
-            rc.emit_cold_reload(em);
-            em.patch_here(done);
-            em.patch_here(spr_done);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
+            cold.em.patch_here(spr_miss0);
+            cold.em.patch_here(spr_miss1);
+            rc.emit_cold_spill(&mut cold.em);
+            emit_slow_call(&mut cold.em, pc);
+            cold.em.load64(Reg64::Rdx, Reg64::R12, (dst as i32) * 16);
+            rc.emit_cold_reload(&mut cold.em);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
             let d = rc.write_gpr(em, dst);
             em.mov_rr64(d, Reg64::Rdx);
             *native_ops += 1;
@@ -1573,40 +2105,40 @@ fn emit_ir_op(
             let s = rc.read_gpr(em, src);
             em.mov_rr32(Reg64::R10, s);
             em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.and_ri32(Reg64::Rcx, 0xDFFF_FFFF);
+            em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
             em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            let slow = em.jae_rel32();
-            let ram_hit = em.pos();
+            let cold_entry = cold.cold_base + cold.em.pos();
+            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
+            let ram_hit = cold.hot_base + em.pos();
             match op {
                 IrOp::Sb { .. } => em.store8_indexed(Reg64::R13, Reg64::Rcx, Reg64::R10),
                 IrOp::Sh { .. } => em.store16_indexed(Reg64::R13, Reg64::Rcx, Reg64::R10),
                 _ => unreachable!(),
             }
-            let done = em.jmp_rel32();
-            em.patch_here(slow);
-            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.sub_ri32(Reg64::Rcx, 0x3000_0000);
-            em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            em.jcc_to(Jcc::B, ram_hit);
-            em.test_rr64(Reg64::R14, Reg64::R14);
-            let spr_miss0 = em.jcc_rel32(Jcc::E);
-            em.sub_ri32(Reg64::Rax, 0x7000_0000);
-            em.cmp_ri32(Reg64::Rax, 0x3FF0);
-            let spr_miss1 = em.jae_rel32();
-            em.load64(Reg64::Rcx, Reg64::Rbx, 88);
+            let resume = cold.hot_base + em.pos();
+            cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
+            cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
+            cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
+            cold.em
+                .jcc_abs_cache_offset(Jcc::B, cold.cold_base, ram_hit);
+            cold.em.test_rr64(Reg64::R14, Reg64::R14);
+            let spr_miss0 = cold.em.jcc_rel32(Jcc::E);
+            cold.em.sub_ri32(Reg64::Rax, 0x7000_0000);
+            cold.em.cmp_ri32(Reg64::Rax, 0x3FF0);
+            let spr_miss1 = cold.em.jae_rel32();
+            cold.em.load64(Reg64::Rcx, Reg64::Rbx, 88);
             match op {
-                IrOp::Sb { .. } => em.store8_indexed(Reg64::Rcx, Reg64::Rax, Reg64::R10),
-                IrOp::Sh { .. } => em.store16_indexed(Reg64::Rcx, Reg64::Rax, Reg64::R10),
+                IrOp::Sb { .. } => cold.em.store8_indexed(Reg64::Rcx, Reg64::Rax, Reg64::R10),
+                IrOp::Sh { .. } => cold.em.store16_indexed(Reg64::Rcx, Reg64::Rax, Reg64::R10),
                 _ => unreachable!(),
             }
-            let spr_done = em.jmp_rel32();
-            em.patch_here(spr_miss0);
-            em.patch_here(spr_miss1);
-            rc.emit_cold_spill(em);
-            emit_slow_call(em, pc);
-            rc.emit_cold_reload(em);
-            em.patch_here(done);
-            em.patch_here(spr_done);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
+            cold.em.patch_here(spr_miss0);
+            cold.em.patch_here(spr_miss1);
+            rc.emit_cold_spill(&mut cold.em);
+            emit_slow_call(&mut cold.em, pc);
+            rc.emit_cold_reload(&mut cold.em);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
             *native_ops += 1;
         }
         IrOp::FAddAS { fs, ft } | IrOp::FSubAS { fs, ft } | IrOp::FMulAS { fs, ft } => {
@@ -1804,35 +2336,417 @@ fn emit_ir_op(
                 em.add_ri32(Reg64::Rax, offset as i32);
             }
             em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.and_ri32(Reg64::Rcx, 0xDFFF_FFFF);
+            em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
             em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            let slow = em.jae_rel32();
-            let ram_hit = em.pos();
+            let cold_entry = cold.cold_base + cold.em.pos();
+            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
+            let ram_hit = cold.hot_base + em.pos();
             em.load32_indexed(Reg64::Rdx, Reg64::R13, Reg64::Rcx);
-            let done = em.jmp_rel32();
-            em.patch_here(slow);
-            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.sub_ri32(Reg64::Rcx, 0x3000_0000);
-            em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            em.jcc_to(Jcc::B, ram_hit);
-            em.test_rr64(Reg64::R14, Reg64::R14);
-            let spr_miss0 = em.jcc_rel32(Jcc::E);
-            em.sub_ri32(Reg64::Rax, 0x7000_0000);
-            em.cmp_ri32(Reg64::Rax, 0x3FF0);
-            let spr_miss1 = em.jae_rel32();
-            em.load64(Reg64::Rcx, Reg64::Rbx, 88);
-            em.load32_indexed(Reg64::Rdx, Reg64::Rcx, Reg64::Rax);
-            let spr_done = em.jmp_rel32();
-            em.patch_here(spr_miss0);
-            em.patch_here(spr_miss1);
-            rc.emit_cold_spill(em);
-            emit_slow_call(em, pc);
-            em.load64(Reg64::Rdx, Reg64::R12, (dst as i32) * 16);
-            rc.emit_cold_reload(em);
-            em.patch_here(done);
-            em.patch_here(spr_done);
+            let resume = cold.hot_base + em.pos();
+            cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
+            cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
+            cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
+            cold.em
+                .jcc_abs_cache_offset(Jcc::B, cold.cold_base, ram_hit);
+            cold.em.test_rr64(Reg64::R14, Reg64::R14);
+            let spr_miss0 = cold.em.jcc_rel32(Jcc::E);
+            cold.em.sub_ri32(Reg64::Rax, 0x7000_0000);
+            cold.em.cmp_ri32(Reg64::Rax, 0x3FF0);
+            let spr_miss1 = cold.em.jae_rel32();
+            cold.em.load64(Reg64::Rcx, Reg64::Rbx, 88);
+            cold.em.load32_indexed(Reg64::Rdx, Reg64::Rcx, Reg64::Rax);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
+            cold.em.patch_here(spr_miss0);
+            cold.em.patch_here(spr_miss1);
+            rc.emit_cold_spill(&mut cold.em);
+            emit_slow_call(&mut cold.em, pc);
+            cold.em.load64(Reg64::Rdx, Reg64::R12, (dst as i32) * 16);
+            rc.emit_cold_reload(&mut cold.em);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
             let d = rc.write_gpr(em, dst);
             em.mov_rr64(d, Reg64::Rdx);
+            *native_ops += 1;
+        }
+        IrOp::Lqc2 {
+            pc,
+            ft,
+            base,
+            offset,
+        } => {
+            let b = rc.read_gpr(em, base);
+            em.mov_rr32(Reg64::Rax, b);
+            if offset != 0 {
+                em.add_ri32(Reg64::Rax, offset as i32);
+            }
+            em.and_ri32(Reg64::Rax, !0xF);
+            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
+            em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
+            em.cmp_rr32(Reg64::Rcx, Reg64::R14);
+            let cold_entry = cold.cold_base + cold.em.pos();
+            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
+            let ram_hit = cold.hot_base + em.pos();
+            if ft != 0 {
+                em.movups_load_indexed(0, Reg64::R13, Reg64::Rcx);
+                em.load64(Reg64::R10, Reg64::Rbx, 104); // vu0_vf_ptr
+                em.movups_store(Reg64::R10, (ft as i32) * 16, 0);
+            }
+            let resume = cold.hot_base + em.pos();
+            cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
+            cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
+            cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
+            cold.em
+                .jcc_abs_cache_offset(Jcc::B, cold.cold_base, ram_hit);
+            cold.em.test_rr64(Reg64::R14, Reg64::R14);
+            let spr_miss0 = cold.em.jcc_rel32(Jcc::E);
+            cold.em.sub_ri32(Reg64::Rax, 0x7000_0000);
+            cold.em.cmp_ri32(Reg64::Rax, 0x3FF0);
+            let spr_miss1 = cold.em.jae_rel32();
+            if ft != 0 {
+                cold.em.load64(Reg64::Rcx, Reg64::Rbx, 88);
+                cold.em.movups_load_indexed(0, Reg64::Rcx, Reg64::Rax);
+                cold.em.load64(Reg64::R10, Reg64::Rbx, 104);
+                cold.em.movups_store(Reg64::R10, (ft as i32) * 16, 0);
+            }
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
+            cold.em.patch_here(spr_miss0);
+            cold.em.patch_here(spr_miss1);
+            rc.emit_cold_spill(&mut cold.em);
+            emit_slow_call(&mut cold.em, pc);
+            rc.emit_cold_reload(&mut cold.em);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
+            *native_ops += 1;
+        }
+        IrOp::Sqc2 {
+            pc,
+            ft,
+            base,
+            offset,
+        } => {
+            let b = rc.read_gpr(em, base);
+            em.mov_rr32(Reg64::Rax, b);
+            if offset != 0 {
+                em.add_ri32(Reg64::Rax, offset as i32);
+            }
+            em.and_ri32(Reg64::Rax, !0xF);
+            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
+            em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
+            em.cmp_rr32(Reg64::Rcx, Reg64::R14);
+            let cold_entry = cold.cold_base + cold.em.pos();
+            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
+            let ram_hit = cold.hot_base + em.pos();
+            em.load64(Reg64::R10, Reg64::Rbx, 104); // vu0_vf_ptr
+            em.movups_load(0, Reg64::R10, (ft as i32) * 16);
+            em.movups_store_indexed(Reg64::R13, Reg64::Rcx, 0);
+            let resume = cold.hot_base + em.pos();
+            cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
+            cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
+            cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
+            cold.em
+                .jcc_abs_cache_offset(Jcc::B, cold.cold_base, ram_hit);
+            cold.em.test_rr64(Reg64::R14, Reg64::R14);
+            let spr_miss0 = cold.em.jcc_rel32(Jcc::E);
+            cold.em.sub_ri32(Reg64::Rax, 0x7000_0000);
+            cold.em.cmp_ri32(Reg64::Rax, 0x3FF0);
+            let spr_miss1 = cold.em.jae_rel32();
+            cold.em.load64(Reg64::Rcx, Reg64::Rbx, 88);
+            cold.em.load64(Reg64::R10, Reg64::Rbx, 104);
+            cold.em.movups_load(0, Reg64::R10, (ft as i32) * 16);
+            cold.em.movups_store_indexed(Reg64::Rcx, Reg64::Rax, 0);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
+            cold.em.patch_here(spr_miss0);
+            cold.em.patch_here(spr_miss1);
+            rc.emit_cold_spill(&mut cold.em);
+            emit_slow_call(&mut cold.em, pc);
+            rc.emit_cold_reload(&mut cold.em);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
+            *native_ops += 1;
+        }
+        IrOp::Qmfc2 { rt, rd } => {
+            if rt != 0 {
+                rc.flush_and_evict(em, rt);
+                em.load64(Reg64::R10, Reg64::Rbx, 104); // vu0_vf_ptr
+                em.movdqu_load(0, Reg64::R10, (rd as i32) * 16);
+                em.movdqu_store(Reg64::R12, (rt as i32) * 16, 0);
+            }
+            *native_ops += 1;
+        }
+        IrOp::Qmtc2 { rt, rd } => {
+            if rd != 0 {
+                rc.flush_and_evict(em, rt);
+                em.movdqu_load(0, Reg64::R12, (rt as i32) * 16);
+                em.load64(Reg64::R10, Reg64::Rbx, 104); // vu0_vf_ptr
+                em.movdqu_store(Reg64::R10, (rd as i32) * 16, 0);
+            }
+            *native_ops += 1;
+        }
+        IrOp::Vu0Macro { word } => {
+            em.load64(Reg64::R10, Reg64::Rbx, 104); // vu0_vf_ptr
+            em.load64(Reg64::Rdx, Reg64::Rbx, 112); // vu0_acc_ptr
+            crate::vu_jit::emit_vu0_macro_native(em, word, Reg64::R10, Reg64::Rdx);
+            *native_ops += 1;
+        }
+        IrOp::Mfc0 { rt, rd } => {
+            em.load64(Reg64::R10, Reg64::Rbx, 136); // cop0_ptr
+            em.load32(Reg64::Rax, Reg64::R10, (rd as i32) * 4);
+            if rd == 9 {
+                // Live COP0.Count = base_cop0_9 + (budget - r15)
+                em.load32(Reg64::Rcx, Reg64::Rbx, 44); // budget
+                em.sub_rr32(Reg64::Rcx, Reg64::R15); // executed so far
+                em.add_rr32(Reg64::Rax, Reg64::Rcx);
+            }
+            em.movsxd_rr(Reg64::Rax, Reg64::Rax);
+            let d = rc.write_gpr(em, rt);
+            em.mov_rr64(d, Reg64::Rax);
+            *native_ops += 1;
+        }
+        IrOp::MmiPack { kind, dst, rs, rt } => {
+            rc.flush_and_evict(em, rs);
+            rc.flush_and_evict(em, rt);
+            rc.flush_and_evict(em, dst);
+            em.movdqu_load(0, Reg64::R12, (rt as i32) * 16);
+            em.movdqu_load(1, Reg64::R12, (rs as i32) * 16);
+            match kind {
+                MmiPackKind::Ppacw => {
+                    // [rt.w0, rt.w2, rs.w0, rs.w2]
+                    em.shufps_rri(0, 1, 0x88);
+                }
+                MmiPackKind::Ppach => {
+                    // Sign-extend low 16 bits of each 32-bit lane so packssdw never saturates
+                    em.pshift_d_imm(0, 6, 16);
+                    em.pshift_d_imm(0, 4, 16);
+                    em.pshift_d_imm(1, 6, 16);
+                    em.pshift_d_imm(1, 4, 16);
+                    em.packssdw_rr(0, 1);
+                }
+                MmiPackKind::Ppacb => {
+                    // Zero-extend low 8 bits of each 16-bit lane so packuswb never saturates
+                    em.pshift_w_imm(0, 6, 8);
+                    em.pshift_w_imm(0, 2, 8);
+                    em.pshift_w_imm(1, 6, 8);
+                    em.pshift_w_imm(1, 2, 8);
+                    em.packuswb_rr(0, 1);
+                }
+                MmiPackKind::Pinteh => {
+                    // Interleave low 16 bits of each 32-bit word: [rt.h0, rs.h0, rt.h2, rs.h2, ...]
+                    em.pshift_d_imm(0, 6, 16);
+                    em.pshift_d_imm(0, 2, 16);
+                    em.pshift_d_imm(1, 6, 16);
+                    em.por_rr(0, 1);
+                }
+            }
+            em.movdqu_store(Reg64::R12, (dst as i32) * 16, 0);
+            *native_ops += 1;
+        }
+        IrOp::MmiShuffle { kind, dst, rt } => {
+            rc.flush_and_evict(em, rt);
+            rc.flush_and_evict(em, dst);
+            em.movdqu_load(0, Reg64::R12, (rt as i32) * 16);
+            match kind {
+                MmiShuffleKind::Prevh => {
+                    em.pshuflw_rri(0, 0, 0x1B);
+                    em.pshufhw_rri(0, 0, 0x1B);
+                }
+                MmiShuffleKind::Pcpyh => {
+                    em.pshuflw_rri(0, 0, 0x00);
+                    em.pshufhw_rri(0, 0, 0x00);
+                }
+                MmiShuffleKind::Pexeh => {
+                    em.pshuflw_rri(0, 0, 0xC6);
+                    em.pshufhw_rri(0, 0, 0xC6);
+                }
+                MmiShuffleKind::Pexch => {
+                    em.pshuflw_rri(0, 0, 0xD8);
+                    em.pshufhw_rri(0, 0, 0xD8);
+                }
+                MmiShuffleKind::Pexew => em.pshufd_rri(0, 0, 0xC6),
+                MmiShuffleKind::Pexcw => em.pshufd_rri(0, 0, 0xD8),
+                MmiShuffleKind::Prot3w => em.pshufd_rri(0, 0, 0xC9),
+            }
+            em.movdqu_store(Reg64::R12, (dst as i32) * 16, 0);
+            *native_ops += 1;
+        }
+        IrOp::Qfsrv { dst, rs, rt } => {
+            rc.flush_and_evict(em, rs);
+            rc.flush_and_evict(em, rt);
+            rc.flush_and_evict(em, dst);
+            em.load64(Reg64::R10, Reg64::Rbx, 144); // sa_ptr
+            em.load32(Reg64::Rcx, Reg64::R10, 0);
+            em.and_ri32(Reg64::Rcx, 0x7F);
+            em.cmp_ri32(Reg64::Rcx, 64);
+            let ge64 = em.jcc_rel32(Jcc::Ae);
+            // sh < 64: (rt_lo, rt_hi) shifted right by cl, pulling in rs_lo
+            em.load64(Reg64::Rax, Reg64::R12, (rt as i32) * 16);
+            em.load64(Reg64::Rdx, Reg64::R12, (rt as i32) * 16 + 8);
+            em.load64(Reg64::R10, Reg64::R12, (rs as i32) * 16);
+            em.shrd64_cl(Reg64::Rax, Reg64::Rdx);
+            em.shrd64_cl(Reg64::Rdx, Reg64::R10);
+            let to_store = em.jmp_rel32();
+            em.patch_here(ge64);
+            // sh >= 64: (rt_hi, rs_lo) shifted right by (cl & 63), pulling in rs_hi
+            em.load64(Reg64::Rax, Reg64::R12, (rt as i32) * 16 + 8);
+            em.load64(Reg64::Rdx, Reg64::R12, (rs as i32) * 16);
+            em.load64(Reg64::R10, Reg64::R12, (rs as i32) * 16 + 8);
+            em.shrd64_cl(Reg64::Rax, Reg64::Rdx);
+            em.shrd64_cl(Reg64::Rdx, Reg64::R10);
+            em.patch_here(to_store);
+            em.store64(Reg64::R12, (dst as i32) * 16, Reg64::Rax);
+            em.store64(Reg64::R12, (dst as i32) * 16 + 8, Reg64::Rdx);
+            *native_ops += 1;
+        }
+        IrOp::Ldl {
+            pc,
+            dst,
+            base,
+            offset,
+        } => {
+            let b = rc.read_gpr(em, base);
+            em.mov_rr32(Reg64::Rax, b);
+            if offset != 0 {
+                em.add_ri32(Reg64::Rax, offset as i32);
+            }
+            let cur = rc.read_gpr(em, dst);
+            em.mov_rr32(Reg64::R10, Reg64::Rax);
+            em.and_ri32(Reg64::R10, 0x5FFF_FFF8);
+            em.cmp_rr32(Reg64::R10, Reg64::R14);
+            let cold_entry = cold.cold_base + cold.em.pos();
+            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
+            em.load64_indexed(Reg64::R10, Reg64::R13, Reg64::R10);
+            // shift = (7 - (addr & 7)) * 8
+            em.and_ri32(Reg64::Rax, 7);
+            em.mov_ri32(Reg64::Rcx, 7);
+            em.sub_rr32(Reg64::Rcx, Reg64::Rax);
+            em.shl_ri32(Reg64::Rcx, 3);
+            // mask = !(u64::MAX << shift)
+            em.mov_ri64(Reg64::Rdx, u64::MAX);
+            em.shl64_cl(Reg64::Rdx);
+            em.not64(Reg64::Rdx);
+            em.and_rr64(Reg64::Rdx, cur);
+            em.shl64_cl(Reg64::R10);
+            em.or_rr64(Reg64::Rdx, Reg64::R10);
+            let resume = cold.hot_base + em.pos();
+            rc.emit_cold_spill(&mut cold.em);
+            emit_slow_call(&mut cold.em, pc);
+            cold.em.load64(Reg64::Rdx, Reg64::R12, (dst as i32) * 16);
+            rc.emit_cold_reload(&mut cold.em);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
+            let d = rc.write_gpr(em, dst);
+            em.mov_rr64(d, Reg64::Rdx);
+            *native_ops += 1;
+        }
+        IrOp::Ldr {
+            pc,
+            dst,
+            base,
+            offset,
+        } => {
+            let b = rc.read_gpr(em, base);
+            em.mov_rr32(Reg64::Rax, b);
+            if offset != 0 {
+                em.add_ri32(Reg64::Rax, offset as i32);
+            }
+            let cur = rc.read_gpr(em, dst);
+            em.mov_rr32(Reg64::R10, Reg64::Rax);
+            em.and_ri32(Reg64::R10, 0x5FFF_FFF8);
+            em.cmp_rr32(Reg64::R10, Reg64::R14);
+            let cold_entry = cold.cold_base + cold.em.pos();
+            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
+            em.load64_indexed(Reg64::R10, Reg64::R13, Reg64::R10);
+            // shift = (addr & 7) * 8
+            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
+            em.and_ri32(Reg64::Rcx, 7);
+            em.shl_ri32(Reg64::Rcx, 3);
+            // mask = !(u64::MAX >> shift)
+            em.mov_ri64(Reg64::Rdx, u64::MAX);
+            em.shr64_cl(Reg64::Rdx);
+            em.not64(Reg64::Rdx);
+            em.and_rr64(Reg64::Rdx, cur);
+            em.shr64_cl(Reg64::R10);
+            em.or_rr64(Reg64::Rdx, Reg64::R10);
+            let resume = cold.hot_base + em.pos();
+            rc.emit_cold_spill(&mut cold.em);
+            emit_slow_call(&mut cold.em, pc);
+            cold.em.load64(Reg64::Rdx, Reg64::R12, (dst as i32) * 16);
+            rc.emit_cold_reload(&mut cold.em);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
+            let d = rc.write_gpr(em, dst);
+            em.mov_rr64(d, Reg64::Rdx);
+            *native_ops += 1;
+        }
+        IrOp::Sdl {
+            pc,
+            src,
+            base,
+            offset,
+        } => {
+            let b = rc.read_gpr(em, base);
+            em.mov_rr32(Reg64::Rax, b);
+            if offset != 0 {
+                em.add_ri32(Reg64::Rax, offset as i32);
+            }
+            let s = rc.read_gpr(em, src);
+            em.mov_rr32(Reg64::R10, Reg64::Rax);
+            em.and_ri32(Reg64::R10, 0x5FFF_FFF8);
+            em.cmp_rr32(Reg64::R10, Reg64::R14);
+            let cold_entry = cold.cold_base + cold.em.pos();
+            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
+            // shift = (7 - (addr & 7)) * 8
+            em.and_ri32(Reg64::Rax, 7);
+            em.mov_ri32(Reg64::Rcx, 7);
+            em.sub_rr32(Reg64::Rcx, Reg64::Rax);
+            em.shl_ri32(Reg64::Rcx, 3);
+            // mask = !(u64::MAX >> shift); val = (mem_v & mask) | (reg_v >> shift)
+            em.mov_ri64(Reg64::Rdx, u64::MAX);
+            em.shr64_cl(Reg64::Rdx);
+            em.not64(Reg64::Rdx);
+            em.load64_indexed(Reg64::Rax, Reg64::R13, Reg64::R10);
+            em.and_rr64(Reg64::Rax, Reg64::Rdx);
+            em.mov_rr64(Reg64::Rdx, s);
+            em.shr64_cl(Reg64::Rdx);
+            em.or_rr64(Reg64::Rax, Reg64::Rdx);
+            em.store64_indexed(Reg64::R13, Reg64::R10, Reg64::Rax);
+            let resume = cold.hot_base + em.pos();
+            rc.emit_cold_spill(&mut cold.em);
+            emit_slow_call(&mut cold.em, pc);
+            rc.emit_cold_reload(&mut cold.em);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
+            *native_ops += 1;
+        }
+        IrOp::Sdr {
+            pc,
+            src,
+            base,
+            offset,
+        } => {
+            let b = rc.read_gpr(em, base);
+            em.mov_rr32(Reg64::Rax, b);
+            if offset != 0 {
+                em.add_ri32(Reg64::Rax, offset as i32);
+            }
+            let s = rc.read_gpr(em, src);
+            em.mov_rr32(Reg64::R10, Reg64::Rax);
+            em.and_ri32(Reg64::R10, 0x5FFF_FFF8);
+            em.cmp_rr32(Reg64::R10, Reg64::R14);
+            let cold_entry = cold.cold_base + cold.em.pos();
+            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
+            // shift = (addr & 7) * 8
+            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
+            em.and_ri32(Reg64::Rcx, 7);
+            em.shl_ri32(Reg64::Rcx, 3);
+            // mask = !(u64::MAX << shift); val = (mem_v & mask) | (reg_v << shift)
+            em.mov_ri64(Reg64::Rdx, u64::MAX);
+            em.shl64_cl(Reg64::Rdx);
+            em.not64(Reg64::Rdx);
+            em.load64_indexed(Reg64::Rax, Reg64::R13, Reg64::R10);
+            em.and_rr64(Reg64::Rax, Reg64::Rdx);
+            em.mov_rr64(Reg64::Rdx, s);
+            em.shl64_cl(Reg64::Rdx);
+            em.or_rr64(Reg64::Rax, Reg64::Rdx);
+            em.store64_indexed(Reg64::R13, Reg64::R10, Reg64::Rax);
+            let resume = cold.hot_base + em.pos();
+            rc.emit_cold_spill(&mut cold.em);
+            emit_slow_call(&mut cold.em, pc);
+            rc.emit_cold_reload(&mut cold.em);
+            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
             *native_ops += 1;
         }
         IrOp::InterpretOne { pc } => {

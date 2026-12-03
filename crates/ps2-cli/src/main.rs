@@ -148,6 +148,15 @@ enum Command {
         /// Run N live steady-state frames submitting every completed frame to Vulkan and report FPS/latency.
         #[arg(long, default_value_t = 0)]
         bench_frames: u32,
+        /// Target Vulkan GPU selection (`auto`, `igpu`, `dgpu`, or a substring of `deviceName`).
+        #[arg(long, default_value = "auto")]
+        gpu: String,
+        /// Composite the built-in MangoHud-style resource/FPS/GPU overlay onto dumped Vulkan frames.
+        #[arg(long, default_value_t = false)]
+        hud: bool,
+        /// Optional path to capture 48 kHz stereo SPU2 PCM audio as a standard WAV file during `--bench-frames`.
+        #[arg(long)]
+        dump_wav: Option<PathBuf>,
     },
     /// Deterministic fast (~2-5 s) regression gate: 480i diff==0, NTSC/PAL pacing, SPU2 audio, emu_ms < budget, DMA-BUF probe.
     RegressionCheck {
@@ -219,6 +228,7 @@ fn write_ppm(path: &PathBuf, width: u32, height: u32, rgba: &[u8]) -> std::io::R
     std::fs::write(path, out)
 }
 
+#[allow(clippy::large_unopt_stack_frames)]
 fn run_cli(cli: Cli) -> Result<(), String> {
     match cli.cmd {
         Command::Inspect { file } => {
@@ -579,6 +589,9 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             fsr,
             fsr_sharpness,
             bench_frames,
+            gpu,
+            hud,
+            dump_wav,
         } => {
             let (mut machine, report) = load_machine_and_report(file.as_ref())?;
             if let Some(iso_path) = &iso {
@@ -648,6 +661,10 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                         "down" => ps2_core::sio2::button::DOWN,
                         "left" => ps2_core::sio2::button::LEFT,
                         "right" => ps2_core::sio2::button::RIGHT,
+                        "l1" => ps2_core::sio2::button::L1,
+                        "l2" => ps2_core::sio2::button::L2,
+                        "r1" => ps2_core::sio2::button::R1,
+                        "r2" => ps2_core::sio2::button::R2,
                         other => return Err(format!("unknown button '{other}' in --press-seq")),
                     };
                     seq_events.push((cyc, hold, mask));
@@ -987,8 +1004,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     .filter(|dc| dc.vertex_count == 3)
                     .map(|dc| {
                         let [a, b, c] = dc.vertices;
-                        let area = ((b.fx - a.fx) * (c.fy - a.fy)
-                            - (c.fx - a.fx) * (b.fy - a.fy))
+                        let area = ((b.fx - a.fx) * (c.fy - a.fy) - (c.fx - a.fx) * (b.fy - a.fy))
                             .abs()
                             * 0.5;
                         (area, dc)
@@ -1012,30 +1028,106 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                         dc.alpha_1.b,
                         dc.alpha_1.c,
                         dc.alpha_1.d,
-                        a.fx, a.fy, a.z,
-                        b.fx, b.fy, b.z,
-                        c.fx, c.fy, c.z,
-                        a.u, a.v, b.u, b.v, c.u, c.v,
+                        a.fx,
+                        a.fy,
+                        a.z,
+                        b.fx,
+                        b.fy,
+                        b.z,
+                        c.fx,
+                        c.fy,
+                        c.z,
+                        a.u,
+                        a.v,
+                        b.u,
+                        b.v,
+                        c.u,
+                        c.v,
                     );
                 }
-                let pt_in_tri = |px: f32, py: f32, v: [ps2_gs::Vertex; 3]| -> bool {
-                    let s1 = (v[1].fx - v[0].fx) * (py - v[0].fy)
-                        - (v[1].fy - v[0].fy) * (px - v[0].fx);
-                    let s2 = (v[2].fx - v[1].fx) * (py - v[1].fy)
-                        - (v[2].fy - v[1].fy) * (px - v[1].fx);
-                    let s3 = (v[0].fx - v[2].fx) * (py - v[2].fy)
-                        - (v[0].fy - v[2].fy) * (px - v[2].fx);
-                    (s1 >= 0.0 && s2 >= 0.0 && s3 >= 0.0)
-                        || (s1 <= 0.0 && s2 <= 0.0 && s3 <= 0.0)
-                };
+                let pt_in_xy =
+                    |px: f32, py: f32, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32)| -> bool {
+                        let s1 = (p1.0 - p0.0) * (py - p0.1) - (p1.1 - p0.1) * (px - p0.0);
+                        let s2 = (p2.0 - p1.0) * (py - p1.1) - (p2.1 - p1.1) * (px - p1.0);
+                        let s3 = (p0.0 - p2.0) * (py - p2.1) - (p0.1 - p2.1) * (px - p2.0);
+                        (s1 >= 0.0 && s2 >= 0.0 && s3 >= 0.0)
+                            || (s1 <= 0.0 && s2 <= 0.0 && s3 <= 0.0)
+                    };
+                let fvs_all = machine.gs.presentable_fast_verts();
                 for &(label, px, py) in &[
-                    ("SKY_CORNER(30,30)", 30.0f32, 30.0f32),
-                    ("CAR_REFL(256,420)", 256.0f32, 420.0f32),
+                    ("WALL_LEFT(155,310)", 155.0f32, 310.0f32),
+                    ("ROAD_RIGHT(420,420)", 420.0f32, 420.0f32),
+                    ("CHEVRON_RIGHT(395,180)", 395.0f32, 180.0f32),
                 ] {
                     println!("DRAWS COVERING {label}:");
                     for dc in &prim_dcs {
+                        if dc.fast_vert_len >= 3 {
+                            let s = dc.fast_vert_start as usize;
+                            let e = (s + dc.fast_vert_len as usize).min(fvs_all.len());
+                            let slice = &fvs_all[s..e];
+                            for k in 2..slice.len() {
+                                if slice[k].kick == 0 {
+                                    continue;
+                                }
+                                let a = if dc.prim == ps2_gs::PrimKind::TriFan {
+                                    slice[0]
+                                } else {
+                                    slice[k - 2]
+                                };
+                                let b = slice[k - 1];
+                                let c = slice[k];
+                                if pt_in_xy(px, py, (a.fx, a.fy), (b.fx, b.fy), (c.fx, c.fy)) {
+                                    let q_div =
+                                        |x: f32, q: f32| if q.abs() > 1e-7 { x / q } else { x };
+                                    println!(
+                                        "  FAST #{:<8} k={k:<3} {:?} tex={} abe={} z=({},{},{}) tbp=0x{:06X} psm=0x{:02X} {}x{} clamp=({},{}) v0=({:.1},{:.1}) v1=({:.1},{:.1}) v2=({:.1},{:.1}) stq=[({:.3},{:.3},{:.4}),({:.3},{:.3},{:.4}),({:.3},{:.3},{:.4})] uv=[({:.2},{:.2}),({:.2},{:.2}),({:.2},{:.2})]",
+                                        dc.index,
+                                        dc.prim,
+                                        u8::from(dc.textured),
+                                        u8::from(dc.alpha_blend),
+                                        a.z,
+                                        b.z,
+                                        c.z,
+                                        dc.tex0.tbp0_bytes,
+                                        dc.tex0.psm,
+                                        dc.tex0.width,
+                                        dc.tex0.height,
+                                        dc.clamp_1.wms,
+                                        dc.clamp_1.wmt,
+                                        a.fx,
+                                        a.fy,
+                                        b.fx,
+                                        b.fy,
+                                        c.fx,
+                                        c.fy,
+                                        a.s,
+                                        a.t,
+                                        a.q,
+                                        b.s,
+                                        b.t,
+                                        b.q,
+                                        c.s,
+                                        c.t,
+                                        c.q,
+                                        q_div(a.s, a.q),
+                                        q_div(a.t, a.q),
+                                        q_div(b.s, b.q),
+                                        q_div(b.t, b.q),
+                                        q_div(c.s, c.q),
+                                        q_div(c.t, c.q),
+                                    );
+                                }
+                            }
+                            continue;
+                        }
                         let hit = if dc.vertex_count == 3 {
-                            pt_in_tri(px, py, dc.vertices)
+                            pt_in_xy(
+                                px,
+                                py,
+                                (dc.vertices[0].fx, dc.vertices[0].fy),
+                                (dc.vertices[1].fx, dc.vertices[1].fy),
+                                (dc.vertices[2].fx, dc.vertices[2].fy),
+                            )
                         } else if dc.prim == ps2_gs::PrimKind::Sprite {
                             let x0 = dc.vertices[0].fx.min(dc.vertices[1].fx);
                             let x1 = dc.vertices[0].fx.max(dc.vertices[1].fx);
@@ -1048,27 +1140,35 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                         if hit {
                             let [a, b, c] = dc.vertices;
                             println!(
-                                "  #{:<8} {:?} tex={} abe={} fbmsk=0x{:08X} z=({},{},{}) zte={} ztst={} zmsk={} tbp=0x{:06X} psm=0x{:02X} {}x{} a=({},{},{},{},fix={}) rgba={:?} v0=({:.1},{:.1}) v1=({:.1},{:.1}) v2=({:.1},{:.1})",
+                                "  #{:<8} {:?} tex={} abe={} z=({},{},{}) tbp=0x{:06X} psm=0x{:02X} {}x{} clamp=({},{}) v0=({:.1},{:.1}) v1=({:.1},{:.1}) v2=({:.1},{:.1}) uv=[({:.2},{:.2}),({:.2},{:.2}),({:.2},{:.2})] q=({:.4},{:.4},{:.4})",
                                 dc.index,
                                 dc.prim,
                                 u8::from(dc.textured),
                                 u8::from(dc.alpha_blend),
-                                dc.fb_mask,
-                                a.z, b.z, c.z,
-                                u8::from(dc.test_1.zte),
-                                dc.test_1.ztst,
-                                u8::from(dc.zbuf_1.zmsk),
+                                a.z,
+                                b.z,
+                                c.z,
                                 dc.tex0.tbp0_bytes,
                                 dc.tex0.psm,
                                 dc.tex0.width,
                                 dc.tex0.height,
-                                dc.alpha_1.a,
-                                dc.alpha_1.b,
-                                dc.alpha_1.c,
-                                dc.alpha_1.d,
-                                dc.alpha_1.fix,
-                                a.rgba,
-                                a.fx, a.fy, b.fx, b.fy, c.fx, c.fy,
+                                dc.clamp_1.wms,
+                                dc.clamp_1.wmt,
+                                a.fx,
+                                a.fy,
+                                b.fx,
+                                b.fy,
+                                c.fx,
+                                c.fy,
+                                a.u,
+                                a.v,
+                                b.u,
+                                b.v,
+                                c.u,
+                                c.v,
+                                a.q,
+                                b.q,
+                                c.q,
                             );
                         }
                     }
@@ -1086,7 +1186,8 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     let op6 = up & 0x3F;
                     let sub = (((up >> 6) & 0x1F) << 2) | (op6 & 3);
                     let is_clip = op6 >= 0x3C && sub == 0x1F;
-                    let is_acc = op6 >= 0x3C && matches!(sub, 0x00..=0x0F | 0x18..=0x1C | 0x1E | 0x20..=0x2E);
+                    let is_acc = op6 >= 0x3C
+                        && matches!(sub, 0x00..=0x0F | 0x18..=0x1C | 0x1E | 0x20..=0x2E);
                     let top = (lo >> 25) & 0x7F;
                     let i_bit = (up & (1 << 31)) != 0;
                     if is_clip {
@@ -1096,21 +1197,30 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                         f_ops.push((pc, top, lo & 0x00FF_FFFF, is_clip, is_acc));
                     }
                 }
-                println!("VU1 CLIP PCs ({}): {:03X?}", clip_pcs.len(), &clip_pcs[..clip_pcs.len().min(30)]);
+                println!(
+                    "VU1 CLIP PCs ({}): {:03X?}",
+                    clip_pcs.len(),
+                    &clip_pcs[..clip_pcs.len().min(30)]
+                );
                 // Inspect draws covering the BMW M3 GTR spoiler (250, 410) & rear window (210, 380) & sky corner (15, 15) & minimap smudge (90, 360)
-                let fb0 = machine.gs.disp_base_bytes.unwrap_or(machine.gs.fb_base_bytes);
+                let fb0 = machine
+                    .gs
+                    .disp_base_bytes
+                    .unwrap_or(machine.gs.fb_base_bytes);
                 for &(qx, qy, label) in &[
                     (250.0f32, 410.0f32, "spoiler"),
                     (210.0f32, 380.0f32, "rear_win"),
                     (15.0f32, 15.0f32, "sky_tl"),
-                    (90.0f32, 360.0f32, "minimap_tr"),
+                    (160.0f32, 240.0f32, "wheel"),
                 ] {
                     println!("Draws covering {label} ({qx},{qy}) on fb=0x{fb0:06X}:");
                     for dc in dcs.iter().filter(|d| d.fb_base_bytes == fb0) {
                         let [a, b, c] = dc.vertices;
                         let hit = if dc.prim == ps2_gs::PrimKind::Sprite {
-                            qx >= a.fx.min(b.fx) && qx <= a.fx.max(b.fx)
-                                && qy >= a.fy.min(b.fy) && qy <= a.fy.max(b.fy)
+                            qx >= a.fx.min(b.fx)
+                                && qx <= a.fx.max(b.fx)
+                                && qy >= a.fy.min(b.fy)
+                                && qy <= a.fy.max(b.fy)
                         } else if dc.vertex_count == 3 {
                             let min_x = a.fx.min(b.fx).min(c.fx);
                             let max_x = a.fx.max(b.fx).max(c.fx);
@@ -1131,50 +1241,47 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                         if hit {
                             println!(
                                 "  #{:<8} {:?} tex={} tbp=0x{:06X} psm=0x{:02X} tbw={} {}x{} tfx={} tcc={} abe={} alpha=({},{},{},{},fix={}) zte={} ztst={} snap={} v0=({:.0},{:.0},z={}) rgba={:?}",
-                                dc.index, dc.prim, u8::from(dc.textured), dc.tex0.tbp0_bytes, dc.tex0.psm,
-                                dc.tex0.tbw_px, dc.tex0.width, dc.tex0.height, dc.tex0.tfx, u8::from(dc.tex0.tcc),
-                                u8::from(dc.alpha_blend), dc.alpha_1.a, dc.alpha_1.b, dc.alpha_1.c, dc.alpha_1.d, dc.alpha_1.fix,
-                                u8::from(dc.test_1.zte), dc.test_1.ztst, dc.tex_snap_id, a.fx, a.fy, a.z, a.rgba,
+                                dc.index,
+                                dc.prim,
+                                u8::from(dc.textured),
+                                dc.tex0.tbp0_bytes,
+                                dc.tex0.psm,
+                                dc.tex0.tbw_px,
+                                dc.tex0.width,
+                                dc.tex0.height,
+                                dc.tex0.tfx,
+                                u8::from(dc.tex0.tcc),
+                                u8::from(dc.alpha_blend),
+                                dc.alpha_1.a,
+                                dc.alpha_1.b,
+                                dc.alpha_1.c,
+                                dc.alpha_1.d,
+                                dc.alpha_1.fix,
+                                u8::from(dc.test_1.zte),
+                                dc.test_1.ztst,
+                                dc.tex_snap_id,
+                                a.fx,
+                                a.fy,
+                                a.z,
+                                a.rgba,
                             );
                         }
                     }
                 }
-                // Dump decoded 0x300000 (car reflection map) to /tmp/rtt_300000.ppm
-                {
-                    let tex300 = ps2_gs::Tex0State {
-                        tbp0_bytes: 0x300000,
-                        tbw_px: 256,
-                        psm: 0x02,
-                        width: 256,
-                        height: 256,
-                        tcc: true,
-                        tfx: 0,
-                        cbp_bytes: 0,
-                        cpsm: 0,
-                        csm: false,
-                        csa: 0,
-                        cld: 0,
-                    };
-                    let mut rgba = Vec::new();
-                    machine.gs.decode_texture_rgba_into_with_clut(&tex300, None, &mut rgba);
-                    let mut rgb = Vec::with_capacity(256 * 256 * 3);
-                    for px in rgba.chunks_exact(4) {
-                        rgb.extend_from_slice(&px[..3]);
-                    }
-                    let hdr = "P6\n256 256\n255\n";
-                    let mut out = Vec::with_capacity(hdr.len() + rgb.len());
-                    out.extend_from_slice(hdr.as_bytes());
-                    out.extend_from_slice(&rgb);
-                    let _ = std::fs::write(
-                        "/home/jostick/.gemini/antigravity-cli/brain/37293d5e-eaaf-4261-8fcd-23cb0fb8e608/scratch/rtt_300000.ppm",
-                        out,
-                    );
-                }
                 // Inspect textures sampled by 0x300000 and first 5 draws of 0x374000/376000/378000
                 {
-                    let mut t300 = std::collections::BTreeMap::<(usize, u8, u32, u32, u32), usize>::new();
+                    let mut t300 =
+                        std::collections::BTreeMap::<(usize, u8, u32, u32, u32), usize>::new();
                     for dc in dcs.iter().filter(|d| d.fb_base_bytes == 0x300000) {
-                        *t300.entry((dc.tex0.tbp0_bytes, dc.tex0.psm, dc.tex0.width, dc.tex0.height, dc.tex0.tbw_px)).or_default() += 1;
+                        *t300
+                            .entry((
+                                dc.tex0.tbp0_bytes,
+                                dc.tex0.psm,
+                                dc.tex0.width,
+                                dc.tex0.height,
+                                dc.tex0.tbw_px,
+                            ))
+                            .or_default() += 1;
                     }
                     println!("RTT 0x300000 sampled textures: {t300:?}");
                     for &face in &[0x374000usize, 0x376000, 0x378000] {
@@ -1184,29 +1291,52 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                         let mut tbps = std::collections::BTreeMap::<(usize, u8, u8), usize>::new();
                         for dc in &list {
                             fbmsks.insert(dc.fb_mask);
-                            alphas.insert((dc.alpha_blend, dc.alpha_1.a, dc.alpha_1.b, dc.alpha_1.c, dc.alpha_1.d, dc.alpha_1.fix));
-                            *tbps.entry((dc.tex0.tbp0_bytes, dc.tex0.psm, dc.tex0.cpsm)).or_default() += 1;
+                            alphas.insert((
+                                dc.alpha_blend,
+                                dc.alpha_1.a,
+                                dc.alpha_1.b,
+                                dc.alpha_1.c,
+                                dc.alpha_1.d,
+                                dc.alpha_1.fix,
+                            ));
+                            *tbps
+                                .entry((dc.tex0.tbp0_bytes, dc.tex0.psm, dc.tex0.cpsm))
+                                .or_default() += 1;
                         }
-                        println!("Face 0x{face:06X} ({}): fbmsks={fbmsks:X?} alphas={alphas:?} tbps={tbps:?}", list.len());
+                        println!(
+                            "Face 0x{face:06X} ({}): fbmsks={fbmsks:X?} alphas={alphas:?} tbps={tbps:?}",
+                            list.len()
+                        );
                     }
                 }
                 // Summarize EVERY post-process pass (grouped by fb, tbp, psm, alpha, rgba)
                 println!("Post-process pass summary (fb0=0x{fb0:06X}):");
-                let mut prev_key: Option<(usize, usize, u8, bool, u8, u8, u8, u8, u8, [u8; 4], u32)> = None;
+                type PostPassKey = (usize, usize, u8, bool, u8, u8, u8, u8, u8, [u8; 4], u32);
+                let mut prev_key: Option<PostPassKey> = None;
                 let mut run_cnt = 0usize;
                 let mut run_first = 0u64;
                 for dc in dcs.iter() {
                     let is_pp = matches!(dc.fb_base_bytes, 0x372000 | 0x332000 | 0x342000)
-                        || (dc.fb_base_bytes == fb0 && dc.prim == ps2_gs::PrimKind::Sprite && dc.index > 141499700);
+                        || (dc.fb_base_bytes == fb0
+                            && dc.prim == ps2_gs::PrimKind::Sprite
+                            && dc.index > 141499700);
                     if !is_pp {
                         continue;
                     }
                     let k = (
                         dc.fb_base_bytes,
-                        if dc.textured { dc.tex0.tbp0_bytes } else { usize::MAX },
+                        if dc.textured {
+                            dc.tex0.tbp0_bytes
+                        } else {
+                            usize::MAX
+                        },
                         if dc.textured { dc.tex0.psm } else { 0xFF },
                         dc.alpha_blend,
-                        dc.alpha_1.a, dc.alpha_1.b, dc.alpha_1.c, dc.alpha_1.d, dc.alpha_1.fix,
+                        dc.alpha_1.a,
+                        dc.alpha_1.b,
+                        dc.alpha_1.c,
+                        dc.alpha_1.d,
+                        dc.alpha_1.fix,
                         dc.vertices[1].rgba,
                         dc.fb_mask,
                     );
@@ -1216,9 +1346,23 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                         if let Some(pk) = prev_key {
                             println!(
                                 "  #{:<9} x{:<4} fb=0x{:06X} tbp={:8} psm=0x{:02X} abe={} a=({},{},{},{},fix={:<3}) rgba={:?} fbmsk=0x{:08X}",
-                                run_first, run_cnt, pk.0,
-                                if pk.1 == usize::MAX { "NONE".to_string() } else { format!("0x{:06X}", pk.1) },
-                                pk.2, u8::from(pk.3), pk.4, pk.5, pk.6, pk.7, pk.8, pk.9, pk.10,
+                                run_first,
+                                run_cnt,
+                                pk.0,
+                                if pk.1 == usize::MAX {
+                                    "NONE".to_string()
+                                } else {
+                                    format!("0x{:06X}", pk.1)
+                                },
+                                pk.2,
+                                u8::from(pk.3),
+                                pk.4,
+                                pk.5,
+                                pk.6,
+                                pk.7,
+                                pk.8,
+                                pk.9,
+                                pk.10,
                             );
                         }
                         prev_key = Some(k);
@@ -1229,21 +1373,50 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 if let Some(pk) = prev_key {
                     println!(
                         "  #{:<9} x{:<4} fb=0x{:06X} tbp={:8} psm=0x{:02X} abe={} a=({},{},{},{},fix={:<3}) rgba={:?} fbmsk=0x{:08X}",
-                        run_first, run_cnt, pk.0,
-                        if pk.1 == usize::MAX { "NONE".to_string() } else { format!("0x{:06X}", pk.1) },
-                        pk.2, u8::from(pk.3), pk.4, pk.5, pk.6, pk.7, pk.8, pk.9, pk.10,
+                        run_first,
+                        run_cnt,
+                        pk.0,
+                        if pk.1 == usize::MAX {
+                            "NONE".to_string()
+                        } else {
+                            format!("0x{:06X}", pk.1)
+                        },
+                        pk.2,
+                        u8::from(pk.3),
+                        pk.4,
+                        pk.5,
+                        pk.6,
+                        pk.7,
+                        pk.8,
+                        pk.9,
+                        pk.10,
                     );
                 }
                 println!("VU1 FC/FS/FM ops ({}):", f_ops.len());
                 for &(pc, top, imm, same_clip, same_acc) in f_ops.iter().take(40) {
                     let name = match top {
-                        0x10 => "FCEQ", 0x11 => "FCSET", 0x12 => "FCAND", 0x13 => "FCOR",
-                        0x14 => "FSEQ", 0x15 => "FSSET", 0x16 => "FSAND", 0x17 => "FSOR",
-                        0x18 => "FMEQ", 0x1A => "FMAND", 0x1B => "FMOR", 0x1C => "FCGET",
+                        0x10 => "FCEQ",
+                        0x11 => "FCSET",
+                        0x12 => "FCAND",
+                        0x13 => "FCOR",
+                        0x14 => "FSEQ",
+                        0x15 => "FSSET",
+                        0x16 => "FSAND",
+                        0x17 => "FSOR",
+                        0x18 => "FMEQ",
+                        0x1A => "FMAND",
+                        0x1B => "FMOR",
+                        0x1C => "FCGET",
                         _ => "F?",
                     };
-                    let near_clip: Vec<usize> = clip_pcs.iter().copied().filter(|&c| c <= pc && pc - c <= 6).collect();
-                    println!("  pc=0x{pc:03X} {name:5} imm=0x{imm:06X} same_clip={same_clip} same_acc={same_acc} prev_clip={near_clip:03X?}");
+                    let near_clip: Vec<usize> = clip_pcs
+                        .iter()
+                        .copied()
+                        .filter(|&c| c <= pc && pc - c <= 6)
+                        .collect();
+                    println!(
+                        "  pc=0x{pc:03X} {name:5} imm=0x{imm:06X} same_clip={same_clip} same_acc={same_acc} prev_clip={near_clip:03X?}"
+                    );
                 }
             }
             println!(
@@ -1456,7 +1629,9 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             let parsed_output_res = if let Some(spec) = &output_res {
                 let parts: Vec<&str> = spec.split(['x', 'X']).collect();
                 if parts.len() != 2 {
-                    return Err(format!("invalid --output-res '{spec}', expected WxH (e.g. 1920x1080)"));
+                    return Err(format!(
+                        "invalid --output-res '{spec}', expected WxH (e.g. 1920x1080)"
+                    ));
                 }
                 let ow: u32 = parts[0]
                     .trim()
@@ -1477,25 +1652,42 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 fsr_sharpness: fsr_sharpness.clamp(0.0, 1.0),
             };
 
+            let gpu_pref = if gpu.eq_ignore_ascii_case("auto") {
+                ps2_gs::GpuPreference::from_env()
+            } else {
+                ps2_gs::GpuPreference::parse(&gpu)
+            };
+
             if bench_frames > 0 {
-                let mut vk =
-                    VulkanGsRenderer::new(machine.gs.fb_width.max(1), machine.gs.fb_height.max(1))?;
+                let mut vk = VulkanGsRenderer::new_with_gpu(
+                    machine.gs.fb_width.max(1),
+                    machine.gs.fb_height.max(1),
+                    ps2_gs::ColorTargetFormat::Rgba8888,
+                    gpu_pref,
+                )?;
                 vk.set_upscale_config(upscale_cfg);
+                let is_discrete_nvidia = vk.stats.vendor_id == 0x10DE;
+                let mut host_mon = ps2_gs::HostResourceMonitor::new();
+                host_mon.sample_if_due(is_discrete_nvidia, true);
                 machine.gs.skip_main_fb_sw_raster = true;
+                let mut wav_samples: Vec<(i16, i16)> = Vec::new();
+                let mut frame_pcm: Vec<(i16, i16)> = Vec::new();
+                if dump_wav.is_some() {
+                    machine.spu2.audio_stream_enabled = true;
+                }
                 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-                let mut bench_jit = {
+                let mut bench_jit = if !interp {
                     if let Ok(vu1_jit) = ps2_jit::Vu1NativeJit::new(4 * 1024 * 1024) {
                         machine.vu1.set_jit_executor(Some(Box::new(vu1_jit)));
                     }
-                    ps2_jit::NativeJit::new(32 * 1024 * 1024)?
+                    Some(ps2_jit::NativeJit::new(32 * 1024 * 1024)?)
+                } else {
+                    machine.vu1.set_jit_executor(None);
+                    None
                 };
-                let mut cpu_ms_samples = Vec::with_capacity(bench_frames as usize);
-                let mut gpu_ms_samples = Vec::with_capacity(bench_frames as usize);
-                let mut tot_ms_samples = Vec::with_capacity(bench_frames as usize);
-                let mut total_tris = 0u64;
                 let frame_cyc_budget = machine.video_standard().frame_cycles() + 300_000;
-                // Warmup 4 frames so JIT caches & Vulkan textures reach true steady state
-                for _ in 0..4 {
+                // Warmup 8 frames so JIT caches & Vulkan textures reach true steady state
+                for _ in 0..8 {
                     let f0 = machine.gs.stats.frames_presented;
                     let mut ran = 0u64;
                     while ran < frame_cyc_budget
@@ -1503,19 +1695,102 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                         && machine.gs.stats.frames_presented == f0
                     {
                         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-                        let c = bench_jit.execute_budget(&mut machine, 4096);
+                        let c = if let Some(jit) = bench_jit.as_mut() {
+                            jit.execute_budget(&mut machine, 65_536) as u64
+                        } else {
+                            machine.run_cycles(65_536);
+                            65_536u64
+                        };
                         #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
                         let c = machine.step_slice(200_000) as u64;
-                        ran = ran.saturating_add(u64::from(c.max(1)));
+                        ran = ran.saturating_add(c.max(1));
                     }
                     let _ = vk.render_scene(&machine.gs, None)?;
                     vk.sync_resident_hashes(&mut machine.gs);
                     machine.gs.mark_frame_presented();
                 }
-                let bench_start = Instant::now();
-                let mut last_vk_rgba = Vec::new();
+
+                // True 2-Core Multi-Threaded GS (MTGS) Pipeline:
+                // Core 0 runs EE + VU1 + IOP + GS capture; Core 1 runs Vulkan prep + GPU submit
+                // in parallel using two recycled `GsState` shadow packets (zero per-frame allocs).
+                struct MtgsJob {
+                    pkt: Box<ps2_gs::GsState>,
+                    readback: bool,
+                }
+                struct MtgsDone {
+                    pkt: Box<ps2_gs::GsState>,
+                    new_hashes: Vec<u64>,
+                    prep_ms: f64,
+                    hw_gpu_ms: f64,
+                    gpu_tot_ms: f64,
+                    tris: u32,
+                    rgba: Option<Vec<u8>>,
+                }
+                let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<MtgsJob>(1);
+                let (done_tx, done_rx) =
+                    std::sync::mpsc::sync_channel::<Result<MtgsDone, String>>(2);
+                let mtgs_handle = std::thread::Builder::new()
+                    .name("ps2-mtgs-vk".to_string())
+                    .spawn(move || -> VulkanGsRenderer {
+                        while let Ok(job) = job_rx.recv() {
+                            let t_g = Instant::now();
+                            let mut rb_buf = job.readback.then(Vec::new);
+                            let res = vk.render_scene(&job.pkt, rb_buf.as_mut());
+                            let gpu_tot_ms = t_g.elapsed().as_secs_f64() * 1000.0;
+                            match res {
+                                Ok(tris) => {
+                                    let mut new_hashes = Vec::new();
+                                    let _ = vk.collect_resident_hashes(&mut new_hashes);
+                                    let _ = done_tx.send(Ok(MtgsDone {
+                                        pkt: job.pkt,
+                                        new_hashes,
+                                        prep_ms: (vk.stats.last_prep_us as f64) / 1000.0,
+                                        hw_gpu_ms: (vk.stats.last_gpu_us as f64) / 1000.0,
+                                        gpu_tot_ms,
+                                        tris,
+                                        rgba: rb_buf,
+                                    }));
+                                }
+                                Err(e) => {
+                                    let _ = done_tx.send(Err(e));
+                                    break;
+                                }
+                            }
+                        }
+                        vk
+                    })
+                    .map_err(|e| format!("failed to spawn MTGS thread: {e}"))?;
+
+                let mut free_pkt: Option<Box<ps2_gs::GsState>> =
+                    Some(Box::new(ps2_gs::GsState::new()));
+                let mut spare_pkt: Option<Box<ps2_gs::GsState>> =
+                    Some(Box::new(ps2_gs::GsState::new()));
+                let mut inflight = 0usize;
+                let mut last_sent_gen = machine.gs.frame_capture_gen();
+
+                let mut cpu_ms_samples = Vec::with_capacity(bench_frames as usize);
+                let mut wait_ms_samples = Vec::with_capacity(bench_frames as usize);
+                let mut tot_ms_samples = Vec::with_capacity(bench_frames as usize);
                 let mut prep_ms_samples = Vec::with_capacity(bench_frames as usize);
                 let mut hw_gpu_ms_samples = Vec::with_capacity(bench_frames as usize);
+                let mut gpu_tot_ms_samples = Vec::with_capacity(bench_frames as usize);
+                let mut total_tris = 0u64;
+                let mut last_vk_rgba = Vec::new();
+
+                let prof0_vif1 = machine.dmac.prof_vif1_ns;
+                let prof0_gif = machine.dmac.prof_gif_ns;
+                let prof0_vu1 = machine.vu1.prof_exec_ns;
+                let prof0_xgkick = machine.vu1.prof_xgkick_ns;
+                let prof0_tex_snap = machine.gs.prof_tex_snap_ns;
+                let prof0_tex_snaps = machine.gs.prof_tex_snaps;
+                #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+                let (prof0_iop, prof0_sync) = bench_jit
+                    .as_ref()
+                    .map_or((0u64, 0u64), |j| (j.prof_iop_ns, j.prof_sync_ns));
+                #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+                let (prof0_iop, prof0_sync) = (0u64, 0u64);
+
+                let bench_start = Instant::now();
                 for fi in 0..bench_frames {
                     let t_f = Instant::now();
                     let f0 = machine.gs.stats.frames_presented;
@@ -1525,39 +1800,143 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                         && machine.gs.stats.frames_presented == f0
                     {
                         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-                        let c = bench_jit.execute_budget(&mut machine, 4096);
+                        let c = if let Some(jit) = bench_jit.as_mut() {
+                            jit.execute_budget(&mut machine, 65_536) as u64
+                        } else {
+                            machine.run_cycles(65_536);
+                            65_536u64
+                        };
                         #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
                         let c = machine.step_slice(200_000) as u64;
-                        ran = ran.saturating_add(u64::from(c.max(1)));
+                        ran = ran.saturating_add(c.max(1));
                     }
                     let cpu_ms = t_f.elapsed().as_secs_f64() * 1000.0;
-                    let t_g = Instant::now();
-                    let want_rb = dump_vulkan_ppm.is_some() && fi + 1 == bench_frames;
-                    let tris = if want_rb {
-                        vk.render_scene(&machine.gs, Some(&mut last_vk_rgba))?
-                    } else {
-                        vk.render_scene(&machine.gs, None)?
-                    };
-                    vk.sync_resident_hashes(&mut machine.gs);
-                    machine.gs.mark_frame_presented();
-                    let gpu_ms = t_g.elapsed().as_secs_f64() * 1000.0;
+                    if dump_wav.is_some() {
+                        machine.spu2.drain_audio_stream(&mut frame_pcm);
+                        wav_samples.extend_from_slice(&frame_pcm);
+                    }
+
+                    let t_w = Instant::now();
+                    // Reap completed MTGS jobs non-blockingly (or block if both ping-pong buffers are busy)
+                    while inflight > 0
+                        && (free_pkt.is_none()
+                            || done_rx.try_recv().is_ok_and(|r| {
+                                if let Ok(done) = r {
+                                    if !done.new_hashes.is_empty() {
+                                        machine.gs.clear_gpu_tex_hashes();
+                                        for h in done.new_hashes {
+                                            machine.gs.register_gpu_tex_hash(h);
+                                        }
+                                    }
+                                    prep_ms_samples.push(done.prep_ms);
+                                    hw_gpu_ms_samples.push(done.hw_gpu_ms);
+                                    gpu_tot_ms_samples.push(done.gpu_tot_ms);
+                                    total_tris += done.tris as u64;
+                                    if let Some(rgba) = done.rgba {
+                                        last_vk_rgba = rgba;
+                                    }
+                                    if free_pkt.is_none() {
+                                        free_pkt = Some(done.pkt);
+                                    } else {
+                                        spare_pkt = Some(done.pkt);
+                                    }
+                                    inflight -= 1;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }))
+                    {
+                        if free_pkt.is_none() && inflight > 0 {
+                            let done = done_rx
+                                .recv()
+                                .map_err(|e| format!("MTGS channel closed: {e}"))??;
+                            if !done.new_hashes.is_empty() {
+                                machine.gs.clear_gpu_tex_hashes();
+                                for h in done.new_hashes {
+                                    machine.gs.register_gpu_tex_hash(h);
+                                }
+                            }
+                            prep_ms_samples.push(done.prep_ms);
+                            hw_gpu_ms_samples.push(done.hw_gpu_ms);
+                            gpu_tot_ms_samples.push(done.gpu_tot_ms);
+                            total_tris += done.tris as u64;
+                            if let Some(rgba) = done.rgba {
+                                last_vk_rgba = rgba;
+                            }
+                            free_pkt = Some(done.pkt);
+                            inflight -= 1;
+                        }
+                    }
+
+                    let cur_gen = machine.gs.frame_capture_gen();
+                    let force_last_rb = dump_vulkan_ppm.is_some() && fi + 1 == bench_frames;
+                    if cur_gen != last_sent_gen || force_last_rb {
+                        let mut pkt = free_pkt
+                            .take()
+                            .or_else(|| spare_pkt.take())
+                            .expect("ping-pong packet available");
+                        if force_last_rb && cur_gen == last_sent_gen {
+                            pkt.frame_capture_gen = u64::MAX;
+                        }
+                        if machine.gs.take_completed_frame_into(&mut pkt) {
+                            last_sent_gen = cur_gen;
+                            job_tx
+                                .send(MtgsJob {
+                                    pkt,
+                                    readback: force_last_rb,
+                                })
+                                .map_err(|e| format!("MTGS send failed: {e}"))?;
+                            inflight += 1;
+                        } else {
+                            free_pkt = Some(pkt);
+                        }
+                    }
+
+                    let wait_ms = t_w.elapsed().as_secs_f64() * 1000.0;
                     let tot_ms = t_f.elapsed().as_secs_f64() * 1000.0;
-                    total_tris += tris as u64;
                     cpu_ms_samples.push(cpu_ms);
-                    gpu_ms_samples.push(gpu_ms);
-                    prep_ms_samples.push((vk.stats.last_prep_us as f64) / 1000.0);
-                    hw_gpu_ms_samples.push((vk.stats.last_gpu_us as f64) / 1000.0);
+                    wait_ms_samples.push(wait_ms);
                     tot_ms_samples.push(tot_ms);
+                    host_mon.push_frametime_ms(tot_ms as f32);
+                    if hud {
+                        host_mon.sample_if_due(is_discrete_nvidia, false);
+                    }
                 }
                 let wall_s = bench_start.elapsed().as_secs_f64().max(1e-6);
+
+                // Drain remaining in-flight GPU work (including optional 1080p PPM readback)
+                while inflight > 0 {
+                    let done = done_rx
+                        .recv()
+                        .map_err(|e| format!("MTGS drain failed: {e}"))??;
+                    prep_ms_samples.push(done.prep_ms);
+                    hw_gpu_ms_samples.push(done.hw_gpu_ms);
+                    gpu_tot_ms_samples.push(done.gpu_tot_ms);
+                    total_tris += done.tris as u64;
+                    if let Some(rgba) = done.rgba {
+                        last_vk_rgba = rgba;
+                    }
+                    inflight -= 1;
+                }
+                drop(job_tx);
+                let vk = mtgs_handle
+                    .join()
+                    .map_err(|_| "MTGS worker thread panicked".to_string())?;
+
                 let fps = (bench_frames as f64) / wall_s;
                 let avg = |v: &[f64]| v.iter().sum::<f64>() / (v.len().max(1) as f64);
                 let mut sorted_tot = tot_ms_samples.clone();
                 sorted_tot.sort_by(|a, b| a.total_cmp(b));
                 let p50 = sorted_tot[sorted_tot.len() / 2];
                 let p95 = sorted_tot[((sorted_tot.len() * 95) / 100).min(sorted_tot.len() - 1)];
+                let uniq_frames = gpu_tot_ms_samples.len().max(1);
+                let avg_gpu_tot = avg(&gpu_tot_ms_samples);
+                let avg_hw_gpu = avg(&hw_gpu_ms_samples);
+                let gpu_pipe_fps = 1000.0 / avg_gpu_tot.max(0.001);
+                let hw_gpu_fps = 1000.0 / avg_hw_gpu.max(0.001);
                 println!(
-                    "=== Steady-State Benchmark ({bench_frames} frames · {} · {}x{} -> {}x{} scale={}x fsr={}) ===",
+                    "=== Steady-State MTGS Benchmark ({bench_frames} VBlanks, {uniq_frames} unique GPU frames · {} · {}x{} -> {}x{} scale={}x fsr={}) ===",
                     vk.stats.device_name,
                     vk.stats.width,
                     vk.stats.height,
@@ -1567,18 +1946,196 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     vk.stats.fsr_enabled,
                 );
                 println!(
-                    "FPS: {fps:.2} · avg: cpu={:.2} ms + vk_prep={:.2} ms + hw_gpu={:.2} ms (gpu_tot={:.2} ms) = tot={:.2} ms · p50={p50:.2} ms · p95={p95:.2} ms · avg_tris={} · tex_uploads={}",
+                    "MTGS FPS: {fps:.2} · Core0 cpu={:.2} ms + sync={:.2} ms = tot={:.2} ms (p50={p50:.2} ms · p95={p95:.2} ms) | Core1 GPU ({uniq_frames} uniq): vk_prep={:.2} ms + hw_gpu={:.2} ms = {avg_gpu_tot:.2} ms (GPU pipe={gpu_pipe_fps:.1} FPS · iGPU hw={hw_gpu_fps:.1} FPS) · avg_tris={} · tex_uploads={}",
                     avg(&cpu_ms_samples),
-                    avg(&prep_ms_samples),
-                    avg(&hw_gpu_ms_samples),
-                    avg(&gpu_ms_samples),
+                    avg(&wait_ms_samples),
                     avg(&tot_ms_samples),
-                    total_tris / (bench_frames as u64).max(1),
+                    avg(&prep_ms_samples),
+                    avg_hw_gpu,
+                    total_tris / (uniq_frames as u64),
                     vk.stats.texture_uploads,
                 );
+                println!("PERF_METRIC mtgs_fps={fps:.3}");
+                println!("PERF_METRIC core0_cpu_ms={:.3}", avg(&cpu_ms_samples));
+                println!("PERF_METRIC core0_sync_ms={:.3}", avg(&wait_ms_samples));
+                println!("PERF_METRIC core0_p50_ms={p50:.3}");
+                println!("PERF_METRIC core0_p95_ms={p95:.3}");
+                println!("PERF_METRIC vk_prep_ms={:.3}", avg(&prep_ms_samples));
+                println!("PERF_METRIC gpu_hw_ms={avg_hw_gpu:.3}");
+                println!("PERF_METRIC gpu_pipe_fps={gpu_pipe_fps:.3}");
+                println!("PERF_METRIC igpu_hw_fps={hw_gpu_fps:.3}");
+                if profile {
+                    let cpu_tot_ms: f64 = cpu_ms_samples.iter().sum();
+                    let vif1_ms =
+                        (machine.dmac.prof_vif1_ns.saturating_sub(prof0_vif1)) as f64 / 1e6;
+                    let vu1_tot_ms =
+                        (machine.vu1.prof_exec_ns.saturating_sub(prof0_vu1)) as f64 / 1e6;
+                    let xgkick_ms =
+                        (machine.vu1.prof_xgkick_ns.saturating_sub(prof0_xgkick)) as f64 / 1e6;
+                    let vu1_pure_ms = (vu1_tot_ms - xgkick_ms).max(0.0);
+                    let vif1_unpack_ms = (vif1_ms - vu1_tot_ms).max(0.0);
+                    let gif_ms = (machine.dmac.prof_gif_ns.saturating_sub(prof0_gif)) as f64 / 1e6;
+                    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+                    let (iop_ns, sync_ns) = bench_jit.as_ref().map_or((0, 0), |j| {
+                        (
+                            j.prof_iop_ns.saturating_sub(prof0_iop),
+                            j.prof_sync_ns.saturating_sub(prof0_sync),
+                        )
+                    });
+                    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+                    let (iop_ns, sync_ns) = (prof0_iop, prof0_sync);
+                    let iop_ms = iop_ns as f64 / 1e6;
+                    let sync_other_ms = (sync_ns.saturating_sub(iop_ns)) as f64 / 1e6;
+                    let tex_snap_ms =
+                        (machine.gs.prof_tex_snap_ns.saturating_sub(prof0_tex_snap)) as f64 / 1e6;
+                    let tex_snaps = machine.gs.prof_tex_snaps.saturating_sub(prof0_tex_snaps);
+                    let ee_other_ms =
+                        (cpu_tot_ms - vif1_ms - gif_ms - (sync_ns as f64 / 1e6)).max(0.0);
+                    let denom = cpu_tot_ms.max(0.001);
+                    let nf = bench_frames.max(1) as f64;
+                    println!(
+                        "MTGS PROFILE ({cpu_tot_ms:.1} ms total, {:.2} ms/f): EE+other={:.2}ms/f ({:.1}%) · VIF1_unpack={:.2}ms/f ({:.1}%) · VU1_exec={:.2}ms/f ({:.1}%) · VU1_XGKICK_GS={:.2}ms/f ({:.1}%) · GIF_DMA_GS={:.2}ms/f ({:.1}%) · IOP={:.2}ms/f ({:.1}%) · SyncOther={:.2}ms/f · GS_tex_snap={:.2}ms/f ({tex_snaps} snaps)",
+                        cpu_tot_ms / nf,
+                        ee_other_ms / nf,
+                        ee_other_ms * 100.0 / denom,
+                        vif1_unpack_ms / nf,
+                        vif1_unpack_ms * 100.0 / denom,
+                        vu1_pure_ms / nf,
+                        vu1_pure_ms * 100.0 / denom,
+                        xgkick_ms / nf,
+                        xgkick_ms * 100.0 / denom,
+                        gif_ms / nf,
+                        gif_ms * 100.0 / denom,
+                        iop_ms / nf,
+                        iop_ms * 100.0 / denom,
+                        sync_other_ms / nf,
+                        tex_snap_ms / nf,
+                    );
+                    if let Some(vu_stats) = machine.vu1.jit_stats_summary() {
+                        println!("VU1 JIT (code_gen={}): {vu_stats}", machine.vu1.code_gen);
+                    }
+                }
+                if let Some(wav_path) = &dump_wav {
+                    write_wav_stereo_48khz(wav_path, &wav_samples)?;
+                    let diag = machine.spu2.diagnostics();
+                    println!(
+                        "Saved {} stereo samples ({:.2} s @ 48kHz) to {} · C0(voices={} adma={} fifo={} mvol={},{}) C1(voices={} adma={} fifo={} mvol={},{}) peak=({},{}) adpcm_blks={} adma_chunks={}",
+                        wav_samples.len(),
+                        wav_samples.len() as f64 / 48_000.0,
+                        wav_path.display(),
+                        diag.cores[0].active_voices,
+                        diag.cores[0].adma_enabled,
+                        diag.cores[0].adma_fifo_len,
+                        diag.cores[0].master_vol_l,
+                        diag.cores[0].master_vol_r,
+                        diag.cores[1].active_voices,
+                        diag.cores[1].adma_enabled,
+                        diag.cores[1].adma_fifo_len,
+                        diag.cores[1].master_vol_l,
+                        diag.cores[1].master_vol_r,
+                        diag.peak_l,
+                        diag.peak_r,
+                        diag.adpcm_blocks_decoded,
+                        machine.spu2.adma_chunks_received,
+                    );
+                    let nz_ram = machine.spu2.ram().iter().filter(|&&b| b != 0).count();
+                    println!(
+                        "SPU2 RAM non-zero bytes: {nz_ram}/{} · C0(attr=0x{:04X} mmix=0x{:04X} vmix={:06X}/{:06X} bvol={},{}) C1(attr=0x{:04X} mmix=0x{:04X} vmix={:06X}/{:06X} bvol={},{}) IOP dma4=(madr=0x{:X} bcr=0x{:X} chcr=0x{:X}) dma7=(madr=0x{:X} bcr=0x{:X} chcr=0x{:X})",
+                        machine.spu2.ram().len(),
+                        machine.spu2.cores[0].attr,
+                        machine.spu2.cores[0].mmix,
+                        machine.spu2.cores[0].vmix_l,
+                        machine.spu2.cores[0].vmix_r,
+                        machine.spu2.cores[0].adma_vol_l,
+                        machine.spu2.cores[0].adma_vol_r,
+                        machine.spu2.cores[1].attr,
+                        machine.spu2.cores[1].mmix,
+                        machine.spu2.cores[1].vmix_l,
+                        machine.spu2.cores[1].vmix_r,
+                        machine.spu2.cores[1].adma_vol_l,
+                        machine.spu2.cores[1].adma_vol_r,
+                        machine.iop.dma_spu0.madr,
+                        machine.iop.dma_spu0.bcr,
+                        machine.iop.dma_spu0.chcr,
+                        machine.iop.dma_spu1.madr,
+                        machine.iop.dma_spu1.bcr,
+                        machine.iop.dma_spu1.chcr,
+                    );
+                    for (ci, core) in diag.cores.iter().enumerate() {
+                        for (vi, v) in core.voices.iter().enumerate().take(8) {
+                            let ca = (v.cur_addr as usize) & (ps2_core::SPU2_RAM_SIZE - 16);
+                            let blk = &machine.spu2.ram()[ca..ca + 16];
+                            println!(
+                                "  C{ci}V{vi:02}: act={} vol=({},{}) pitch=0x{:04X} env={} cur=0x{:06X} blk={:02X?}",
+                                u8::from(v.active),
+                                v.vol_l,
+                                v.vol_r,
+                                v.pitch,
+                                v.env_level,
+                                v.cur_addr,
+                                &blk[..6]
+                            );
+                        }
+                    }
+                }
                 if let Some(vk_ppm_path) = &dump_vulkan_ppm {
-                    write_ppm(vk_ppm_path, vk.output_width(), vk.output_height(), &last_vk_rgba)
-                        .map_err(|e| format!("failed to write Vulkan PPM {}: {e}", vk_ppm_path.display()))?;
+                    host_mon.sample_if_due(is_discrete_nvidia, true);
+                    if hud && !last_vk_rgba.is_empty() {
+                        let audio_status = if machine.spu2.samples_generated > 0 {
+                            "SPU2 48kHz OK".to_string()
+                        } else {
+                            "SPU2 48kHz IDLE".to_string()
+                        };
+                        let hud_data = ps2_gs::HudTelemetry {
+                            gpu_kind: vk.stats.device_kind.clone(),
+                            gpu_name: vk.stats.device_name.clone(),
+                            vram_used_mib: host_mon
+                                .gpu_vram_used_mib
+                                .unwrap_or(vk.stats.vram_bytes_allocated / (1024 * 1024)),
+                            vram_total_mib: vk.stats.vram_total_mib,
+                            gpu_util_pct: host_mon.gpu_util_pct.or_else(|| {
+                                (avg_hw_gpu > 0.0).then_some(
+                                    ((avg_hw_gpu / (1000.0 / fps.max(0.1))) * 100.0)
+                                        .clamp(0.0, 100.0)
+                                        as f32,
+                                )
+                            }),
+                            gpu_clock_mhz: host_mon.gpu_clock_mhz,
+                            gpu_temp_c: host_mon.gpu_temp_c,
+                            fps: fps as f32,
+                            frame_ms: (1000.0 / fps.max(0.1)) as f32,
+                            cpu_ms: avg(&cpu_ms_samples) as f32,
+                            gpu_hw_ms: avg_hw_gpu as f32,
+                            vk_prep_ms: avg(&prep_ms_samples) as f32,
+                            cpu_util_pct: host_mon.cpu_util_pct,
+                            ram_rss_mib: host_mon.ram_rss_mib,
+                            internal_scale: vk.stats.internal_scale,
+                            internal_w: vk.stats.width,
+                            internal_h: vk.stats.height,
+                            output_w: vk.output_width(),
+                            output_h: vk.output_height(),
+                            fsr_enabled: vk.stats.fsr_enabled,
+                            triangles: (total_tris / (uniq_frames as u64)) as u32,
+                            audio_status,
+                            frametime_history_ms: host_mon.history(),
+                        };
+                        ps2_gs::draw_hud_overlay(
+                            &mut last_vk_rgba,
+                            vk.output_width(),
+                            vk.output_height(),
+                            false,
+                            &hud_data,
+                        );
+                    }
+                    write_ppm(
+                        vk_ppm_path,
+                        vk.output_width(),
+                        vk.output_height(),
+                        &last_vk_rgba,
+                    )
+                    .map_err(|e| {
+                        format!("failed to write Vulkan PPM {}: {e}", vk_ppm_path.display())
+                    })?;
                     println!(
                         "Saved {}x{} Vulkan GPU framebuffer to {}",
                         vk.output_width(),
@@ -1590,14 +2147,70 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             }
 
             if let Some(vk_ppm_path) = dump_vulkan_ppm {
-                let mut vk =
-                    VulkanGsRenderer::new(machine.gs.fb_width.max(1), machine.gs.fb_height.max(1))?;
+                let mut vk = VulkanGsRenderer::new_with_gpu(
+                    machine.gs.fb_width.max(1),
+                    machine.gs.fb_height.max(1),
+                    ps2_gs::ColorTargetFormat::Rgba8888,
+                    gpu_pref,
+                )?;
                 vk.set_upscale_config(upscale_cfg);
                 let mut vk_rgba = Vec::new();
                 let tris = vk.render_scene(&machine.gs, Some(&mut vk_rgba))?;
-                write_ppm(&vk_ppm_path, vk.output_width(), vk.output_height(), &vk_rgba).map_err(
-                    |e| format!("failed to write Vulkan PPM {}: {e}", vk_ppm_path.display()),
-                )?;
+                if hud && !vk_rgba.is_empty() {
+                    let is_discrete_nvidia = vk.stats.vendor_id == 0x10DE;
+                    let mut host_mon = ps2_gs::HostResourceMonitor::new();
+                    host_mon.sample_if_due(is_discrete_nvidia, true);
+                    let gpu_ms = (vk.stats.last_gpu_us as f32) / 1000.0;
+                    let prep_ms = (vk.stats.last_prep_us as f32) / 1000.0;
+                    let sub_ms = (vk.stats.last_submit_us as f32) / 1000.0;
+                    let hud_data = ps2_gs::HudTelemetry {
+                        gpu_kind: vk.stats.device_kind.clone(),
+                        gpu_name: vk.stats.device_name.clone(),
+                        vram_used_mib: host_mon
+                            .gpu_vram_used_mib
+                            .unwrap_or(vk.stats.vram_bytes_allocated / (1024 * 1024)),
+                        vram_total_mib: vk.stats.vram_total_mib,
+                        gpu_util_pct: host_mon.gpu_util_pct,
+                        gpu_clock_mhz: host_mon.gpu_clock_mhz,
+                        gpu_temp_c: host_mon.gpu_temp_c,
+                        fps: if sub_ms > 0.01 { 1000.0 / sub_ms } else { 0.0 },
+                        frame_ms: sub_ms,
+                        cpu_ms: 0.0,
+                        gpu_hw_ms: gpu_ms,
+                        vk_prep_ms: prep_ms,
+                        cpu_util_pct: host_mon.cpu_util_pct,
+                        ram_rss_mib: host_mon.ram_rss_mib,
+                        internal_scale: vk.stats.internal_scale,
+                        internal_w: vk.stats.width,
+                        internal_h: vk.stats.height,
+                        output_w: vk.output_width(),
+                        output_h: vk.output_height(),
+                        fsr_enabled: vk.stats.fsr_enabled,
+                        triangles: tris,
+                        audio_status: if machine.spu2.samples_generated > 0 {
+                            "SPU2 48kHz OK".to_string()
+                        } else {
+                            "SPU2 48kHz IDLE".to_string()
+                        },
+                        frametime_history_ms: Vec::new(),
+                    };
+                    ps2_gs::draw_hud_overlay(
+                        &mut vk_rgba,
+                        vk.output_width(),
+                        vk.output_height(),
+                        false,
+                        &hud_data,
+                    );
+                }
+                write_ppm(
+                    &vk_ppm_path,
+                    vk.output_width(),
+                    vk.output_height(),
+                    &vk_rgba,
+                )
+                .map_err(|e| {
+                    format!("failed to write Vulkan PPM {}: {e}", vk_ppm_path.display())
+                })?;
                 let mut fb_counts = std::collections::BTreeMap::<usize, usize>::new();
                 let mut prim_counts = std::collections::BTreeMap::<&'static str, usize>::new();
                 let mut masked_cnt = 0usize;
@@ -1886,6 +2499,30 @@ fn run_regression_check(
         t_start.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+fn write_wav_stereo_48khz(path: &PathBuf, samples: &[(i16, i16)]) -> Result<(), String> {
+    let data_bytes = (samples.len() * 4) as u32;
+    let riff_size = 36u32.saturating_add(data_bytes);
+    let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&riff_size.to_le_bytes());
+    buf.extend_from_slice(b"WAVE");
+    buf.extend_from_slice(b"fmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    buf.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    buf.extend_from_slice(&2u16.to_le_bytes()); // 2 channels (stereo)
+    buf.extend_from_slice(&48_000u32.to_le_bytes()); // 48 kHz
+    buf.extend_from_slice(&(48_000u32 * 4).to_le_bytes()); // byte rate
+    buf.extend_from_slice(&4u16.to_le_bytes()); // block align
+    buf.extend_from_slice(&16u16.to_le_bytes()); // 16 bits/sample
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_bytes.to_le_bytes());
+    for &(l, r) in samples {
+        buf.extend_from_slice(&l.to_le_bytes());
+        buf.extend_from_slice(&r.to_le_bytes());
+    }
+    std::fs::write(path, &buf).map_err(|e| format!("failed to write WAV {}: {e}", path.display()))
 }
 
 fn main() -> ExitCode {

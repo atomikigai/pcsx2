@@ -3,15 +3,17 @@
 //! engineering, and native Vulkan (`ash`) backend discovery + GPU renderer.
 
 pub mod gif;
+pub mod hud_overlay;
 pub mod software;
 pub mod swizzle;
 pub mod vulkan;
 pub mod vulkan_renderer;
 
 pub use gif::{GifFormat, GifTag};
+pub use hud_overlay::{HostResourceMonitor, HudTelemetry, draw_hud_overlay};
 pub use software::{
-    Alpha1State, Clamp1State, DeinterlaceMode, DrawCallRecord, GsPrivilegedRegs, GsState, GsStats,
-    PrimKind, Test1State, Tex0State, Tex1State, Vertex, ZBuf1State,
+    Alpha1State, Clamp1State, DeinterlaceMode, DrawCallRecord, FastVert, GsPrivilegedRegs, GsState,
+    GsStats, PrimKind, Test1State, Tex0State, Tex1State, Vertex, ZBuf1State,
 };
 pub use swizzle::{
     addr_psmct16, addr_psmct32, swizzle_psmct16, swizzle_psmct32, unswizzle_psmct16,
@@ -21,6 +23,6 @@ pub use vulkan::{VulkanBackendInfo, VulkanDeviceKind, VulkanDeviceSummary, probe
 #[cfg(unix)]
 pub use vulkan_renderer::DmabufExport;
 pub use vulkan_renderer::{
-    ColorTargetFormat, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, UpscaleConfig, VulkanGsRenderer,
-    VulkanRendererStats,
+    ColorTargetFormat, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, GpuPreference, UpscaleConfig,
+    VulkanGsRenderer, VulkanRendererStats,
 };

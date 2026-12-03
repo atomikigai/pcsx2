@@ -51,6 +51,13 @@ pub struct PatchRel32 {
     disp_offset: usize,
 }
 
+impl PatchRel32 {
+    #[inline]
+    pub const fn disp_offset(&self) -> usize {
+        self.disp_offset
+    }
+}
+
 /// x86_64 condition codes for `jcc rel32` (`0F 8x`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -402,6 +409,15 @@ impl X86Emitter {
         self.emit_i32(rel);
     }
 
+    /// `jmp rel32` targeting an absolute offset inside the shared `ExecCodeCache`
+    /// (used for returning from out-of-line cold slow-path stubs back to hot blocks).
+    pub fn jmp_abs_cache_offset(&mut self, block_base_offset: usize, target_cache_offset: usize) {
+        self.emit(0xE9);
+        let next_rip = (block_base_offset + self.buf.len() + 4) as isize;
+        let rel = (target_cache_offset as isize - next_rip) as i32;
+        self.emit_i32(rel);
+    }
+
     /// `shl dst32, imm8`
     pub fn shl_ri32(&mut self, dst: Reg64, shamt: u8) {
         self.rex(false, 0, 0, dst.hi());
@@ -553,6 +569,186 @@ impl X86Emitter {
         self.modrm(3, dst & 7, src & 7);
     }
 
+    /// `paddw xmm_dst, xmm_src` (8×16-bit SIMD add -> PS2 EE `PADDH`)
+    pub fn paddw_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0xFD);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `psubw xmm_dst, xmm_src` (8×16-bit SIMD sub -> PS2 EE `PSUBH`)
+    pub fn psubw_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0xF9);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `paddb xmm_dst, xmm_src` (16×8-bit SIMD add -> PS2 EE `PADDB`)
+    pub fn paddb_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0xFC);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `psubb xmm_dst, xmm_src` (16×8-bit SIMD sub -> PS2 EE `PSUBB`)
+    pub fn psubb_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0xF8);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `pcmpeqd xmm_dst, xmm_src` (4×32-bit equality mask -> `PCEQW` / all-ones for `PNOR`)
+    pub fn pcmpeqd_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0x76);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `punpckldq xmm_dst, xmm_src` -> `PEXTLW` (`dst = rt, src = rs`)
+    pub fn punpckldq_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0x62);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `punpckhdq xmm_dst, xmm_src` -> `PEXTUW` (`dst = rt, src = rs`)
+    pub fn punpckhdq_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0x6A);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `punpcklwd xmm_dst, xmm_src` -> `PEXTLH` (`dst = rt, src = rs`)
+    pub fn punpcklwd_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0x61);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `punpckhwd xmm_dst, xmm_src` -> `PEXTUH` (`dst = rt, src = rs`)
+    pub fn punpckhwd_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0x69);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `punpcklbw xmm_dst, xmm_src` -> `PEXTLB` (`dst = rt, src = rs`)
+    pub fn punpcklbw_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0x60);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `punpckhbw xmm_dst, xmm_src` -> `PEXTUB` (`dst = rt, src = rs`)
+    pub fn punpckhbw_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0x68);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `punpcklqdq xmm_dst, xmm_src` -> `PCPYLD` (`dst = rt, src = rs`)
+    pub fn punpcklqdq_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0x6C);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `punpckhqdq xmm_dst, xmm_src` -> `PCPYUD` (`dst = rs, src = rt`)
+    pub fn punpckhqdq_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0x6D);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `pslld/psrld/psrad xmm, imm8` (`subop`: 6=pslld, 2=psrld, 4=psrad)
+    pub fn pshift_d_imm(&mut self, xmm: u8, subop: u8, imm8: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0x72);
+        self.modrm(3, subop & 7, xmm & 7);
+        self.emit(imm8);
+    }
+
+    /// `psllw/psrlw/psraw xmm, imm8` (`subop`: 6=psllw, 2=psrlw, 4=psraw)
+    pub fn pshift_w_imm(&mut self, xmm: u8, subop: u8, imm8: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0x71);
+        self.modrm(3, subop & 7, xmm & 7);
+        self.emit(imm8);
+    }
+
+    /// `pshuflw xmm_dst, xmm_src, imm8`
+    pub fn pshuflw_rri(&mut self, dst: u8, src: u8, imm8: u8) {
+        self.emit(0xF2);
+        if (dst | src) >= 8 {
+            self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        }
+        self.emit(0x0F);
+        self.emit(0x70);
+        self.modrm(3, dst & 7, src & 7);
+        self.emit(imm8);
+    }
+
+    /// `pshufhw xmm_dst, xmm_src, imm8`
+    pub fn pshufhw_rri(&mut self, dst: u8, src: u8, imm8: u8) {
+        self.emit(0xF3);
+        if (dst | src) >= 8 {
+            self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        }
+        self.emit(0x0F);
+        self.emit(0x70);
+        self.modrm(3, dst & 7, src & 7);
+        self.emit(imm8);
+    }
+
+    /// `pshufd xmm_dst, xmm_src, imm8`
+    pub fn pshufd_rri(&mut self, dst: u8, src: u8, imm8: u8) {
+        self.emit(0x66);
+        if (dst | src) >= 8 {
+            self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        }
+        self.emit(0x0F);
+        self.emit(0x70);
+        self.modrm(3, dst & 7, src & 7);
+        self.emit(imm8);
+    }
+
+    /// `packssdw xmm_dst, xmm_src`
+    pub fn packssdw_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        if (dst | src) >= 8 {
+            self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        }
+        self.emit(0x0F);
+        self.emit(0x6B);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `packuswb xmm_dst, xmm_src`
+    pub fn packuswb_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        if (dst | src) >= 8 {
+            self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        }
+        self.emit(0x0F);
+        self.emit(0x67);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
     // === 128-bit SSE FP32 vector instructions (PS2 VU0/VU1 native VLIW JIT) ===
 
     /// `movups xmm, [base + disp32]`
@@ -612,6 +808,19 @@ impl X86Emitter {
     pub fn shufps_rri(&mut self, dst: u8, src: u8, imm8: u8) {
         self.emit(0x0F);
         self.emit(0xC6);
+        self.modrm(3, dst & 7, src & 7);
+        self.emit(imm8);
+    }
+
+    /// `blendps xmm_dst, xmm_src, imm8` (SSE4.1 1-cycle masked 4×f32 lane blend!)
+    pub fn blendps_rri(&mut self, dst: u8, src: u8, imm8: u8) {
+        self.emit(0x66);
+        if dst >= 8 || src >= 8 {
+            self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        }
+        self.emit(0x0F);
+        self.emit(0x3A);
+        self.emit(0x0C);
         self.modrm(3, dst & 7, src & 7);
         self.emit(imm8);
     }
@@ -805,6 +1014,28 @@ impl X86Emitter {
         self.rex(false, 0, 0, dst.hi());
         self.emit(0xD3);
         self.modrm(3, 7, dst.lo());
+    }
+
+    /// `shl dst64, cl`
+    pub fn shl64_cl(&mut self, dst: Reg64) {
+        self.rex(true, 0, 0, dst.hi());
+        self.emit(0xD3);
+        self.modrm(3, 4, dst.lo());
+    }
+
+    /// `shr dst64, cl`
+    pub fn shr64_cl(&mut self, dst: Reg64) {
+        self.rex(true, 0, 0, dst.hi());
+        self.emit(0xD3);
+        self.modrm(3, 5, dst.lo());
+    }
+
+    /// `shrd dst64, src64, cl` — shifts `dst` right by `cl & 63`, shifting in low bits of `src`
+    pub fn shrd64_cl(&mut self, dst: Reg64, src: Reg64) {
+        self.rex(true, src.hi(), 0, dst.hi());
+        self.emit(0x0F);
+        self.emit(0xAD);
+        self.modrm(3, src.lo(), dst.lo());
     }
 
     /// `shr dst64, imm8`
