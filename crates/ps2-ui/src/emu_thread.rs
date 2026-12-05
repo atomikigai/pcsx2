@@ -155,6 +155,7 @@ pub enum EmuCommand {
     CyclePacing,
     CycleResolutionScale,
     ToggleFsr,
+    ToggleTextureFilter,
     ToggleAudio,
     SetDeinterlace(DeinterlaceMode),
     SetButton { mask: u16, pressed: bool },
@@ -1278,6 +1279,14 @@ impl EmuWorker {
                 } else {
                     "AMD FSR 1.0 OFF".to_string()
                 };
+                self.refresh_framebuffer_image();
+            }
+            EmuCommand::ToggleTextureFilter => {
+                self.upscale_cfg.smooth_3d_textures = !self.upscale_cfg.smooth_3d_textures;
+                if let Some(mtgs) = &self.mtgs_vk {
+                    let _ = mtgs.job_tx.send(MtgsVkJob::SetUpscale(self.upscale_cfg));
+                }
+                self.last_rendered_capture_gen = u64::MAX;
                 self.refresh_framebuffer_image();
             }
             EmuCommand::ToggleAudio => {

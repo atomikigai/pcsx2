@@ -73,6 +73,9 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 
+[profile.release.package.clap_builder]
+opt-level = "s"
+
 [profile.profiling]
 inherits = "release"
 debug = "line-tables-only"

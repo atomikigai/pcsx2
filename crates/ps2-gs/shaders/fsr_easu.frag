@@ -5,7 +5,7 @@
 // contrast-adaptive sharpening (RCAS) in ONE 1080p pass, halving framebuffer bandwidth on iGPUs.
 
 layout(set = 0, binding = 0) uniform texture2D u_src;
-layout(set = 0, binding = 1) uniform sampler u_samp;
+layout(set = 1, binding = 0) uniform sampler u_samp;
 
 layout(push_constant) uniform EasuParams {
     vec2 src_size;

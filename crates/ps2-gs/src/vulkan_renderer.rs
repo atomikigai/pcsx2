@@ -33,8 +33,9 @@ const MAX_GPU_VERTICES: usize = 524_288;
 const MAX_TEX_SLOTS: usize = 2048;
 /// Maximum simultaneous native GPU offscreen render targets (reflections, bloom, motion blur).
 const MAX_RTT_SLOTS: usize = 16;
-/// 8 hardware sampler combinations: `(NEAREST|LINEAR) × (CLAMP_U|REPEAT_U) × (CLAMP_V|REPEAT_V)`.
-const SAMPLER_VARIANTS: usize = 8;
+// Four U/V address combinations for each pair of minification/magnification filters.
+const LINEAR_MAGNIFICATION: usize = 8;
+const SAMPLER_VARIANTS: usize = 12;
 const BLEND_VARIANTS: usize = 22;
 const DEPTH_ONLY_PIPELINE: usize = 3 * BLEND_VARIANTS;
 const PIPELINE_VARIANTS: usize = DEPTH_ONLY_PIPELINE + 3;
@@ -57,7 +58,7 @@ struct TexSlot {
     hash: Option<u64>,
     last_used_frame: u64,
     gpu: Option<TexSlotImage>,
-    desc_sets: [vk::DescriptorSet; SAMPLER_VARIANTS],
+    image_set: vk::DescriptorSet,
 }
 
 struct GpuRttImage {
@@ -80,7 +81,7 @@ struct GpuRttSlot {
     fb_psm: u8,
     last_used_frame: u64,
     gpu: Option<GpuRttImage>,
-    desc_sets: [vk::DescriptorSet; SAMPLER_VARIANTS],
+    image_set: vk::DescriptorSet,
 }
 
 struct FeedbackImage {
@@ -88,7 +89,7 @@ struct FeedbackImage {
     mem: vk::DeviceMemory,
     view: vk::ImageView,
     alloc_bytes: u64,
-    desc_sets: [vk::DescriptorSet; SAMPLER_VARIANTS],
+    image_set: vk::DescriptorSet,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,6 +228,8 @@ impl GpuVertex {
 pub struct UpscaleConfig {
     /// Internal GS 3D rasterization scale multiplier (`1..=4`, default `1`).
     pub internal_scale: u32,
+    /// Smooth magnified opaque 3D textures when the internal resolution exceeds 1×.
+    pub smooth_3d_textures: bool,
     /// Optional explicit output resolution `(width, height)` (e.g. `Some((1920, 1080))`).
     /// When `None`, output matches the internal scaled resolution (`gs_w * scale × gs_h * scale`).
     pub output_resolution: Option<(u32, u32)>,
@@ -240,6 +243,7 @@ impl Default for UpscaleConfig {
     fn default() -> Self {
         Self {
             internal_scale: 1,
+            smooth_3d_textures: false,
             output_resolution: None,
             fsr_enabled: false,
             fsr_sharpness: 0.8,
@@ -250,10 +254,6 @@ impl Default for UpscaleConfig {
 struct FsrPassTarget {
     width: u32,
     height: u32,
-    easu_image: vk::Image,
-    easu_mem: vk::DeviceMemory,
-    easu_view: vk::ImageView,
-    easu_fb: vk::Framebuffer,
     out_image: vk::Image,
     out_mem: vk::DeviceMemory,
     out_view: vk::ImageView,
@@ -329,7 +329,7 @@ pub struct VulkanRendererStats {
 
 /// Native Vulkan (`ash`) Hardware GS Renderer backed by real GPU graphics pipelines,
 /// Z-buffer, hardware alpha/additive blending, 128-slot LRU multi-texture VRAM cache,
-/// 8 hardware filter/wrap samplers, and optional DMA-BUF export.
+/// hardware filter/wrap samplers, and optional DMA-BUF export.
 pub struct VulkanGsRenderer {
     _entry: ash::Entry,
     instance: ash::Instance,
@@ -358,6 +358,7 @@ pub struct VulkanGsRenderer {
     feedback: FeedbackImage,
     tex_hash_map: HashMap<u64, usize>,
     tex_samplers: [vk::Sampler; SAMPLER_VARIANTS],
+    sampler_sets: [vk::DescriptorSet; SAMPLER_VARIANTS],
     tex_staging_buf: vk::Buffer,
     tex_staging_mem: vk::DeviceMemory,
     tex_staging_mapped: *mut u8,
@@ -376,7 +377,7 @@ pub struct VulkanGsRenderer {
     frame_counter: u64,
 
     // Descriptors & Graphics Pipelines
-    desc_set_layout: vk::DescriptorSetLayout,
+    desc_set_layouts: [vk::DescriptorSetLayout; 2],
     desc_pool: vk::DescriptorPool,
     render_pass: vk::RenderPass,
     render_pass_load: vk::RenderPass,
@@ -393,7 +394,6 @@ pub struct VulkanGsRenderer {
     fsr_easu_pipeline: vk::Pipeline,
     fsr_rcas_pipeline: vk::Pipeline,
     fsr_src_ds: vk::DescriptorSet,
-    fsr_easu_ds: vk::DescriptorSet,
     fsr_targets: Option<FsrPassTarget>,
 
     // Persistently mapped Vertex & Readback/Staging buffers
@@ -547,9 +547,10 @@ impl VulkanGsRenderer {
             vk::ImageAspectFlags::DEPTH,
         )?;
 
-        // 2. Multi-texture LRU pool: 8 hardware samplers + 128×8 descriptor sets + 8 MiB staging ring
+        // 2. Multi-texture LRU pool, shared samplers, and 8 MiB staging ring
         let mut tex_samplers = [vk::Sampler::null(); SAMPLER_VARIANTS];
         for (idx, slot) in tex_samplers.iter_mut().enumerate() {
+            let smooth_magnification = idx >= LINEAR_MAGNIFICATION;
             let filter = if (idx & 1) != 0 {
                 vk::Filter::LINEAR
             } else {
@@ -566,8 +567,14 @@ impl VulkanGsRenderer {
                 vk::SamplerAddressMode::CLAMP_TO_EDGE
             };
             let s_info = vk::SamplerCreateInfo::default()
-                .mag_filter(filter)
+                .mag_filter(if smooth_magnification {
+                    vk::Filter::LINEAR
+                } else {
+                    filter
+                })
                 .min_filter(filter)
+                // A positive LOD selects minification while still sampling mip level zero.
+                .max_lod(if smooth_magnification { 0.25 } else { 0.0 })
                 .address_mode_u(mode_u)
                 .address_mode_v(mode_v)
                 .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
@@ -589,47 +596,48 @@ impl VulkanGsRenderer {
                 false,
             )?;
 
-        let bindings = [
-            vk::DescriptorSetLayoutBinding::default()
+        let create_layout = |descriptor_type| {
+            let bindings = [vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
-                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_type(descriptor_type)
                 .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(1)
-                .descriptor_type(vk::DescriptorType::SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+            unsafe {
+                device.create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                    None,
+                )
+            }
+            .map_err(|e| format!("vkCreateDescriptorSetLayout: {e}"))
+        };
+        let layouts = [
+            create_layout(vk::DescriptorType::SAMPLED_IMAGE)?,
+            create_layout(vk::DescriptorType::SAMPLER)?,
         ];
-        let desc_set_layout = unsafe {
-            device.create_descriptor_set_layout(
-                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
-                None,
-            )
-        }
-        .map_err(|e| format!("vkCreateDescriptorSetLayout: {e}"))?;
-        let total_desc_sets = ((MAX_TEX_SLOTS + MAX_RTT_SLOTS + 1) * SAMPLER_VARIANTS + 2) as u32;
+        // One set per texture, RTT, feedback image, or upscaler source.
+        let image_count = MAX_TEX_SLOTS + MAX_RTT_SLOTS + 2;
+        let total_desc_sets = image_count + SAMPLER_VARIANTS;
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: total_desc_sets,
+                descriptor_count: image_count as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
-                descriptor_count: total_desc_sets,
+                descriptor_count: SAMPLER_VARIANTS as u32,
             },
         ];
         let desc_pool = unsafe {
             device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(total_desc_sets)
+                    .max_sets(total_desc_sets as u32)
                     .pool_sizes(&pool_sizes),
                 None,
             )
         }
         .map_err(|e| format!("vkCreateDescriptorPool: {e}"))?;
-        let layouts = [desc_set_layout];
-        let alloc_layouts = vec![desc_set_layout; total_desc_sets as usize];
+        let mut alloc_layouts = vec![layouts[0]; total_desc_sets];
+        alloc_layouts[image_count..].fill(layouts[1]);
         let all_desc_sets = unsafe {
             device.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
@@ -639,35 +647,38 @@ impl VulkanGsRenderer {
         }
         .map_err(|e| format!("vkAllocateDescriptorSets: {e}"))?;
 
-        let mut tex_slots = Vec::with_capacity(MAX_TEX_SLOTS);
-        for slot_idx in 0..MAX_TEX_SLOTS {
-            let base = slot_idx * SAMPLER_VARIANTS;
-            let mut desc_sets = [vk::DescriptorSet::null(); SAMPLER_VARIANTS];
-            desc_sets.copy_from_slice(&all_desc_sets[base..base + SAMPLER_VARIANTS]);
-            tex_slots.push(TexSlot {
+        let (image_sets, shared_sampler_sets) = all_desc_sets.split_at(image_count);
+        let mut sampler_sets = [vk::DescriptorSet::null(); SAMPLER_VARIANTS];
+        sampler_sets.copy_from_slice(shared_sampler_sets);
+        for (&set, &sampler) in sampler_sets.iter().zip(&tex_samplers) {
+            write_descriptor(
+                &device,
+                set,
+                vk::DescriptorType::SAMPLER,
+                vk::DescriptorImageInfo::default().sampler(sampler),
+            );
+        }
+        let (texture_sets, target_sets) = image_sets.split_at(MAX_TEX_SLOTS);
+        let tex_slots = texture_sets
+            .iter()
+            .map(|&image_set| TexSlot {
                 hash: None,
                 last_used_frame: 0,
                 gpu: None,
-                desc_sets,
-            });
-        }
-        let mut rtt_slots = Vec::with_capacity(MAX_RTT_SLOTS);
-        for rtt_idx in 0..MAX_RTT_SLOTS {
-            let base = (MAX_TEX_SLOTS + rtt_idx) * SAMPLER_VARIANTS;
-            let mut desc_sets = [vk::DescriptorSet::null(); SAMPLER_VARIANTS];
-            desc_sets.copy_from_slice(&all_desc_sets[base..base + SAMPLER_VARIANTS]);
-            rtt_slots.push(GpuRttSlot {
+                image_set,
+            })
+            .collect();
+        let rtt_slots = target_sets[..MAX_RTT_SLOTS]
+            .iter()
+            .map(|&image_set| GpuRttSlot {
                 fb_base_bytes: None,
                 fb_psm: 0,
                 last_used_frame: 0,
                 gpu: None,
-                desc_sets,
-            });
-        }
-        let fb_desc_base = (MAX_TEX_SLOTS + MAX_RTT_SLOTS) * SAMPLER_VARIANTS;
-        let mut feedback_desc_sets = [vk::DescriptorSet::null(); SAMPLER_VARIANTS];
-        feedback_desc_sets
-            .copy_from_slice(&all_desc_sets[fb_desc_base..fb_desc_base + SAMPLER_VARIANTS]);
+                image_set,
+            })
+            .collect();
+        let feedback_image_set = target_sets[MAX_RTT_SLOTS];
         let (fb_copy_img, fb_copy_mem, fb_copy_bytes) = create_device_image(
             &device,
             &mem_props,
@@ -683,18 +694,16 @@ impl VulkanGsRenderer {
             vk_color_fmt,
             vk::ImageAspectFlags::COLOR,
         )?;
-        bind_image_to_desc_sets(&device, fb_copy_view, &tex_samplers, &feedback_desc_sets);
+        bind_sampled_image(&device, fb_copy_view, feedback_image_set);
         let feedback = FeedbackImage {
             image: fb_copy_img,
             mem: fb_copy_mem,
             view: fb_copy_view,
             alloc_bytes: fb_copy_bytes,
-            desc_sets: feedback_desc_sets,
+            image_set: feedback_image_set,
         };
-        let fsr_ds_base = fb_desc_base + SAMPLER_VARIANTS;
-        let fsr_src_ds = all_desc_sets[fsr_ds_base];
-        let fsr_easu_ds = all_desc_sets[fsr_ds_base + 1];
-        bind_single_desc_set(&device, image_view, tex_samplers[1], fsr_src_ds);
+        let fsr_src_ds = target_sets[MAX_RTT_SLOTS + 1];
+        bind_sampled_image(&device, image_view, fsr_src_ds);
 
         // 3. RenderPasses (CLEAR for initial pass, LOAD for resumed/persistent passes) + Framebuffer
         let attachments = [
@@ -1355,6 +1364,7 @@ impl VulkanGsRenderer {
             feedback,
             tex_hash_map: HashMap::with_capacity(MAX_TEX_SLOTS),
             tex_samplers,
+            sampler_sets,
             tex_staging_buf,
             tex_staging_mem,
             tex_staging_mapped,
@@ -1371,7 +1381,7 @@ impl VulkanGsRenderer {
             pending_uploads_scratch: Vec::with_capacity(32),
             last_synced_uploads: 0,
             frame_counter: 0,
-            desc_set_layout,
+            desc_set_layouts: layouts,
             desc_pool,
             render_pass,
             render_pass_load,
@@ -1386,7 +1396,6 @@ impl VulkanGsRenderer {
             fsr_easu_pipeline,
             fsr_rcas_pipeline,
             fsr_src_ds,
-            fsr_easu_ds,
             fsr_targets: None,
             vbuf,
             vbuf_mem,
@@ -1519,7 +1528,7 @@ impl VulkanGsRenderer {
     }
 
     /// Ensures texture slot `slot_idx` owns a `VkImage` + `VkImageView` of exact dimensions
-    /// `(width, height)` and that all 8 sampler descriptor sets point to it.
+    /// `(width, height)` and updates its sampled-image descriptor.
     fn ensure_slot_image(
         &mut self,
         slot_idx: usize,
@@ -1564,34 +1573,7 @@ impl VulkanGsRenderer {
             vk::ImageAspectFlags::COLOR,
         )?;
 
-        let mut img_infos = [vk::DescriptorImageInfo::default(); SAMPLER_VARIANTS];
-        let mut samp_infos = [vk::DescriptorImageInfo::default(); SAMPLER_VARIANTS];
-        for i in 0..SAMPLER_VARIANTS {
-            img_infos[i] = vk::DescriptorImageInfo::default()
-                .image_view(view)
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-            samp_infos[i] = vk::DescriptorImageInfo::default().sampler(self.tex_samplers[i]);
-        }
-        let mut writes = Vec::with_capacity(SAMPLER_VARIANTS * 2);
-        for i in 0..SAMPLER_VARIANTS {
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.tex_slots[slot_idx].desc_sets[i])
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                    .image_info(std::slice::from_ref(&img_infos[i])),
-            );
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.tex_slots[slot_idx].desc_sets[i])
-                    .dst_binding(1)
-                    .descriptor_type(vk::DescriptorType::SAMPLER)
-                    .image_info(std::slice::from_ref(&samp_infos[i])),
-            );
-        }
-        unsafe {
-            self.device.update_descriptor_sets(&writes, &[]);
-        }
+        bind_sampled_image(&self.device, view, self.tex_slots[slot_idx].image_set);
 
         self.tex_slots[slot_idx].gpu = Some(TexSlotImage {
             width: w,
@@ -1904,18 +1886,8 @@ impl VulkanGsRenderer {
                 vk_color_fmt,
                 vk::ImageAspectFlags::COLOR,
             )?;
-            bind_image_to_desc_sets(
-                &self.device,
-                new_fb_copy_view,
-                &self.tex_samplers,
-                &self.feedback.desc_sets,
-            );
-            bind_single_desc_set(
-                &self.device,
-                new_image_view,
-                self.tex_samplers[1],
-                self.fsr_src_ds,
-            );
+            bind_sampled_image(&self.device, new_fb_copy_view, self.feedback.image_set);
+            bind_sampled_image(&self.device, new_image_view, self.fsr_src_ds);
 
             unsafe {
                 self.device.destroy_framebuffer(self.framebuffer, None);
@@ -1947,50 +1919,6 @@ impl VulkanGsRenderer {
         }
 
         if fsr_changed {
-            if let Some(old) = self.fsr_targets.take() {
-                unsafe {
-                    self.device.destroy_framebuffer(old.easu_fb, None);
-                    self.device.destroy_image_view(old.easu_view, None);
-                    self.device.destroy_image(old.easu_image, None);
-                    self.device.free_memory(old.easu_mem, None);
-                    self.device.destroy_framebuffer(old.out_fb, None);
-                    self.device.destroy_image_view(old.out_view, None);
-                    self.device.destroy_image(old.out_image, None);
-                    self.device.free_memory(old.out_mem, None);
-                }
-                self.stats.vram_bytes_allocated = self
-                    .stats
-                    .vram_bytes_allocated
-                    .saturating_sub(old.alloc_bytes);
-            }
-            let (easu_image, easu_mem, easu_bytes) = create_device_image(
-                &self.device,
-                &self.mem_props,
-                out_w,
-                out_h,
-                vk_color_fmt,
-                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
-                false,
-            )?;
-            let easu_view = create_image_view(
-                &self.device,
-                easu_image,
-                vk_color_fmt,
-                vk::ImageAspectFlags::COLOR,
-            )?;
-            let easu_att = [easu_view];
-            let easu_fb = unsafe {
-                self.device.create_framebuffer(
-                    &vk::FramebufferCreateInfo::default()
-                        .render_pass(self.fsr_render_pass)
-                        .attachments(&easu_att)
-                        .width(out_w)
-                        .height(out_h)
-                        .layers(1),
-                    None,
-                )
-            }
-            .map_err(|e| format!("vkCreateFramebuffer(fsr_easu): {e}"))?;
             let (out_image, out_mem, out_bytes) = create_device_image(
                 &self.device,
                 &self.mem_props,
@@ -2007,7 +1935,11 @@ impl VulkanGsRenderer {
                 out_image,
                 vk_color_fmt,
                 vk::ImageAspectFlags::COLOR,
-            )?;
+            )
+            .inspect_err(|_| unsafe {
+                self.device.destroy_image(out_image, None);
+                self.device.free_memory(out_mem, None);
+            })?;
             let out_att = [out_view];
             let out_fb = unsafe {
                 self.device.create_framebuffer(
@@ -2020,28 +1952,33 @@ impl VulkanGsRenderer {
                     None,
                 )
             }
-            .map_err(|e| format!("vkCreateFramebuffer(fsr_out): {e}"))?;
-            bind_single_desc_set(
-                &self.device,
-                easu_view,
-                self.tex_samplers[1],
-                self.fsr_easu_ds,
-            );
-            let alloc_bytes = easu_bytes + out_bytes;
-            self.stats.vram_bytes_allocated += alloc_bytes;
-            self.fsr_targets = Some(FsrPassTarget {
+            .map_err(|e| {
+                unsafe {
+                    self.device.destroy_image_view(out_view, None);
+                    self.device.destroy_image(out_image, None);
+                    self.device.free_memory(out_mem, None);
+                }
+                format!("vkCreateFramebuffer(fsr_out): {e}")
+            })?;
+            let target = FsrPassTarget {
                 width: out_w,
                 height: out_h,
-                easu_image,
-                easu_mem,
-                easu_view,
-                easu_fb,
                 out_image,
                 out_mem,
                 out_view,
                 out_fb,
-                alloc_bytes,
-            });
+                alloc_bytes: out_bytes,
+            };
+            self.stats.vram_bytes_allocated += target.alloc_bytes;
+            if let Some(old) = self.fsr_targets.replace(target) {
+                unsafe {
+                    self.device.destroy_framebuffer(old.out_fb, None);
+                    self.device.destroy_image_view(old.out_view, None);
+                    self.device.destroy_image(old.out_image, None);
+                    self.device.free_memory(old.out_mem, None);
+                }
+                self.stats.vram_bytes_allocated -= old.alloc_bytes;
+            }
         }
 
         if staging_changed {
@@ -2067,7 +2004,7 @@ impl VulkanGsRenderer {
     }
 
     /// Ensures offscreen RTT slot `rtt_idx` owns a color + depth `VkImage` + `VkFramebuffer`
-    /// of dimensions `(width, height)` bound to all 8 sampler descriptor sets.
+    /// of dimensions `(width, height)` and updates its sampled-image descriptor.
     fn ensure_rtt_slot_image(
         &mut self,
         rtt_idx: usize,
@@ -2144,12 +2081,7 @@ impl VulkanGsRenderer {
         }
         .map_err(|e| format!("vkCreateFramebuffer(rtt {rtt_idx}): {e}"))?;
 
-        bind_image_to_desc_sets(
-            &self.device,
-            view,
-            &self.tex_samplers,
-            &self.rtt_slots[rtt_idx].desc_sets,
-        );
+        bind_sampled_image(&self.device, view, self.rtt_slots[rtt_idx].image_set);
         let alloc_bytes = c_bytes + d_bytes;
         self.rtt_slots[rtt_idx].gpu = Some(GpuRttImage {
             width: w,
@@ -3644,8 +3576,27 @@ impl VulkanGsRenderer {
                 let linear = textured && dc.tex1.mmag_linear;
                 let repeat_u = textured && dc.clamp_1.wms == 0;
                 let repeat_v = textured && dc.clamp_1.wmt == 0;
-                let sampler_idx =
+                let mut sampler_idx =
                     (linear as usize) | ((repeat_u as usize) << 1) | ((repeat_v as usize) << 2);
+                if self.upscale.smooth_3d_textures
+                    && self.upscale.internal_scale > 1
+                    && rt == RenderTarget::MainFb
+                    && !depth_only
+                    && textured
+                    && !linear
+                    && (!dc.test_1.ate || dc.test_1.atst == 1)
+                    && !dc.alpha_blend
+                    && !dc.test_1.date
+                    && dc.clamp_1.wms < 2
+                    && dc.clamp_1.wmt < 2
+                    && matches!(tex_binding, TexBinding::Cache(slot) if slot != 0)
+                    && matches!(
+                        dc.prim,
+                        PrimKind::Triangle | PrimKind::TriStrip | PrimKind::TriFan
+                    )
+                {
+                    sampler_idx += LINEAR_MAGNIFICATION;
+                }
                 let merged = if let Some(BatchOp::Draw {
                     scissor: l_sc,
                     tex: l_tex,
@@ -4077,23 +4028,25 @@ impl VulkanGsRenderer {
                                 }
                                 let ds_key = (tex, sampler_idx);
                                 if bound_ds != Some(ds_key) {
-                                    let ds = match tex {
-                                        TexBinding::Cache(s) => {
-                                            self.tex_slots[s].desc_sets[sampler_idx]
+                                    let image = match tex {
+                                        TexBinding::Cache(slot) => self.tex_slots[slot].image_set,
+                                        TexBinding::Rtt(slot) => self.rtt_slots[slot].image_set,
+                                        TexBinding::Feedback => self.feedback.image_set,
+                                    };
+                                    let sets = [image, self.sampler_sets[sampler_idx]];
+                                    let (first, updated_sets) = match bound_ds {
+                                        Some((old_tex, _)) if old_tex == tex => (1, &sets[1..]),
+                                        Some((_, old_sampler)) if old_sampler == sampler_idx => {
+                                            (0, &sets[..1])
                                         }
-                                        TexBinding::Rtt(r) => {
-                                            self.rtt_slots[r].desc_sets[sampler_idx]
-                                        }
-                                        TexBinding::Feedback => {
-                                            self.feedback.desc_sets[sampler_idx]
-                                        }
+                                        _ => (0, &sets[..]),
                                     };
                                     self.device.cmd_bind_descriptor_sets(
                                         self.cmd_buf,
                                         vk::PipelineBindPoint::GRAPHICS,
                                         self.pipeline_layout,
-                                        0,
-                                        &[ds],
+                                        first,
+                                        updated_sets,
                                         &[],
                                     );
                                     bound_ds = Some(ds_key);
@@ -4221,7 +4174,7 @@ impl VulkanGsRenderer {
                             vk::PipelineBindPoint::GRAPHICS,
                             self.fsr_pipeline_layout,
                             0,
-                            &[self.fsr_src_ds],
+                            &[self.fsr_src_ds, self.sampler_sets[1]],
                             &[],
                         );
                         self.device.cmd_push_constants(
@@ -4268,7 +4221,7 @@ impl VulkanGsRenderer {
                             vk::PipelineBindPoint::GRAPHICS,
                             self.fsr_pipeline_layout,
                             0,
-                            &[self.fsr_src_ds],
+                            &[self.fsr_src_ds, self.sampler_sets[1]],
                             &[],
                         );
                         self.device.cmd_push_constants(
@@ -4587,13 +4540,10 @@ impl Drop for VulkanGsRenderer {
             self.device
                 .destroy_pipeline_layout(self.pipeline_layout, None);
             self.device.destroy_descriptor_pool(self.desc_pool, None);
-            self.device
-                .destroy_descriptor_set_layout(self.desc_set_layout, None);
+            for layout in self.desc_set_layouts {
+                self.device.destroy_descriptor_set_layout(layout, None);
+            }
             if let Some(fsr) = self.fsr_targets.take() {
-                self.device.destroy_framebuffer(fsr.easu_fb, None);
-                self.device.destroy_image_view(fsr.easu_view, None);
-                self.device.destroy_image(fsr.easu_image, None);
-                self.device.free_memory(fsr.easu_mem, None);
                 self.device.destroy_framebuffer(fsr.out_fb, None);
                 self.device.destroy_image_view(fsr.out_view, None);
                 self.device.destroy_image(fsr.out_image, None);
@@ -4669,64 +4619,28 @@ fn device_supports_dmabuf(instance: &ash::Instance, phys: vk::PhysicalDevice) ->
     has_ext_fd && has_dma_buf
 }
 
-fn bind_single_desc_set(
-    device: &ash::Device,
-    view: vk::ImageView,
-    sampler: vk::Sampler,
-    desc_set: vk::DescriptorSet,
-) {
-    let img_info = [vk::DescriptorImageInfo::default()
-        .image_view(view)
-        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-    let samp_info = [vk::DescriptorImageInfo::default().sampler(sampler)];
-    let writes = [
-        vk::WriteDescriptorSet::default()
-            .dst_set(desc_set)
-            .dst_binding(0)
-            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-            .image_info(&img_info),
-        vk::WriteDescriptorSet::default()
-            .dst_set(desc_set)
-            .dst_binding(1)
-            .descriptor_type(vk::DescriptorType::SAMPLER)
-            .image_info(&samp_info),
-    ];
-    unsafe {
-        device.update_descriptor_sets(&writes, &[]);
-    }
+fn bind_sampled_image(device: &ash::Device, view: vk::ImageView, set: vk::DescriptorSet) {
+    write_descriptor(
+        device,
+        set,
+        vk::DescriptorType::SAMPLED_IMAGE,
+        vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+    );
 }
 
-fn bind_image_to_desc_sets(
+fn write_descriptor(
     device: &ash::Device,
-    view: vk::ImageView,
-    samplers: &[vk::Sampler; SAMPLER_VARIANTS],
-    desc_sets: &[vk::DescriptorSet; SAMPLER_VARIANTS],
+    set: vk::DescriptorSet,
+    descriptor_type: vk::DescriptorType,
+    info: vk::DescriptorImageInfo,
 ) {
-    let mut img_infos = [vk::DescriptorImageInfo::default(); SAMPLER_VARIANTS];
-    let mut samp_infos = [vk::DescriptorImageInfo::default(); SAMPLER_VARIANTS];
-    for i in 0..SAMPLER_VARIANTS {
-        img_infos[i] = vk::DescriptorImageInfo::default()
-            .image_view(view)
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        samp_infos[i] = vk::DescriptorImageInfo::default().sampler(samplers[i]);
-    }
-    let mut writes = Vec::with_capacity(SAMPLER_VARIANTS * 2);
-    for i in 0..SAMPLER_VARIANTS {
-        writes.push(
-            vk::WriteDescriptorSet::default()
-                .dst_set(desc_sets[i])
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                .image_info(std::slice::from_ref(&img_infos[i])),
-        );
-        writes.push(
-            vk::WriteDescriptorSet::default()
-                .dst_set(desc_sets[i])
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::SAMPLER)
-                .image_info(std::slice::from_ref(&samp_infos[i])),
-        );
-    }
+    let writes = [vk::WriteDescriptorSet::default()
+        .dst_set(set)
+        .dst_binding(0)
+        .descriptor_type(descriptor_type)
+        .image_info(std::slice::from_ref(&info))];
     unsafe {
         device.update_descriptor_sets(&writes, &[]);
     }

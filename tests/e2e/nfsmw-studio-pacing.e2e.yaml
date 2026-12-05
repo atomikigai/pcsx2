@@ -14,6 +14,7 @@ display:
   width: 1920
   height: 1080
 launch:
+  frame_inset: 20
   command:
     - "${repo}/target/release/ps2-studio"
     - --bios
@@ -71,3 +72,20 @@ steps:
           print("Race visible in Studio")
         - "${work}/race.png"
       expect_contains: "Race visible in Studio"
+  # The GPUI toolbar shows the filter state visually. Click relative to the window frame.
+  - click @790,53
+  - hover @25,105
+  - screenshot smooth-textures
+  - expect_visual:
+      before: race
+      after: smooth-textures
+      region: [1058, 166, 40, 14]
+      expect: changed
+  - click @790,53
+  - hover @25,105
+  - screenshot ps2-textures
+  - expect_visual:
+      before: race
+      after: ps2-textures
+      region: [1058, 166, 40, 14]
+      expect: unchanged

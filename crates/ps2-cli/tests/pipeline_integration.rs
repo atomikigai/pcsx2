@@ -797,6 +797,69 @@ fn spu2_adpcm_decode_mix_and_sio2_dualshock2_spi_poll_via_iop() {
 }
 
 #[test]
+fn vulkan_smooths_magnified_triangles_without_changing_sprites() {
+    use ps2_gs::{
+        GsState, UpscaleConfig, VulkanGsRenderer, probe_vulkan, software::reg as gs_reg,
+        swizzle::addr_psmct32_blk,
+    };
+
+    if !probe_vulkan().available {
+        return;
+    }
+
+    let mut gs = GsState::new();
+    const TBP: usize = 2048;
+    for y in 0..8 {
+        for x in 0..8 {
+            let offset = addr_psmct32_blk(TBP, 1, x, y);
+            let gray = if x < 4 { 32 } else { 224 };
+            gs.vram_mut()[offset..offset + 4].copy_from_slice(&[gray, gray, gray, 128]);
+        }
+    }
+    let tex0 = TBP as u64 | (1 << 14) | (3 << 26) | (3 << 30) | (1 << 35);
+    gs.write_internal_reg(gs_reg::TEX0_1, tex0);
+    gs.write_internal_reg(gs_reg::CLAMP_1, 5);
+    gs.write_internal_reg(gs_reg::RGBAQ, 0x8080_8080);
+    let mut draw = |prim: u64, corners: &[(u64, u64, u64, u64)]| {
+        gs.write_internal_reg(gs_reg::PRIM, prim | (1 << 4) | (1 << 8));
+        for &(x, y, u, v) in corners {
+            gs.write_internal_reg(gs_reg::UV, (u << 4) | (v << 20));
+            gs.write_internal_reg(gs_reg::XYZ2, (x << 4) | (y << 20));
+        }
+    };
+    draw(3, &[(16, 16, 0, 0), (144, 16, 8, 0), (16, 144, 0, 8)]);
+    draw(6, &[(160, 16, 0, 0), (288, 144, 8, 8)]);
+    draw(3, &[(16, 166, 0, 0), (19, 166, 7, 0), (16, 169, 0, 8)]);
+
+    let mut vk = VulkanGsRenderer::new(320, 224).expect("Vulkan GS");
+    let mut render = |scale, smooth_3d_textures| {
+        vk.set_upscale_config(UpscaleConfig {
+            internal_scale: scale,
+            smooth_3d_textures,
+            ..UpscaleConfig::default()
+        });
+        let mut rgba = Vec::new();
+        vk.render_scene(&gs, Some(&mut rgba))
+            .expect("textured GS frame");
+        assert_eq!(vk.output_width(), 320 * scale);
+        rgba
+    };
+    assert_eq!(render(1, false), render(1, true));
+    let nearest = render(2, false);
+    let smooth = render(2, true);
+    let pixel = |x: usize, y: usize| (y * 640 + x) * 4;
+    let triangle = pixel(159, 64);
+    assert_eq!(nearest[triangle], 32);
+    assert!((64..192).contains(&smooth[triangle]));
+    let sprite = pixel(447, 64);
+    assert_eq!(nearest[sprite], 32);
+    assert_eq!(nearest[sprite], smooth[sprite]);
+    let minified_triangle = pixel(35, 333);
+    assert_eq!(nearest[minified_triangle], 224);
+    assert_eq!(nearest[minified_triangle], smooth[minified_triangle]);
+}
+
+#[test]
 fn vulkan_textured_psmt8_clut_and_alpha_blending_renders_on_rtx_gpu() {
     use ps2_gs::{GsState, VulkanGsRenderer, probe_vulkan, software::reg as gs_reg};
 
@@ -4400,6 +4463,7 @@ fn vu1_clip_4cycle_pipeline_and_ee_vu0_macro_jit_parity_plus_vulkan_fsr_mtgs() {
     if let Ok(mut vk) = VulkanGsRenderer::new(512, 448) {
         vk.set_upscale_config(UpscaleConfig {
             internal_scale: 2,
+            smooth_3d_textures: false,
             output_resolution: Some((1920, 1080)),
             fsr_enabled: true,
             fsr_sharpness: 0.8,

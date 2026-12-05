@@ -94,6 +94,10 @@ impl Ps2Studio {
                     }
                     i += 2;
                 }
+                "--smooth-3d-textures" => {
+                    upscale_cfg.smooth_3d_textures = true;
+                    i += 1;
+                }
                 "--output-res" if i + 1 < args.len() => {
                     if let Some((w_s, h_s)) = args[i + 1]
                         .split_once('x')
@@ -677,6 +681,21 @@ impl Ps2Studio {
                             .tooltip("Cycle internal resolution scaling (1x / 2x / 3x / 1080p)")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.emu.send(EmuCommand::CycleResolutionScale);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("btn-texture-filter")
+                            .small()
+                            .ghost()
+                            .label(if self.state.upscale_cfg.smooth_3d_textures {
+                                "Textures: Smooth"
+                            } else {
+                                "Textures: PS2"
+                            })
+                            .tooltip("Smooth magnified opaque 3D textures at 2× internal resolution or higher")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.emu.send(EmuCommand::ToggleTextureFilter);
                                 cx.notify();
                             })),
                     )

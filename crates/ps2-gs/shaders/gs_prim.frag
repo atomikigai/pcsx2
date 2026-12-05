@@ -1,7 +1,7 @@
 #version 450
 
 layout(set = 0, binding = 0) uniform texture2D u_tex;
-layout(set = 0, binding = 1) uniform sampler u_samp;
+layout(set = 1, binding = 0) uniform sampler u_samp;
 
 layout(push_constant) uniform PushConstants {
     float alpha_ref;

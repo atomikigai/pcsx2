@@ -136,6 +136,9 @@ enum Command {
         /// Internal GS 3D resolution scale multiplier (`1..=4`, default `1`).
         #[arg(long, default_value_t = 1)]
         scale: u32,
+        /// Smooth magnified opaque 3D textures in Vulkan at 2× internal resolution and above.
+        #[arg(long)]
+        smooth_3d_textures: bool,
         /// Optional explicit Vulkan output resolution `WxH` (e.g. `1920x1080` or `1440x1080`).
         #[arg(long)]
         output_res: Option<String>,
@@ -631,6 +634,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             profile,
             inspect_draws,
             scale,
+            smooth_3d_textures,
             output_res,
             fsr,
             fsr_sharpness,
@@ -1711,6 +1715,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             };
             let upscale_cfg = ps2_gs::UpscaleConfig {
                 internal_scale: scale.clamp(1, 4),
+                smooth_3d_textures,
                 output_resolution: parsed_output_res,
                 fsr_enabled: fsr,
                 fsr_sharpness: fsr_sharpness.clamp(0.0, 1.0),
