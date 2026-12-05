@@ -39,7 +39,8 @@ smallvec = "1"
 smol = "2"
 
 # High-performance GPUI desktop UI kit (local sibling checkout)
-gpui-kit = { path = "../gpui-kit/crates/kit", default-features = false, features = ["gpui-fast", "component", "assets", "x11"] }
+gpui-kit = { path = "../gpui-kit/crates/kit", default-features = false, features = ["gpui-fast", "component", "x11"] }
+gpui-kit-assets = { path = "../gpui-kit/crates/assets", default-features = false, features = ["gpui-fast", "default-icons"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 gpui-kit.workspace = true
+gpui-kit-assets.workspace = true
 image.workspace = true
 ps2-core.workspace = true
 ps2-gs.workspace = true

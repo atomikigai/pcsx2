@@ -4,7 +4,10 @@ id: nfsmw-studio-pacing
 adapter: desktop
 timeout_ms: 40000
 covers:
+  - "Cargo.toml"
+  - "crates/ps2-ui/Cargo.toml"
   - "crates/ps2-ui/src/main.rs"
+  - "crates/ps2-ui/src/studio_assets.rs"
   - "crates/ps2-ui/src/emu_thread.rs"
 display:
   backend: wayland_only

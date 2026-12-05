@@ -4,6 +4,7 @@
 
 mod audio;
 mod emu_thread;
+mod studio_assets;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,7 +13,6 @@ use emu_thread::{
     EmuCommand, EmuHandle, EmuLaunchConfig, EngineMode, HUD_HISTORY_LEN, InspectRequest,
     MAX_INSPECT_DRAWS, MemViewRegion, PacingMode, PublishedState, ReTab,
 };
-use gpui_kit::assets::{AllAssets, IconName as LucideIcon};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -20,10 +20,12 @@ use gpui_kit::component::{
     ActiveTheme, Icon, Sizable, StyledExt as _, Theme, ThemeMode, TitleBar, h_flex, v_flex,
 };
 use gpui_kit::{actions, prelude::FluentBuilder as _, *};
+use gpui_kit_assets::IconName as LucideIcon;
 use ps2_core::{ADMA_FIFO_CAPACITY, CdvdDiscType, GPR_NAMES, pad_button};
 use ps2_gs::{DeinterlaceMode, GpuPreference, UpscaleConfig};
 use ps2_jit::HostCpuCaps;
 use ps2_re::{InsnCategory, decode_insn};
+use studio_assets::StudioAssets;
 
 actions!(ps2_studio, [Quit]);
 
@@ -2483,7 +2485,7 @@ impl Render for Ps2Studio {
 }
 
 fn main() {
-    let app = gpui_kit::application().with_assets(AllAssets);
+    let app = gpui_kit::application().with_assets(StudioAssets);
 
     app.run(move |cx| {
         gpui_kit::init(cx);

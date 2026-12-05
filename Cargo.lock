@@ -5543,6 +5543,7 @@ name = "ps2-ui"
 version = "0.1.0"
 dependencies = [
  "gpui-kit",
+ "gpui-kit-assets",
  "image",
  "ps2-core",
  "ps2-gs",
