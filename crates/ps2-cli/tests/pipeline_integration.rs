@@ -3863,6 +3863,19 @@ fn vif1_mark_irq_ds2_pressure_vu1_q_pipeline_and_gs_midframe_tex_clut_snapshots(
     gs.write_internal_reg(gs_reg::UV, (8 * 16) | ((8 * 16) << 16));
     gs.write_internal_reg(gs_reg::XYZ2, (100 * 16) | ((100 * 16) << 16));
 
+    // Record a draw whose texture sits immediately beyond A's tracked VRAM span.
+    // A occupies 512 bytes (64-byte stride × 8 rows). Its overwrite must leave B live.
+    let tbp_disjoint = tbp0 + 2;
+    let tex0_disjoint = (tex0_reuse & !0x3fff) | tbp_disjoint;
+    gs.write_internal_reg(gs_reg::TEX0_1, tex0_disjoint);
+    gs.write_internal_reg(gs_reg::XYZ2, 240 * 16);
+    gs.write_internal_reg(gs_reg::XYZ2, (300 * 16) | ((100 * 16) << 16));
+
+    // Record a second A run separated by B so removal must visit the swapped-in run.
+    gs.write_internal_reg(gs_reg::TEX0_1, tex0_reuse);
+    gs.write_internal_reg(gs_reg::XYZ2, (110 * 16) << 16);
+    gs.write_internal_reg(gs_reg::XYZ2, (100 * 16) | ((200 * 16) << 16));
+
     // Mid-frame overwrite the EXACT SAME tbp0 with index 0 (black) AND load CLUT 2 (blue) with index 1!
     gs.write_internal_reg(
         gs_reg::BITBLTBUF,
@@ -3891,6 +3904,27 @@ fn vif1_mark_irq_ds2_pressure_vu1_q_pipeline_and_gs_midframe_tex_clut_snapshots(
         gs.captured_draw_calls()[0].tex_snap_id,
         u16::MAX,
         "mid-frame TRXDIR overwrite must snapshot earlier overlapping texture draw"
+    );
+    assert_eq!(
+        gs.captured_draw_calls()[1].tex_snap_id,
+        u16::MAX,
+        "the adjacent texture must stay live"
+    );
+    assert_eq!(
+        gs.captured_draw_calls()[0].tex_snap_id,
+        gs.captured_draw_calls()[2].tex_snap_id,
+        "both separated runs must reference the same snapshot"
+    );
+    gs.begin_vblank();
+    gs.write_internal_reg(
+        gs_reg::BITBLTBUF,
+        (tbp_disjoint << 32) | (1u64 << 48) | (0x13u64 << 56),
+    );
+    gs.write_internal_reg(gs_reg::TRXDIR, 0);
+    assert_ne!(
+        gs.captured_draw_calls()[1].tex_snap_id,
+        u16::MAX,
+        "the adjacent texture must snapshot when overwritten after VBlank"
     );
     if probe_vulkan().available {
         let mut vk = VulkanGsRenderer::new(320, 224).expect("Vulkan init");

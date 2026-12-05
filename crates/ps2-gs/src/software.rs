@@ -59,16 +59,50 @@ pub const MAX_CAPTURED_DRAW_CALLS: usize = 131_072;
 /// Deduplication key for mid-frame VRAM texture snapshots before `TRXDIR` overwrites.
 type TexSnapKey = (usize, u8, u8, u32, u32, u32, u64, u64);
 
-/// Contiguous run of recorded textured draw calls sharing one texture descriptor, allowing
-/// `snapshot_overwritten_textures()` to scan O(texture switches) instead of O(draw calls).
-#[derive(Debug, Clone, Copy)]
+/// Contiguous draw calls sharing one texture descriptor for VRAM snapshots.
+#[derive(Clone, Copy)]
 struct LiveTexRun {
     key: TexSnapKey,
-    t_start: usize,
-    t_end: usize,
     first_dc: u32,
     last_dc: u32,
-    snapped: bool,
+}
+
+/// Keep the VRAM bounds contiguous so a transfer can skip disjoint runs
+/// without pulling their texture descriptors into cache.
+#[derive(Default)]
+struct LiveTexRuns {
+    ranges: Vec<(u32, u32)>,
+    runs: Vec<LiveTexRun>,
+}
+
+impl LiveTexRuns {
+    fn clear(&mut self) {
+        self.ranges.clear();
+        self.runs.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    fn push(&mut self, start: usize, end: usize, run: LiveTexRun) {
+        self.ranges.push((start as u32, end as u32));
+        self.runs.push(run);
+    }
+
+    fn remove_overlapping(
+        &mut self,
+        cursor: &mut usize,
+        start: usize,
+        end: usize,
+    ) -> Option<LiveTexRun> {
+        let found = self.ranges[*cursor..]
+            .iter()
+            .position(|&(lo, hi)| hi > start as u32 && lo < end as u32)?;
+        *cursor += found;
+        self.ranges.swap_remove(*cursor);
+        Some(self.runs.swap_remove(*cursor))
+    }
 }
 
 /// Maximum texture dimension supported by PS2 GS (`1024×1024` texels).
@@ -719,8 +753,8 @@ pub struct GsState {
     last_tex_snap_index: GsFxMap<TexSnapKey, u16>,
     tex_snap_hash_index: GsFxMap<u64, u16>,
     last_tex_snap_hash_index: GsFxMap<u64, u16>,
-    live_tex_runs: Vec<LiveTexRun>,
-    last_live_tex_runs: Vec<LiveTexRun>,
+    live_tex_runs: LiveTexRuns,
+    last_live_tex_runs: LiveTexRuns,
     /// 2-way set-associative cache of 64-bit texture content hashes currently resident in Vulkan
     /// GPU VRAM (16,384 slots -> <0.2% collision rate at 2048 GPU textures).
     known_gpu_tex_hashes: Box<[[u64; 2]; 8192]>,
@@ -833,8 +867,8 @@ impl GsState {
             last_tex_snap_index: GsFxMap::default(),
             tex_snap_hash_index: GsFxMap::default(),
             last_tex_snap_hash_index: GsFxMap::default(),
-            live_tex_runs: Vec::new(),
-            last_live_tex_runs: Vec::new(),
+            live_tex_runs: LiveTexRuns::default(),
+            last_live_tex_runs: LiveTexRuns::default(),
             known_gpu_tex_hashes: vec![[0u64; 2]; 8192]
                 .into_boxed_slice()
                 .try_into()
@@ -2107,36 +2141,12 @@ impl GsState {
                                         && textured
                                         && !matches!(tex0.psm, 0x30 | 0x31 | 0x32 | 0x3A)
                                     {
-                                        let first_dc = first_dc_before as u32;
-                                        let last_dc = (added_end - 1) as u32;
-                                        let key: TexSnapKey = (
-                                            tex0.tbp0_bytes,
-                                            tex0.psm,
-                                            tex0.csa,
-                                            tex0.tbw_px,
-                                            tex0.width,
-                                            tex0.height,
+                                        self.record_live_texture(
+                                            tex0,
                                             clut_hash,
-                                            self.vram_gen,
+                                            first_dc_before as u32,
+                                            (added_end - 1) as u32,
                                         );
-                                        if let Some(last) = self.live_tex_runs.last_mut()
-                                            && !last.snapped
-                                            && last.key == key
-                                            && last.last_dc + 1 == first_dc
-                                        {
-                                            last.last_dc = last_dc;
-                                        } else {
-                                            let (t_start, t_end) = Self::tex_vram_range(&tex0);
-                                            self.mark_tex_blocks(t_start, t_end);
-                                            self.live_tex_runs.push(LiveTexRun {
-                                                key,
-                                                t_start,
-                                                t_end,
-                                                first_dc,
-                                                last_dc,
-                                                snapped: false,
-                                            });
-                                        }
                                     }
                                 } else {
                                     for _ in 0..loops {
@@ -2705,6 +2715,44 @@ impl GsState {
         (start, end)
     }
 
+    #[inline]
+    fn record_live_texture(
+        &mut self,
+        tex0: Tex0State,
+        clut_hash: u64,
+        first_dc: u32,
+        last_dc: u32,
+    ) {
+        let key = (
+            tex0.tbp0_bytes,
+            tex0.psm,
+            tex0.csa,
+            tex0.tbw_px,
+            tex0.width,
+            tex0.height,
+            clut_hash,
+            self.vram_gen,
+        );
+        if let Some(last) = self.live_tex_runs.runs.last_mut()
+            && last.last_dc + 1 == first_dc
+            && last.key == key
+        {
+            last.last_dc = last_dc;
+            return;
+        }
+        let (start, end) = Self::tex_vram_range(&tex0);
+        self.mark_tex_blocks(start, end);
+        self.live_tex_runs.push(
+            start,
+            end,
+            LiveTexRun {
+                key,
+                first_dc,
+                last_dc,
+            },
+        );
+    }
+
     /// Track texture and transfer base addresses at their 256-byte alignment.
     #[inline]
     fn tex_block_words(start: usize, end: usize) -> (usize, usize, u64, u64) {
@@ -2791,13 +2839,10 @@ impl GsState {
 
         if hit_cur {
             let mut run_idx = 0usize;
-            while run_idx < self.live_tex_runs.len() {
-                let run = self.live_tex_runs[run_idx];
-                if run.t_end <= dst_start || run.t_start >= dst_end {
-                    run_idx += 1;
-                    continue;
-                }
-                self.live_tex_runs.swap_remove(run_idx);
+            while let Some(run) =
+                self.live_tex_runs
+                    .remove_overlapping(&mut run_idx, dst_start, dst_end)
+            {
                 let first_dc = run.first_dc as usize;
                 let last_dc = run.last_dc as usize;
                 let dc = self.draw_calls[first_dc];
@@ -2862,13 +2907,10 @@ impl GsState {
 
         if hit_last {
             let mut run_idx = 0usize;
-            while run_idx < self.last_live_tex_runs.len() {
-                let run = self.last_live_tex_runs[run_idx];
-                if run.t_end <= dst_start || run.t_start >= dst_end {
-                    run_idx += 1;
-                    continue;
-                }
-                self.last_live_tex_runs.swap_remove(run_idx);
+            while let Some(run) =
+                self.last_live_tex_runs
+                    .remove_overlapping(&mut run_idx, dst_start, dst_end)
+            {
                 let first_dc = run.first_dc as usize;
                 let last_dc = run.last_dc as usize;
                 if last_dc >= self.last_completed_frame.len() {
@@ -3950,34 +3992,7 @@ impl GsState {
             }
             let dc_idx = self.draw_calls.len() as u32;
             if textured && !matches!(tex0.psm, 0x30 | 0x31 | 0x32 | 0x3A) {
-                let key: TexSnapKey = (
-                    tex0.tbp0_bytes,
-                    tex0.psm,
-                    tex0.csa,
-                    tex0.tbw_px,
-                    tex0.width,
-                    tex0.height,
-                    clut_hash,
-                    self.vram_gen,
-                );
-                if let Some(last) = self.live_tex_runs.last_mut()
-                    && !last.snapped
-                    && last.key == key
-                    && last.last_dc + 1 == dc_idx
-                {
-                    last.last_dc = dc_idx;
-                } else {
-                    let (t_start, t_end) = Self::tex_vram_range(&tex0);
-                    self.mark_tex_blocks(t_start, t_end);
-                    self.live_tex_runs.push(LiveTexRun {
-                        key,
-                        t_start,
-                        t_end,
-                        first_dc: dc_idx,
-                        last_dc: dc_idx,
-                        snapped: false,
-                    });
-                }
+                self.record_live_texture(tex0, clut_hash, dc_idx, dc_idx);
             }
             self.draw_calls.push(DrawCallRecord {
                 index: self.stats.draw_calls,
