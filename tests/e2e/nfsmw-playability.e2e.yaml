@@ -1,61 +1,172 @@
 schema_version: 2
+# Provide a local SCPH-70004 ROM and the NTSC-U SLUS-21267 disc.
 id: nfsmw-playability
 adapter: cli
-timeout_ms: 120000
+timeout_ms: 240000
 covers:
   - "crates/ps2-core/**"
   - "crates/ps2-jit/**"
   - "crates/ps2-gs/**"
   - "crates/ps2-cli/**"
-  - "crates/ps2-ui/**"
   - "Cargo.toml"
 steps:
   - run:
-      run: ["/home/jostick/Desktop/personal/projects/rust/pcsx2/target/release/ps2-cli", "regression-check"]
-      expect_contains: "PASS · All regression checks succeeded"
+      run:
+        - bash
+        - -ec
+        - |
+          set -o pipefail
+          VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/intel_icd.json "$1" boot-probe "$2" \
+            --iso "$3" --fast-boot --cycles 11000000000 \
+            --press-seq '3010000000:left:25000000,3080000000:cross:35000000' \
+            --save-state "$4/trailer.ps2s" --dump-vulkan-ppm "$4/trailer.ppm" \
+            --gpu igpu --output-res 1920x1080 --fsr | tee "$4/trailer.log"
+        - trailer
+        - "${repo}/target/release/ps2-cli"
+        - "${env:PS2_BIOS_PAL}"
+        - "${env:PS2_NFSMW_ISO}"
+        - "${work}"
+      expect_contains: 'SLUS_212.67'
   - run:
       run:
         - bash
-        - -lc
+        - -euc
         - |
-          set -euo pipefail
-          SCRATCH="/home/jostick/.gemini/antigravity-cli/brain/37293d5e-eaaf-4261-8fcd-23cb0fb8e608/scratch"
-          VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/intel_icd.json taskset -c 0,2 \
-            /home/jostick/Desktop/personal/projects/rust/pcsx2/target/release/ps2-cli boot-probe \
-            "/media/jostick/Juegos1/Juegos/ps2/emu/bios/SCPH-70004_BIOS_V12_PAL_200.BIN" \
-            --iso "/media/jostick/Juegos1/Juegos/ps2/Need for Speed Most Wanted [PAL] [Es,En,It].iso" \
-            --load-state "$SCRATCH/nfsmw_active_driving.ps2s" \
-            --press-seq "50000000:cross:1200000000" \
-            --cycles 300000000 --bench-frames 60 \
-            --gpu igpu --scale 1 --output-res 1920x1080 --fsr --hud \
-            --dump-wav "$SCRATCH/e2e_nfsmw_audio.wav" \
-            --dump-vulkan-ppm "$SCRATCH/e2e_nfsmw_igpu.ppm"
-          python3 - "$SCRATCH/e2e_nfsmw_audio.wav" <<'PY'
-          import sys, wave, struct
-          with wave.open(sys.argv[1], 'rb') as w:
-              n = w.getnframes(); ch = w.getnchannels(); sr = w.getframerate()
-              raw = w.readframes(n)
-          assert sr == 48000 and ch == 2 and n >= 48000, f"bad wav {sr}Hz {ch}ch {n}"
-          samples = struct.unpack(f'<{n*ch}h', raw)
-          clip = sum(1 for x in samples if abs(x) >= 32760)
-          peak = max(abs(x) for x in samples)
-          assert peak > 1000, f"audio too quiet: peak={peak}"
-          assert clip / len(samples) < 0.001, f"audio clipping: {clip}/{len(samples)}"
-          print(f"E2E_AUDIO_OK peak={peak} clip={clip}/{len(samples)}")
-          PY
-      expect_contains: "E2E_AUDIO_OK"
+          set -o pipefail
+          # Let the trailer finish, enter Quick Play from the title and accelerate after the countdown.
+          buttons='15350000000:start:50000000,15680000000:cross:50000000,16430000000:cross:50000000'
+          buttons+=',17130000000:right:50000000,17330000000:cross:45000000,17930000000:cross:45000000'
+          buttons+=',18630000000:right:50000000,18830000000:cross:45000000,19430000000:cross:45000000'
+          buttons+=',20180000000:cross:45000000,20930000000:cross:45000000,22340000000:cross:2250000000'
+          VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/intel_icd.json "$1" boot-probe "$2" \
+            --iso "$3" --load-state "$4/trailer.ps2s" --cycles 24530000000 --press-seq "$buttons" \
+            --save-state "$4/race.ps2s" --dump-vulkan-ppm "$4/race.ppm" \
+            --gpu igpu --output-res 1920x1080 --fsr | tee "$4/race.log"
+        - race
+        - "${repo}/target/release/ps2-cli"
+        - "${env:PS2_BIOS_PAL}"
+        - "${env:PS2_NFSMW_ISO}"
+        - "${work}"
+      expect_contains: 'Saved PS2S state'
+      timeout_ms: 140000
   - run:
       run:
         - bash
-        - -lc
+        - -euc
         - |
-          set -euo pipefail
-          SCRATCH="/home/jostick/.gemini/antigravity-cli/brain/37293d5e-eaaf-4261-8fcd-23cb0fb8e608/scratch"
-          taskset -c 0,2 /home/jostick/Desktop/personal/projects/rust/pcsx2/target/release/ps2-cli boot-probe \
-            "/media/jostick/Juegos1/Juegos/ps2/emu/bios/SCPH-70004_BIOS_V12_PAL_200.BIN" \
-            --iso "/media/jostick/Juegos1/Juegos/ps2/Need for Speed Most Wanted [PAL] [Es,En,It].iso" \
-            --load-state "$SCRATCH/nfsmw_golden.ps2s" \
-            --cycles 25000000 --bench-frames 30 \
-            --gpu dgpu --scale 2 --output-res 1920x1080 --fsr --hud \
-            --dump-vulkan-ppm "$SCRATCH/e2e_nfsmw_rtx5060ti.ppm"
-      expect_contains: "NVIDIA GeForce RTX 5060 Ti"
+          set -o pipefail
+          for config in igpu:intel dgpu:nvidia; do
+            IFS=: read -r gpu driver <<< "$config"
+            export VK_ICD_FILENAMES="/usr/share/vulkan/icd.d/$driver"_icd.json
+            "$1" boot-probe "$2" --iso "$3" --load-state "$4/trailer.ps2s" \
+              --cycles 0 --bench-frames 120 --gpu "$gpu" --output-res 1920x1080 --fsr \
+              --dump-vulkan-ppm "$4/trailer-$gpu.ppm" | tee "$4/trailer-$gpu.log"
+            "$1" boot-probe "$2" \
+              --iso "$3" --load-state "$4/race.ps2s" --cycles 0 --bench-frames 180 \
+              --press-seq '100000000:cross:900000000,630000000:lx-left:25000000' \
+              --gpu "$gpu" --output-res 1920x1080 --fsr \
+              --dump-wav "$4/race-$gpu.wav" --dump-vulkan-ppm "$4/race-$gpu.ppm" | tee "$4/race-$gpu.log"
+          done
+        - drive
+        - "${repo}/target/release/ps2-cli"
+        - "${env:PS2_BIOS_PAL}"
+        - "${env:PS2_NFSMW_ISO}"
+        - "${work}"
+      expect_contains: '180 VBlanks'
+      timeout_ms: 90000
+  - run:
+      run:
+        - bash
+        - -euc
+        - |
+          set -o pipefail
+          # Let attract mode finish, then enter Custom Race and leave the stock Lexus selected.
+          buttons='21900000000:start:50000000,22230000000:cross:50000000,22980000000:cross:50000000'
+          buttons+=',23680000000:right:50000000,24150000000:right:50000000,24650000000:cross:50000000'
+          buttons+=',25450000000:right:50000000,26050000000:cross:50000000,26850000000:right:50000000'
+          buttons+=',27550000000:cross:50000000,28550000000:cross:50000000,29550000000:cross:50000000'
+          buttons+=',30150000000:triangle:50000000,30850000000:right:50000000,31200000000:right:50000000'
+          buttons+=',31600000000:cross:50000000,32260000000:right:50000000,32580000000:cross:50000000'
+          buttons+=',33260000000:right:50000000,33600000000:cross:50000000,34400000000:cross:50000000,35150000000:cross:50000000'
+          VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/intel_icd.json "$1" boot-probe "$2" \
+            --iso "$3" --load-state "$4/trailer.ps2s" --cycles 35900000000 --press-seq "$buttons" \
+            --save-state "$4/garage.ps2s" --dump-vulkan-ppm "$4/garage-preview.ppm" \
+            --gpu igpu | tee "$4/garage.log"
+          for config in igpu:intel dgpu:nvidia; do
+            IFS=: read -r gpu driver <<< "$config"
+            export VK_ICD_FILENAMES="/usr/share/vulkan/icd.d/$driver"_icd.json
+            "$1" boot-probe "$2" --iso "$3" --load-state "$4/garage.ps2s" --cycles 60000000 \
+              --gpu "$gpu" --output-res 1920x1080 --fsr \
+              --dump-vulkan-ppm "$4/garage-$gpu.ppm" | tee "$4/garage-$gpu.log"
+          done
+        - garage
+        - "${repo}/target/release/ps2-cli"
+        - "${env:PS2_BIOS_PAL}"
+        - "${env:PS2_NFSMW_ISO}"
+        - "${work}"
+      expect_contains: 'Saved PS2S state'
+      timeout_ms: 100000
+  - run:
+      run:
+        - python3
+        - -c
+        - |
+          import array
+          import re
+          import sys
+          import wave
+          from pathlib import Path
+          from PIL import Image, ImageChops, ImageStat
+
+          work = Path(sys.argv[1])
+
+          def frame(name, size=(320, 180)):
+              with Image.open(work / (name + ".ppm")) as image:
+                  assert image.size == (1920, 1080), (name, image.size)
+                  return image.convert("RGB").resize(size)
+
+          def speed_tens_pixels(name):
+              # The amber tens digit is dim when the Golf is stationary.
+              digits = frame(name, (1920, 1080)).crop((1606, 900, 1642, 948))
+              return sum(max(rgb) < 48 for rgb in digits.get_flattened_data())
+
+          trailer = frame("trailer")
+          assert max(ImageStat.Stat(trailer).stddev) > 25, "trailer image missing"
+          race = frame("race")
+          car = race.crop((120, 92, 205, 150))
+          blue = sum(b > 50 and b - r > 20 and b - g > 4 for r, g, b in car.get_flattened_data())
+          assert blue > 150, f"Golf GTI missing from starting grid: {blue} pixels"
+          assert speed_tens_pixels("race") < 50, "Golf is already moving at the starting grid"
+          for gpu, device in (("igpu", "Intel"), ("dgpu", "NVIDIA")):
+              video_log = (work / f"trailer-{gpu}.log").read_text()
+              match = re.search(r"120 VBlanks, (\d+) unique GPU frames · ([^·]+) ·", video_log)
+              assert match and int(match[1]) >= 60 and device in match[2], (gpu, match)
+              video = frame(f"trailer-{gpu}")
+              assert max(ImageStat.Stat(video).stddev) > 25, f"{gpu} trailer went dark"
+              assert max(ImageStat.Stat(ImageChops.difference(trailer, video)).mean) > 12, gpu
+              log = (work / f"race-{gpu}.log").read_text()
+              match = re.search(r"180 VBlanks, (\d+) unique GPU frames · ([^·]+) ·", log)
+              assert match and int(match[1]) >= 90 and device in match[2], (gpu, match)
+              drive = frame(f"race-{gpu}")
+              distance = max(ImageStat.Stat(ImageChops.difference(race, drive)).mean)
+              assert distance > 8, f"{gpu} track image did not advance: {distance:.2f}"
+              assert speed_tens_pixels(f"race-{gpu}") > 120, f"{gpu} Golf did not accelerate"
+              with wave.open(str(work / f"race-{gpu}.wav"), "rb") as audio:
+                  assert (audio.getframerate(), audio.getnchannels()) == (48000, 2)
+                  assert audio.getnframes() >= 140_000, (gpu, audio.getnframes())
+                  samples = array.array("h", audio.readframes(audio.getnframes()))
+                  if sys.byteorder != "little":
+                      samples.byteswap()
+              peak = max(abs(x) for x in samples)
+              clipped = sum(abs(x) >= 32760 for x in samples)
+              assert peak > 1000 and clipped < len(samples) / 1000, (gpu, peak, clipped)
+              garage_log = (work / f"garage-{gpu}.log").read_text()
+              depth_only = re.search(r"depth_only=(\d+)", garage_log)
+              assert depth_only and int(depth_only[1]) > 0, (gpu, "missing shared-depth draws")
+              garage = frame(f"garage-{gpu}", (512, 444)).convert("L")
+              spokes = [(292, 300), (294, 320), (306, 312)]
+              rim = [ImageStat.Stat(garage.crop((x - 2, y - 2, x + 3, y + 3))).mean[0] for x, y in spokes]
+              assert sum(rim) / len(rim) > 105, (gpu, "brake disc covers Lexus spokes", rim)
+          print("Trailer, race, stereo audio and garage depth verified on Intel and NVIDIA")
+        - "${work}"
+      expect_contains: "Trailer, race, stereo audio and garage depth verified"

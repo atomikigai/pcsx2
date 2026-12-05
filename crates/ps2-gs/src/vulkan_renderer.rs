@@ -35,9 +35,9 @@ const MAX_TEX_SLOTS: usize = 2048;
 const MAX_RTT_SLOTS: usize = 16;
 /// 8 hardware sampler combinations: `(NEAREST|LINEAR) × (CLAMP_U|REPEAT_U) × (CLAMP_V|REPEAT_V)`.
 const SAMPLER_VARIANTS: usize = 8;
-/// 66 hardware pipelines: `(DepthRW|DepthRO|NoDepth) × 22 PS2 GS blend/mask modes`.
 const BLEND_VARIANTS: usize = 22;
-const PIPELINE_VARIANTS: usize = 3 * BLEND_VARIANTS;
+const DEPTH_ONLY_PIPELINE: usize = 3 * BLEND_VARIANTS;
+const PIPELINE_VARIANTS: usize = DEPTH_ONLY_PIPELINE + 3;
 /// Persistently mapped texture upload staging ring buffer (8 MiB = 2× 1024×1024 or 32× 256×256 per submit).
 const TEX_STAGING_BYTES: usize = 8 * 1024 * 1024;
 
@@ -101,7 +101,56 @@ enum TexBinding {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RenderTarget {
     MainFb,
+    MainDepth,
     Rtt(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DepthStorage {
+    base: usize,
+    psm: u8,
+    stride: u32,
+}
+
+impl DepthStorage {
+    fn from_draw(dc: &DrawCallRecord) -> Self {
+        Self {
+            base: dc.zbuf_1.zbp_bytes,
+            psm: dc.zbuf_1.psm,
+            stride: dc.fb_width,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum DepthUsage {
+    #[default]
+    None,
+    Uniform(DepthStorage),
+    Mixed,
+}
+
+impl DepthUsage {
+    fn record(&mut self, dc: &DrawCallRecord) {
+        if !dc.test_1.zte || dc.test_1.ztst == 0 || (dc.test_1.ztst == 1 && dc.zbuf_1.zmsk) {
+            return;
+        }
+        let depth = DepthStorage::from_draw(dc);
+        match *self {
+            Self::None => *self = Self::Uniform(depth),
+            Self::Uniform(previous) if previous != depth => *self = Self::Mixed,
+            _ => {}
+        }
+    }
+
+    fn aliases(self, dc: &DrawCallRecord) -> bool {
+        matches!(self, Self::Uniform(depth) if depth == DepthStorage::from_draw(dc))
+    }
+}
+
+fn depth_alpha_test(dc: &DrawCallRecord) -> bool {
+    let test = dc.test_1;
+    test.ate && test.afail != 2 && test.atst != 1 && (test.atst != 5 || test.aref != 0)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -154,15 +203,23 @@ pub struct DmabufExport {
     pub drm_fourcc: u32,
 }
 
-/// Interleaved GPU vertex (`48 bytes`) consumed by `gs_prim.vert.spv`.
+/// Interleaved GPU vertex consumed by `gs_prim.vert.spv`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct GpuVertex {
     pos_ndc: [f32; 3],
-    color: [f32; 4],
+    rgba: [u8; 4],
     stq: [f32; 3],
-    fog: f32,
-    tex_enable: f32,
+    fog_and_tex: [u8; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<GpuVertex>() == 32);
+
+impl GpuVertex {
+    #[inline]
+    fn fog_and_tex(fog: u8, tex_mode: u8, fog_enabled: bool) -> [u8; 4] {
+        [if fog_enabled { fog } else { 255 }, tex_mode, 0, 0]
+    }
 }
 
 /// Configuration for internal 3D resolution scaling and AMD FSR 1.0 (EASU + RCAS).
@@ -262,6 +319,8 @@ pub struct VulkanRendererStats {
     pub texture_cache_hits: u64,
     pub cached_textures: u32,
     pub frame_unique_textures: u32,
+    /// Captured draws kept for shared depth after dropping their color targets.
+    pub frame_depth_only_draws: u32,
     pub last_submit_us: u64,
     pub last_prep_us: u64,
     pub last_gpu_us: u64,
@@ -768,27 +827,22 @@ impl VulkanGsRenderer {
                 .location(0)
                 .binding(0)
                 .format(vk::Format::R32G32B32_SFLOAT)
-                .offset(0),
+                .offset(std::mem::offset_of!(GpuVertex, pos_ndc) as u32),
             vk::VertexInputAttributeDescription::default()
                 .location(1)
                 .binding(0)
-                .format(vk::Format::R32G32B32A32_SFLOAT)
-                .offset(12),
+                .format(vk::Format::R8G8B8A8_UINT)
+                .offset(std::mem::offset_of!(GpuVertex, rgba) as u32),
             vk::VertexInputAttributeDescription::default()
                 .location(2)
                 .binding(0)
                 .format(vk::Format::R32G32B32_SFLOAT)
-                .offset(28),
+                .offset(std::mem::offset_of!(GpuVertex, stq) as u32),
             vk::VertexInputAttributeDescription::default()
                 .location(3)
                 .binding(0)
-                .format(vk::Format::R32_SFLOAT)
-                .offset(40),
-            vk::VertexInputAttributeDescription::default()
-                .location(4)
-                .binding(0)
-                .format(vk::Format::R32_SFLOAT)
-                .offset(44),
+                .format(vk::Format::R8G8B8A8_UINT)
+                .offset(std::mem::offset_of!(GpuVertex, fog_and_tex) as u32),
         ];
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
             .vertex_binding_descriptions(&binding_desc)
@@ -1074,26 +1128,40 @@ impl VulkanGsRenderer {
         }
         .map_err(|e| format!("vkCreatePipelineLayout: {e}"))?;
 
-        let mut pipe_infos = Vec::with_capacity(PIPELINE_VARIANTS);
-        for d_state in &depth_states {
-            for b_state in &color_blend_states {
-                pipe_infos.push(
-                    vk::GraphicsPipelineCreateInfo::default()
-                        .stages(&stages)
-                        .vertex_input_state(&vertex_input)
-                        .input_assembly_state(&input_assembly)
-                        .viewport_state(&viewport_state)
-                        .rasterization_state(&rasterizer)
-                        .multisample_state(&multisampling)
-                        .depth_stencil_state(d_state)
-                        .color_blend_state(b_state)
-                        .dynamic_state(&dynamic_state)
-                        .layout(pipeline_layout)
-                        .render_pass(render_pass)
-                        .subpass(0),
-                );
-            }
-        }
+        let no_color_att = [vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(vk::ColorComponentFlags::empty())];
+        let no_color = vk::PipelineColorBlendStateCreateInfo::default().attachments(&no_color_att);
+        let depth_only_states = [
+            vk::CompareOp::ALWAYS,
+            vk::CompareOp::LESS_OR_EQUAL,
+            vk::CompareOp::LESS,
+        ]
+        .map(|compare| {
+            vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(true)
+                .depth_write_enable(true)
+                .depth_compare_op(compare)
+        });
+        let pipe_infos: Vec<_> = depth_states
+            .iter()
+            .flat_map(|depth| color_blend_states.iter().map(move |blend| (depth, blend)))
+            .chain(depth_only_states.iter().map(|depth| (depth, &no_color)))
+            .map(|(depth, blend)| {
+                vk::GraphicsPipelineCreateInfo::default()
+                    .stages(&stages)
+                    .vertex_input_state(&vertex_input)
+                    .input_assembly_state(&input_assembly)
+                    .viewport_state(&viewport_state)
+                    .rasterization_state(&rasterizer)
+                    .multisample_state(&multisampling)
+                    .depth_stencil_state(depth)
+                    .color_blend_state(blend)
+                    .dynamic_state(&dynamic_state)
+                    .layout(pipeline_layout)
+                    .render_pass(render_pass)
+                    .subpass(0)
+            })
+            .collect();
 
         let created_pipes = unsafe {
             device
@@ -1346,6 +1414,7 @@ impl VulkanGsRenderer {
                 texture_cache_hits: 0,
                 cached_textures: 0,
                 frame_unique_textures: 0,
+                frame_depth_only_draws: 0,
                 last_submit_us: 0,
                 last_prep_us: 0,
                 last_gpu_us: 0,
@@ -2235,6 +2304,8 @@ impl VulkanGsRenderer {
         let mut fb_cnt = 0usize;
         let disp_base = gs.disp_base_bytes;
         let fb_base = gs.fb_base_bytes;
+        let mut disp_depth = DepthUsage::None;
+        let mut fb_depth = DepthUsage::None;
 
         let mut swap_fbs: [usize; 4] = [usize::MAX; 4];
         let mut swap_fb_len = 0usize;
@@ -2283,10 +2354,12 @@ impl VulkanGsRenderer {
             prev_disc_disp = disp_base == Some(fb);
             if prev_disc_disp {
                 disp_cnt += w_cnt;
+                disp_depth.record(dc);
             }
             prev_disc_fb = fb == fb_base;
             if prev_disc_fb {
                 fb_cnt += w_cnt;
+                fb_depth.record(dc);
             }
             prev_disc_cand = None;
 
@@ -2355,12 +2428,12 @@ impl VulkanGsRenderer {
             }
         }
 
-        let target_fb = if disp_cnt > fb_cnt && disp_cnt > 0 {
-            disp_base
+        let (target_fb, main_depth) = if disp_cnt > fb_cnt && disp_cnt > 0 {
+            (disp_base, disp_depth)
         } else if fb_cnt > 0 {
-            Some(fb_base)
+            (Some(fb_base), fb_depth)
         } else {
-            None
+            (None, DepthUsage::None)
         };
         let main_fb_psm = target_fb
             .and_then(|mfb| raw_calls.iter().find(|dc| dc.fb_base_bytes == mfb))
@@ -2429,6 +2502,7 @@ impl VulkanGsRenderer {
         filtered_indices.clear();
         let mut draw_targets = std::mem::take(&mut self.draw_targets_scratch);
         draw_targets.clear();
+        let mut depth_only_draws = 0;
 
         match target_fb {
             Some(main_fb) => {
@@ -2496,6 +2570,15 @@ impl VulkanGsRenderer {
                             } else if let Some((r_idx, _, _, _)) = find_rtt(dc.fb_base_bytes) {
                                 RenderTarget::Rtt(r_idx)
                             } else {
+                                // A dead color target can still update the GS depth buffer
+                                // consumed by later draws on the display target.
+                                if dc.test_1.zte
+                                    && dc.test_1.ztst != 0
+                                    && !dc.zbuf_1.zmsk
+                                    && main_depth.aliases(dc)
+                                {
+                                    break 'classify FilterDest::Main(RenderTarget::MainDepth);
+                                }
                                 break 'classify FilterDest::Skip;
                             };
                             if dc.textured {
@@ -2559,6 +2642,7 @@ impl VulkanGsRenderer {
                         FilterDest::Main(rt) => {
                             self.main_indices_scratch.push(idx_u32);
                             self.main_targets_scratch.push(rt);
+                            depth_only_draws += u32::from(rt == RenderTarget::MainDepth);
                         }
                     }
                 }
@@ -2603,7 +2687,8 @@ impl VulkanGsRenderer {
 
         for (i, &raw_idx) in filtered_indices.iter().enumerate() {
             let dc = &raw_calls[raw_idx as usize];
-            if !dc.textured {
+            if !dc.textured || (draw_targets[i] == RenderTarget::MainDepth && !depth_alpha_test(dc))
+            {
                 continue;
             }
             if let Some((ps, psnap, pbind)) = last_state_tex
@@ -2772,6 +2857,7 @@ impl VulkanGsRenderer {
         }
 
         self.stats.frame_unique_textures = unique_tex_count;
+        self.stats.frame_depth_only_draws = depth_only_draws;
         let result = self.render_draw_calls_internal(
             raw_calls,
             fast_verts,
@@ -2801,6 +2887,7 @@ impl VulkanGsRenderer {
         let gs_w = self.gs_width.max(1);
         let gs_h = self.gs_height.max(1);
         self.resize(gs_w.saturating_mul(scale), gs_h.saturating_mul(scale))?;
+        self.stats.frame_depth_only_draws = 0;
         self.render_draw_calls_internal(draw_calls, &[], None, None, None, &[], out_rgba, t0)
     }
 
@@ -2863,7 +2950,7 @@ impl VulkanGsRenderer {
 
         let target_logical_dims = |rt: RenderTarget, rtt_slots: &[GpuRttSlot]| -> (u32, u32) {
             match rt {
-                RenderTarget::MainFb => (gs_w, gs_h),
+                RenderTarget::MainFb | RenderTarget::MainDepth => (gs_w, gs_h),
                 RenderTarget::Rtt(r_idx) => rtt_slots[r_idx]
                     .gpu
                     .as_ref()
@@ -2893,8 +2980,6 @@ impl VulkanGsRenderer {
 
         let call_len = call_indices.map_or(draw_calls.len(), |ci| ci.len());
         let inv_total = 0.9 / (call_len.max(1) as f32);
-        const INV_128: f32 = 1.0 / 128.0;
-        const INV_255: f32 = 1.0 / 255.0;
         const INV_Z24: f32 = 1.0 / 16_777_215.0;
         const INV_Z32: f32 = 1.0 / (u32::MAX as f32);
 
@@ -2908,9 +2993,9 @@ impl VulkanGsRenderer {
             inv_h2: f32,
             uv_sx: f32,
             uv_sy: f32,
-            inv_rgb_div: f32,
-            tex_mode: f32,
+            tex_mode: u8,
             z_active: bool,
+            depth_only: bool,
             gouraud: bool,
             fog_enable: bool,
         }
@@ -2924,7 +3009,10 @@ impl VulkanGsRenderer {
             let rt = draw_targets
                 .and_then(|t| t.get(idx).copied())
                 .unwrap_or(RenderTarget::MainFb);
-            let tex_binding = if dc.textured {
+            let depth_only = rt == RenderTarget::MainDepth;
+            let rt = if depth_only { RenderTarget::MainFb } else { rt };
+            let textured = dc.textured && (!depth_only || depth_alpha_test(dc));
+            let tex_binding = if textured {
                 call_slots
                     .and_then(|s| s.get(idx).copied())
                     .unwrap_or(TexBinding::Cache(0))
@@ -2939,6 +3027,7 @@ impl VulkanGsRenderer {
                 && dc.state_seq == ft.state_seq
                 && rt == ft.rt
                 && tex_binding == ft.tex
+                && depth_only == ft.depth_only
                 && matches!(
                     dc.prim,
                     PrimKind::Triangle | PrimKind::TriStrip | PrimKind::TriFan
@@ -2973,19 +3062,9 @@ impl VulkanGsRenderer {
                         };
                         vbuf_local.push(GpuVertex {
                             pos_ndc: [v.fx * ft.inv_w2 - 1.0, v.fy * ft.inv_h2 - 1.0, z],
-                            color: [
-                                (c[0] as f32) * ft.inv_rgb_div,
-                                (c[1] as f32) * ft.inv_rgb_div,
-                                (c[2] as f32) * ft.inv_rgb_div,
-                                ((c[3] as f32) * INV_128).clamp(0.0, 1.0),
-                            ],
+                            rgba: c,
                             stq: [v.u * ft.uv_sx * q, v.v * ft.uv_sy * q, q],
-                            fog: if ft.fog_enable {
-                                (v.fog as f32) * INV_255
-                            } else {
-                                1.0
-                            },
-                            tex_enable: ft.tex_mode,
+                            fog_and_tex: GpuVertex::fog_and_tex(v.fog, ft.tex_mode, ft.fog_enable),
                         });
                     }
                     if let Some(cur) = chunks.last_mut()
@@ -2993,7 +3072,7 @@ impl VulkanGsRenderer {
                     {
                         *vertex_count += 3;
                     }
-                    if rt == RenderTarget::MainFb {
+                    if rt == RenderTarget::MainFb && !depth_only {
                         main_fb_dirty_since_snap = true;
                     }
                 }
@@ -3011,7 +3090,12 @@ impl VulkanGsRenderer {
             if dc.test_1.zte && dc.test_1.ztst == 0 {
                 continue;
             }
-            if dc.test_1.ate && dc.test_1.afail == 0 && !dc.gouraud && !dc.textured {
+            let alpha_test = if depth_only {
+                depth_alpha_test(dc)
+            } else {
+                dc.test_1.ate && dc.test_1.afail == 0
+            };
+            if alpha_test && !dc.gouraud && !textured && dc.fast_vert_len == 0 {
                 let sample_v = if dc.prim == PrimKind::Sprite {
                     dc.vertices[1]
                 } else {
@@ -3029,7 +3113,7 @@ impl VulkanGsRenderer {
                 && !dc.test_1.ate;
 
             // Skip color-masked passes unless they perform a hardware Z-clear sprite
-            if rgb_masked && alpha_masked && !is_depth_clear_sprite {
+            if rgb_masked && alpha_masked && !is_depth_clear_sprite && !depth_only {
                 continue;
             }
 
@@ -3056,7 +3140,7 @@ impl VulkanGsRenderer {
                     main_fb_dirty_since_snap = false;
                     last_feedback_sig = None;
                 }
-            } else if rt == RenderTarget::MainFb {
+            } else if rt == RenderTarget::MainFb && !depth_only {
                 main_fb_dirty_since_snap = true;
                 last_feedback_sig = None;
             }
@@ -3115,7 +3199,7 @@ impl VulkanGsRenderer {
                         });
                     }
                 }
-                if rgb_masked && alpha_masked {
+                if depth_only || (rgb_masked && alpha_masked) {
                     continue;
                 }
             }
@@ -3141,16 +3225,10 @@ impl VulkanGsRenderer {
             let to_gpu_vert = |v: Vertex,
                                override_rgba: Option<[u8; 4]>,
                                layer_z: f32,
-                               tex_mode: f32,
+                               tex_mode: u8,
                                fog_enable: bool|
              -> GpuVertex {
                 let c = override_rgba.unwrap_or(v.rgba);
-                let alpha = ((c[3] as f32) / 128.0).clamp(0.0, 1.0);
-                let rgb_div = if tex_mode >= 0.5 && !(2.5..4.5).contains(&tex_mode) {
-                    128.0
-                } else {
-                    255.0
-                };
                 let q = if v.q.is_finite() && v.q.abs() > 1e-7 {
                     v.q
                 } else {
@@ -3158,25 +3236,15 @@ impl VulkanGsRenderer {
                 };
                 GpuVertex {
                     pos_ndc: [(v.fx / w) * 2.0 - 1.0, (v.fy / h) * 2.0 - 1.0, layer_z],
-                    color: [
-                        c[0] as f32 / rgb_div,
-                        c[1] as f32 / rgb_div,
-                        c[2] as f32 / rgb_div,
-                        alpha,
-                    ],
+                    rgba: c,
                     stq: [v.u * uv_sx * q, v.v * uv_sy * q, q],
-                    fog: if fog_enable {
-                        (v.fog as f32) / 255.0
-                    } else {
-                        1.0
-                    },
-                    tex_enable: tex_mode,
+                    fog_and_tex: GpuVertex::fog_and_tex(v.fog, tex_mode, fog_enable),
                 }
             };
 
             let batch_start = vbuf_local.len() as u32;
             let painter_z = 0.99 - (idx as f32) * inv_total;
-            let z_active = dc.test_1.zte && dc.test_1.ztst >= 2;
+            let z_active = depth_only || (dc.test_1.zte && dc.test_1.ztst >= 2);
             let map_z = |vz: u32| -> f32 {
                 if z_active {
                     let norm = if vz <= 0x00FF_FFFF {
@@ -3189,17 +3257,17 @@ impl VulkanGsRenderer {
                     painter_z
                 }
             };
-            let tex_mode = if !dc.textured {
-                0.0
+            let tex_mode = if !textured {
+                0
             } else {
                 match (dc.tex0.tfx, dc.tex0.tcc) {
-                    (0, true) => 1.0,
-                    (0, false) => 2.0,
-                    (1, true) => 3.0,
-                    (1, false) => 4.0,
-                    (2, true) => 5.0,
-                    (_, false) => 6.0,
-                    (_, true) => 7.0,
+                    (0, true) => 1,
+                    (0, false) => 2,
+                    (1, true) => 3,
+                    (1, false) => 4,
+                    (2, true) => 5,
+                    (_, false) => 6,
+                    (_, true) => 7,
                 }
             };
 
@@ -3210,7 +3278,7 @@ impl VulkanGsRenderer {
             } else {
                 0 // DepthRW
             };
-            let (atst_op, alpha_ref): (u32, f32) = if dc.test_1.ate && dc.test_1.afail == 0 {
+            let (atst_op, alpha_ref): (u32, f32) = if alpha_test {
                 match dc.test_1.atst {
                     0 => (1, 0.0),
                     1 => (0, 0.0),
@@ -3226,12 +3294,12 @@ impl VulkanGsRenderer {
             } else {
                 (0, 0.0)
             };
-            let wms_flag = if dc.textured {
+            let wms_flag = if textured {
                 (dc.clamp_1.wms & 3) as u32
             } else {
                 0
             };
-            let wmt_flag = if dc.textured {
+            let wmt_flag = if textured {
                 (dc.clamp_1.wmt & 3) as u32
             } else {
                 0
@@ -3266,7 +3334,9 @@ impl VulkanGsRenderer {
                 1.0
             };
             let fix_alpha_bits = fix_alpha_val.to_bits();
-            let blend_mode = if rgb_masked {
+            let blend_mode = if depth_only {
+                0
+            } else if rgb_masked {
                 11
             } else if dc.alpha_blend {
                 let a = dc.alpha_1.a;
@@ -3332,7 +3402,11 @@ impl VulkanGsRenderer {
             } else {
                 0
             };
-            let pipe_idx = depth_mode * BLEND_VARIANTS + blend_mode;
+            let pipe_idx = if depth_only {
+                DEPTH_ONLY_PIPELINE + (dc.test_1.ztst - 1) as usize
+            } else {
+                depth_mode * BLEND_VARIANTS + blend_mode
+            };
 
             match dc.prim {
                 PrimKind::Sprite => {
@@ -3396,11 +3470,7 @@ impl VulkanGsRenderer {
                         let fvs = &fast_verts[start..end];
                         let inv_w2 = 2.0 / w;
                         let inv_h2 = 2.0 / h;
-                        let inv_rgb_div = if tex_mode >= 0.5 && !(2.5..4.5).contains(&tex_mode) {
-                            INV_128
-                        } else {
-                            INV_255
-                        };
+
                         let emit_fv =
                             |fv: FastVert, color_override: Option<[u8; 4]>| -> GpuVertex {
                                 let c = color_override.unwrap_or(fv.rgba);
@@ -3421,19 +3491,13 @@ impl VulkanGsRenderer {
                                 };
                                 GpuVertex {
                                     pos_ndc: [fv.fx * inv_w2 - 1.0, fv.fy * inv_h2 - 1.0, z],
-                                    color: [
-                                        (c[0] as f32) * inv_rgb_div,
-                                        (c[1] as f32) * inv_rgb_div,
-                                        (c[2] as f32) * inv_rgb_div,
-                                        ((c[3] as f32) * INV_128).clamp(0.0, 1.0),
-                                    ],
+                                    rgba: c,
                                     stq: [st0, st1, stq2],
-                                    fog: if dc.fog_enable {
-                                        (fv.fog as f32) * INV_255
-                                    } else {
-                                        1.0
-                                    },
-                                    tex_enable: tex_mode,
+                                    fog_and_tex: GpuVertex::fog_and_tex(
+                                        fv.fog,
+                                        tex_mode,
+                                        dc.fog_enable,
+                                    ),
                                 }
                             };
                         match dc.prim {
@@ -3577,9 +3641,9 @@ impl VulkanGsRenderer {
                 && let Some(cur) = chunks.last_mut()
             {
                 let sc = to_scissor_rect(dc.scissor, rt, tw, th);
-                let linear = dc.textured && dc.tex1.mmag_linear;
-                let repeat_u = dc.textured && dc.clamp_1.wms == 0;
-                let repeat_v = dc.textured && dc.clamp_1.wmt == 0;
+                let linear = textured && dc.tex1.mmag_linear;
+                let repeat_u = textured && dc.clamp_1.wms == 0;
+                let repeat_v = textured && dc.clamp_1.wmt == 0;
                 let sampler_idx =
                     (linear as usize) | ((repeat_u as usize) << 1) | ((repeat_v as usize) << 2);
                 let merged = if let Some(BatchOp::Draw {
@@ -3620,13 +3684,8 @@ impl VulkanGsRenderer {
                     dc.prim,
                     PrimKind::Triangle | PrimKind::TriStrip | PrimKind::TriFan
                 ) && tex_binding != TexBinding::Feedback
-                    && !(dc.test_1.ate && dc.test_1.afail == 0 && !dc.gouraud && !dc.textured)
+                    && !(alpha_test && !dc.gouraud && !textured)
                 {
-                    let inv_rgb_div = if tex_mode >= 0.5 && !(2.5..4.5).contains(&tex_mode) {
-                        INV_128
-                    } else {
-                        INV_255
-                    };
                     fast_tri = Some(FastTriState {
                         state_seq: dc.state_seq,
                         rt,
@@ -3635,9 +3694,9 @@ impl VulkanGsRenderer {
                         inv_h2: 2.0 / h,
                         uv_sx,
                         uv_sy,
-                        inv_rgb_div,
                         tex_mode,
                         z_active,
+                        depth_only,
                         gouraud: dc.gouraud,
                         fog_enable: dc.fog_enable,
                     });
@@ -3655,10 +3714,9 @@ impl VulkanGsRenderer {
             let alpha_start = vbuf_local.len() as u32;
             let make_v = |x: f32, y: f32| GpuVertex {
                 pos_ndc: [x, y, 0.0],
-                color: [0.0, 0.0, 0.0, 1.0],
+                rgba: [0, 0, 0, 128],
                 stq: [0.0, 0.0, 1.0],
-                fog: 1.0,
-                tex_enable: 0.0,
+                fog_and_tex: [255, 0, 0, 0],
             };
             vbuf_local.push(make_v(-1.0, -1.0));
             vbuf_local.push(make_v(3.0, -1.0));
@@ -3896,7 +3954,7 @@ impl VulkanGsRenderer {
 
             // 3. Prepare render target layout & select CLEAR vs LOAD render pass
             let (rp, fb, extent) = match chunk.target {
-                RenderTarget::MainFb => {
+                RenderTarget::MainFb | RenderTarget::MainDepth => {
                     let rp = if main_fb_started {
                         self.render_pass_load
                     } else {
@@ -4365,10 +4423,7 @@ impl VulkanGsRenderer {
 
         if let Some(out) = out_rgba {
             let copy_len = out_bytes.min(self.staging_size);
-            out.resize(copy_len, 0);
-            unsafe {
-                ptr::copy_nonoverlapping(self.staging_mapped, out.as_mut_ptr(), copy_len);
-            }
+            self.copy_completed_readback(out, copy_len);
         }
 
         let tris = (scene_vert_count / 3) as u32;
@@ -4497,15 +4552,21 @@ impl VulkanGsRenderer {
         }
 
         if let Some(out) = readback_rgba {
-            out.resize(copy_len, 0);
-            unsafe {
-                ptr::copy_nonoverlapping(self.staging_mapped, out.as_mut_ptr(), copy_len);
-            }
+            self.copy_completed_readback(out, copy_len);
         }
 
         self.stats.frames_submitted += 1;
         self.stats.last_submit_us = t0.elapsed().as_micros() as u64;
         Ok(())
+    }
+
+    fn copy_completed_readback(&self, out: &mut Vec<u8>, len: usize) {
+        debug_assert!(len <= self.staging_size);
+        // The caller has waited for the transfer fence. The coherent mapping is
+        // valid for the staging allocation and is not written during this copy.
+        let pixels = unsafe { std::slice::from_raw_parts(self.staging_mapped, len) };
+        out.clear();
+        out.extend_from_slice(pixels);
     }
 }
 

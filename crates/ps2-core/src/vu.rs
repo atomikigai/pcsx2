@@ -1415,49 +1415,44 @@ impl VuUnit {
     fn execute_xgkick(&mut self, start_qw: u16, gs: &mut GsState) {
         let t0 = self.prof_enabled.then(std::time::Instant::now);
         self.xgkick_count += 1;
+        gs.with_gif_path1(|gs| self.transfer_xgkick(start_qw, gs));
+        if let Some(t) = t0 {
+            self.prof_xgkick_ns = self
+                .prof_xgkick_ns
+                .wrapping_add(t.elapsed().as_nanos() as u64);
+        }
+    }
+
+    fn transfer_xgkick(&self, start_qw: u16, gs: &mut GsState) {
         let mut cursor = start_qw;
         let dmem_qwords = self.data_mem.len() / 16;
         let max_qwords = dmem_qwords.min(1024);
         let mut emitted = 0usize;
 
         while emitted < max_qwords {
-            let tag_qw = self.read_data_qword(cursor);
-            let tag = GifTag::decode(tag_qw);
+            let tag = GifTag::decode(self.read_data_qword(cursor));
             let data_qwords = match tag.format {
                 GifFormat::Packed => (tag.nloop as usize) * (tag.nreg as usize),
                 GifFormat::RegList => ((tag.nloop as usize) * (tag.nreg as usize)).div_ceil(2),
                 GifFormat::Image | GifFormat::Disable => tag.nloop as usize,
             };
             let take_data = data_qwords.min(max_qwords.saturating_sub(emitted + 1));
-            let pkt_qwords = 1 + take_data;
-            let start_idx = (cursor as usize) & (dmem_qwords - 1);
-            if start_idx + pkt_qwords <= dmem_qwords {
-                // Contiguous VU1 Data RAM fast path -> batch PACKED/A+D/IMAGE GS ingestion
-                let b0 = start_idx * 16;
-                let b1 = b0 + pkt_qwords * 16;
-                gs.push_gif_qwords_slice(&self.data_mem[b0..b1]);
-                cursor = cursor.wrapping_add(pkt_qwords as u16);
-                emitted += pkt_qwords;
-            } else {
-                gs.push_gif_qword(tag_qw);
-                cursor = cursor.wrapping_add(1);
-                emitted += 1;
-                for _ in 0..take_data {
-                    let qw = self.read_data_qword(cursor);
-                    gs.push_gif_qword(qw);
-                    cursor = cursor.wrapping_add(1);
-                    emitted += 1;
+            gs.push_gif_tag(tag);
+            if take_data != 0 {
+                let start = (usize::from(cursor) + 1) & (dmem_qwords - 1);
+                let tail = take_data.min(dmem_qwords - start);
+                gs.push_gif_qwords_slice(&self.data_mem[start * 16..(start + tail) * 16]);
+                if tail < take_data {
+                    gs.push_gif_qwords_slice(&self.data_mem[..(take_data - tail) * 16]);
                 }
             }
+            let pkt_qwords = 1 + take_data;
+            cursor = cursor.wrapping_add(pkt_qwords as u16);
+            emitted += pkt_qwords;
 
             if tag.eop {
                 break;
             }
-        }
-        if let Some(t) = t0 {
-            self.prof_xgkick_ns = self
-                .prof_xgkick_ns
-                .wrapping_add(t.elapsed().as_nanos() as u64);
         }
     }
 

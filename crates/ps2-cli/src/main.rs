@@ -118,7 +118,7 @@ enum Command {
         /// Optional EE cycle at which to press DualShock 2 Cross (✕) for 50M cycles (for automated menu testing).
         #[arg(long)]
         press_cross_at: Option<u64>,
-        /// Optional timed DualShock 2 button sequence (`CYCLE:BTN,...` where BTN is cross/circle/start/up/down/left/right).
+        /// Timed DualShock 2 input (`CYCLE:INPUT[:HOLD_CYCLES],...`). Supports buttons and `lx-left`, `lx-right`, `ry-up`, `ry-down`.
         #[arg(long)]
         press_seq: Option<String>,
         /// Optional path to load a PS2S state snapshot before running the probe.
@@ -172,8 +172,10 @@ enum Command {
     },
 }
 
-fn load_machine_and_report(file: Option<&PathBuf>) -> Result<(Ps2Machine, AnalysisReport), String> {
-    let mut machine = Ps2Machine::new();
+fn load_machine_and_report(
+    file: Option<&PathBuf>,
+) -> Result<(Box<Ps2Machine>, AnalysisReport), String> {
+    let mut machine = Box::new(Ps2Machine::new());
     match file {
         None => {
             machine
@@ -228,7 +230,51 @@ fn write_ppm(path: &PathBuf, width: u32, height: u32, rgba: &[u8]) -> std::io::R
     std::fs::write(path, out)
 }
 
-#[allow(clippy::large_unopt_stack_frames)]
+enum ProbeInput {
+    Button(u16),
+    LeftX(u8),
+    RightY(u8),
+}
+
+fn apply_probe_input(
+    machine: &mut Ps2Machine,
+    events: &[(u64, u64, ProbeInput)],
+    elapsed_cycles: u64,
+) {
+    let mut controlled = 0;
+    let mut pressed = 0;
+    let mut lx = None;
+    let mut ry = None;
+    for &(at, hold, ref input) in events {
+        let active = elapsed_cycles >= at && elapsed_cycles - at < hold;
+        match *input {
+            ProbeInput::Button(mask) => {
+                controlled |= mask;
+                if active {
+                    pressed |= mask;
+                }
+            }
+            ProbeInput::LeftX(value) if active => lx = Some(value),
+            ProbeInput::RightY(value) if active => ry = Some(value),
+            ProbeInput::LeftX(_) => {
+                lx.get_or_insert(0x80);
+            }
+            ProbeInput::RightY(_) => {
+                ry.get_or_insert(0x80);
+            }
+        }
+    }
+    let pad = &mut machine.sio2.pad0;
+    pad.set_button(controlled & !pressed, false);
+    pad.set_button(pressed, true);
+    if let Some(value) = lx {
+        pad.lx = value;
+    }
+    if let Some(value) = ry {
+        pad.ry = value;
+    }
+}
+
 fn run_cli(cli: Cli) -> Result<(), String> {
     match cli.cmd {
         Command::Inspect { file } => {
@@ -626,16 +672,20 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     state_path.display()
                 );
             }
-            let mut seq_events: Vec<(u64, u64, u16)> = Vec::new();
+            let mut seq_events = Vec::new();
             if let Some(at) = press_cross_at {
-                seq_events.push((at, 40_000_000, ps2_core::sio2::button::CROSS));
+                seq_events.push((
+                    at,
+                    40_000_000,
+                    ProbeInput::Button(ps2_core::sio2::button::CROSS),
+                ));
             }
             if let Some(spec) = &press_seq {
                 for item in spec.split(',').filter(|s| !s.trim().is_empty()) {
                     let parts: Vec<&str> = item.split(':').collect();
                     if parts.len() < 2 || parts.len() > 3 {
                         return Err(format!(
-                            "invalid --press-seq item '{item}', expected CYCLE:BTN[:HOLD_CYCLES]"
+                            "invalid --press-seq item '{item}', expected CYCLE:INPUT[:HOLD_CYCLES]"
                         ));
                     }
                     let cyc: u64 = parts[0]
@@ -650,7 +700,19 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     } else {
                         40_000_000
                     };
-                    let mask = match parts[1].trim().to_ascii_lowercase().as_str() {
+                    let name = parts[1].trim().to_ascii_lowercase();
+                    let axis = match name.as_str() {
+                        "lx-left" => Some(ProbeInput::LeftX(0)),
+                        "lx-right" => Some(ProbeInput::LeftX(255)),
+                        "ry-up" => Some(ProbeInput::RightY(0)),
+                        "ry-down" => Some(ProbeInput::RightY(255)),
+                        _ => None,
+                    };
+                    if let Some(input) = axis {
+                        seq_events.push((cyc, hold, input));
+                        continue;
+                    }
+                    let mask = match name.as_str() {
                         "cross" | "x" => ps2_core::sio2::button::CROSS,
                         "circle" | "o" => ps2_core::sio2::button::CIRCLE,
                         "square" => ps2_core::sio2::button::SQUARE,
@@ -667,7 +729,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                         "r2" => ps2_core::sio2::button::R2,
                         other => return Err(format!("unknown button '{other}' in --press-seq")),
                     };
-                    seq_events.push((cyc, hold, mask));
+                    seq_events.push((cyc, hold, ProbeInput::Button(mask)));
                 }
             }
             if dump_vulkan_ppm.is_some() && dump_ppm.is_none() {
@@ -679,9 +741,20 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 machine.gs.prof_enabled = true;
             }
             let t0 = Instant::now();
+            let probe_start_cycle = machine.scheduler.cycle();
+            let apply_input = |machine: &mut Ps2Machine| {
+                if !seq_events.is_empty() {
+                    let elapsed_cycles = machine.scheduler.cycle() - probe_start_cycle;
+                    apply_probe_input(machine, &seq_events, elapsed_cycles);
+                }
+            };
             #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
             let (jit_report, prof_iop_ns, prof_sync_ns) = if interp {
-                machine.run_cycles(cycles);
+                while machine.scheduler.cycle() - probe_start_cycle < cycles && !machine.ee.halted {
+                    apply_input(&mut machine);
+                    let remaining = cycles - (machine.scheduler.cycle() - probe_start_cycle);
+                    machine.run_cycles(remaining.min(65_536));
+                }
                 (None, 0u64, 0u64)
             } else {
                 let mut jit = NativeJit::new(16 * 1024 * 1024)?;
@@ -691,20 +764,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 jit.prof_enabled = profile;
                 let mut ran = 0u64;
                 while ran < cycles && !machine.ee.halted {
-                    if !seq_events.is_empty() {
-                        let mut active_mask = 0u16;
-                        for &(at, hold, mask) in &seq_events {
-                            if ran >= at && ran < at.saturating_add(hold) {
-                                active_mask |= mask;
-                            }
-                        }
-                        for &(_, _, mask) in &seq_events {
-                            machine
-                                .sio2
-                                .pad0
-                                .set_button(mask, (active_mask & mask) != 0);
-                        }
-                    }
+                    apply_input(&mut machine);
                     let step = jit.execute_budget(&mut machine, 65_536) as u64;
                     if step == 0 {
                         break;
@@ -715,7 +775,11 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             };
             #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
             let (jit_report, prof_iop_ns, prof_sync_ns): (Option<()>, u64, u64) = {
-                machine.run_cycles(cycles);
+                while machine.scheduler.cycle() - probe_start_cycle < cycles && !machine.ee.halted {
+                    apply_input(&mut machine);
+                    let remaining = cycles - (machine.scheduler.cycle() - probe_start_cycle);
+                    machine.run_cycles(remaining.min(65_536));
+                }
                 (None, 0, 0)
             };
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1680,20 +1744,23 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     if let Ok(vu1_jit) = ps2_jit::Vu1NativeJit::new(4 * 1024 * 1024) {
                         machine.vu1.set_jit_executor(Some(Box::new(vu1_jit)));
                     }
-                    Some(ps2_jit::NativeJit::new(32 * 1024 * 1024)?)
+                    let mut jit = NativeJit::new(32 * 1024 * 1024)?;
+                    jit.prof_enabled = profile;
+                    Some(jit)
                 } else {
                     machine.vu1.set_jit_executor(None);
                     None
                 };
-                let frame_cyc_budget = machine.video_standard().frame_cycles() + 300_000;
                 // Warmup 8 frames so JIT caches & Vulkan textures reach true steady state
                 for _ in 0..8 {
                     let f0 = machine.gs.stats.frames_presented;
+                    let frame_cyc_budget = machine.video_standard().frame_cycles() + 300_000;
                     let mut ran = 0u64;
                     while ran < frame_cyc_budget
                         && !machine.ee.halted
                         && machine.gs.stats.frames_presented == f0
                     {
+                        apply_input(&mut machine);
                         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
                         let c = if let Some(jit) = bench_jit.as_mut() {
                             jit.execute_budget(&mut machine, 65_536) as u64
@@ -1702,12 +1769,21 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                             65_536u64
                         };
                         #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
-                        let c = machine.step_slice(200_000) as u64;
+                        let c = {
+                            machine.run_cycles(65_536);
+                            65_536u64
+                        };
                         ran = ran.saturating_add(c.max(1));
+                    }
+                    if machine.gs.stats.frames_presented == f0 {
+                        return Err("No guest VBlank during benchmark warmup".to_string());
                     }
                     let _ = vk.render_scene(&machine.gs, None)?;
                     vk.sync_resident_hashes(&mut machine.gs);
                     machine.gs.mark_frame_presented();
+                }
+                if dump_wav.is_some() {
+                    machine.spu2.drain_audio_stream(&mut frame_pcm);
                 }
 
                 // True 2-Core Multi-Threaded GS (MTGS) Pipeline:
@@ -1794,11 +1870,13 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 for fi in 0..bench_frames {
                     let t_f = Instant::now();
                     let f0 = machine.gs.stats.frames_presented;
+                    let frame_cyc_budget = machine.video_standard().frame_cycles() + 300_000;
                     let mut ran = 0u64;
                     while ran < frame_cyc_budget
                         && !machine.ee.halted
                         && machine.gs.stats.frames_presented == f0
                     {
+                        apply_input(&mut machine);
                         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
                         let c = if let Some(jit) = bench_jit.as_mut() {
                             jit.execute_budget(&mut machine, 65_536) as u64
@@ -1807,8 +1885,14 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                             65_536u64
                         };
                         #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
-                        let c = machine.step_slice(200_000) as u64;
+                        let c = {
+                            machine.run_cycles(65_536);
+                            65_536u64
+                        };
                         ran = ran.saturating_add(c.max(1));
+                    }
+                    if machine.gs.stats.frames_presented == f0 {
+                        return Err(format!("No guest VBlank during benchmark frame {}", fi + 1));
                     }
                     let cpu_ms = t_f.elapsed().as_secs_f64() * 1000.0;
                     if dump_wav.is_some() {
@@ -2233,7 +2317,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     }
                 }
                 println!(
-                    "Saved {}x{} (internal {}x{}, scale={}x, fsr={}) Vulkan GPU framebuffer to {} ({tris} tris · presentable={} · fb_blits={} · unique_tex={} · cached_tex={} · uploads={} · submit={} us · fb_targets={:X?} · prims={:?} · fbmsk_skip={})",
+                    "Saved {}x{} (internal {}x{}, scale={}x, fsr={}) Vulkan GPU framebuffer to {} ({tris} tris · presentable={} · fb_blits={} · unique_tex={} · cached_tex={} · uploads={} · submit={} us · fb_targets={:X?} · prims={:?} · fbmsk_skip={} · depth_only={})",
                     vk.output_width(),
                     vk.output_height(),
                     vk.stats.width,
@@ -2250,6 +2334,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     fb_counts,
                     prim_counts,
                     masked_cnt,
+                    vk.stats.frame_depth_only_draws,
                 );
             }
         }

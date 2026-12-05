@@ -1,0 +1,70 @@
+schema_version: 2
+# Use a state from a running SLUS-21267 race for PS2_NFSMW_RACE_STATE.
+id: nfsmw-studio-pacing
+adapter: desktop
+timeout_ms: 40000
+covers:
+  - "crates/ps2-ui/src/main.rs"
+  - "crates/ps2-ui/src/emu_thread.rs"
+display:
+  backend: wayland_only
+  width: 1920
+  height: 1080
+launch:
+  command:
+    - "${repo}/target/release/ps2-studio"
+    - --bios
+    - "${env:PS2_BIOS_PAL}"
+    - --iso
+    - "${env:PS2_NFSMW_ISO}"
+    - --load-state
+    - "${env:PS2_NFSMW_RACE_STATE}"
+    - --console
+    - --gpu
+    - igpu
+    - --output-res
+    - "1920x1080"
+    - --fsr
+    - --target-fps
+    - "60"
+  env:
+    PS2_STUDIO_PERF_LOG: "1"
+    VK_ICD_FILENAMES: "/usr/share/vulkan/icd.d/intel_icd.json"
+steps:
+  - wait_for:
+      run:
+        - python3
+        - -c
+        - |
+          import re
+          import sys
+          from pathlib import Path
+
+          log = Path(sys.argv[1]).read_text()
+          samples = re.findall(r"\[ps2-display\] field=(\d+) images=(\d+) elapsed_ms=([\d.]+)", log)
+          assert len(samples) >= 4, "waiting for three steady display intervals"
+          for before, after in zip(samples[-4:], samples[-3:]):
+              fields = int(after[0]) - int(before[0])
+              images = int(after[1])
+              assert fields > 0 and images >= 0.92 * fields, (fields, images)
+          assert "dev=Intel" in log and re.search(r"vk_frames=[1-9]\d*", log), log[-1000:]
+          print("Studio consumed the race frames at the guest cadence")
+        - "${work}/app.log"
+      expect_contains: "Studio consumed the race frames"
+      timeout_ms: 27000
+  - screenshot race
+  - run:
+      run:
+        - python3
+        - -c
+        - |
+          import sys
+          from PIL import Image, ImageStat
+
+          with Image.open(sys.argv[1]) as image:
+              w, h = image.size
+              course = image.convert("L").crop((w // 3, h // 3, 2 * w // 3, 3 * h // 4))
+              assert ImageStat.Stat(course).stddev[0] > 20, "race output missing"
+          print("Race visible in Studio")
+        - "${work}/race.png"
+      expect_contains: "Race visible in Studio"

@@ -128,14 +128,25 @@ impl X86Emitter {
         self.emit(((mode & 3) << 6) | ((reg & 7) << 3) | (rm & 7));
     }
 
-    /// Emits `[base + disp32]` ModR/M (+ SIB when `base.lo() == 4`, i.e. RSP/R12).
-    fn emit_mem_disp32(&mut self, reg_field: u8, base: Reg64, disp: i32) {
-        self.modrm(2, reg_field, base.lo());
-        if base.lo() == 4 {
-            // SIB: scale=0, index=4 (none), base=4 (rsp/r12)
-            self.emit(0x24);
+    /// Emits a base-relative ModR/M operand with the shortest valid displacement.
+    fn emit_mem_disp(&mut self, reg_field: u8, base: Reg64, disp: i32) {
+        let base_lo = base.lo();
+        let mode = if disp == 0 && base_lo != 5 {
+            0
+        } else if i8::try_from(disp).is_ok() {
+            1
+        } else {
+            2
+        };
+        self.modrm(mode, reg_field, base_lo);
+        if base_lo == 4 {
+            self.emit(0x24); // RSP or R12: SIB with no index
         }
-        self.emit_i32(disp);
+        match mode {
+            1 => self.emit(disp as u8),
+            2 => self.emit_i32(disp),
+            _ => {} // RBP and R13 need a displacement even when it is zero.
+        }
     }
 
     /// Emits `[base + index]` ModR/M + SIB (scale=1, no displacement).
@@ -198,43 +209,35 @@ impl X86Emitter {
     pub fn load64(&mut self, dst: Reg64, base: Reg64, disp: i32) {
         self.rex(true, dst.hi(), 0, base.hi());
         self.emit(0x8B);
-        self.emit_mem_disp32(dst.lo(), base, disp);
+        self.emit_mem_disp(dst.lo(), base, disp);
     }
 
     /// `mov [base + disp32], src64`
     pub fn store64(&mut self, base: Reg64, disp: i32, src: Reg64) {
         self.rex(true, src.hi(), 0, base.hi());
         self.emit(0x89);
-        self.emit_mem_disp32(src.lo(), base, disp);
+        self.emit_mem_disp(src.lo(), base, disp);
     }
 
     /// `mov dst32, [base + disp32]` (zero-extends to 64 bits)
     pub fn load32(&mut self, dst: Reg64, base: Reg64, disp: i32) {
         self.rex(false, dst.hi(), 0, base.hi());
         self.emit(0x8B);
-        self.emit_mem_disp32(dst.lo(), base, disp);
+        self.emit_mem_disp(dst.lo(), base, disp);
     }
 
     /// `mov [base + disp32], src32`
     pub fn store32(&mut self, base: Reg64, disp: i32, src: Reg64) {
         self.rex(false, src.hi(), 0, base.hi());
         self.emit(0x89);
-        self.emit_mem_disp32(src.lo(), base, disp);
-    }
-
-    /// `add dword ptr [base + disp32], imm32`
-    pub fn add_mem32_imm(&mut self, base: Reg64, disp: i32, imm: u32) {
-        self.rex(false, 0, 0, base.hi());
-        self.emit(0x81);
-        self.emit_mem_disp32(0, base, disp);
-        self.emit_u32(imm);
+        self.emit_mem_disp(src.lo(), base, disp);
     }
 
     /// `mov dword ptr [base + disp32], imm32`
     pub fn store32_imm(&mut self, base: Reg64, disp: i32, imm: u32) {
         self.rex(false, 0, 0, base.hi());
         self.emit(0xC7);
-        self.emit_mem_disp32(0, base, disp);
+        self.emit_mem_disp(0, base, disp);
         self.emit_u32(imm);
     }
 
@@ -280,12 +283,23 @@ impl X86Emitter {
         self.modrm(3, src.lo(), dst.lo());
     }
 
+    /// ALU group immediates support a sign-extended byte for the common small constants.
+    fn emit_alu_imm32(&mut self, subop: u8, dst: Reg64, imm: u32) {
+        self.rex(false, 0, 0, dst.hi());
+        if let Ok(short) = i8::try_from(imm as i32) {
+            self.emit(0x83);
+            self.modrm(3, subop, dst.lo());
+            self.emit(short as u8);
+        } else {
+            self.emit(0x81);
+            self.modrm(3, subop, dst.lo());
+            self.emit_u32(imm);
+        }
+    }
+
     /// `add dst32, imm32`
     pub fn add_ri32(&mut self, dst: Reg64, imm: i32) {
-        self.rex(false, 0, 0, dst.hi());
-        self.emit(0x81);
-        self.modrm(3, 0, dst.lo());
-        self.emit_i32(imm);
+        self.emit_alu_imm32(0, dst, imm as u32);
     }
 
     /// `add dst64, src64`
@@ -325,18 +339,12 @@ impl X86Emitter {
 
     /// `and dst32, imm32`
     pub fn and_ri32(&mut self, dst: Reg64, imm: u32) {
-        self.rex(false, 0, 0, dst.hi());
-        self.emit(0x81);
-        self.modrm(3, 4, dst.lo());
-        self.emit_u32(imm);
+        self.emit_alu_imm32(4, dst, imm);
     }
 
     /// `cmp dst32, imm32`
     pub fn cmp_ri32(&mut self, dst: Reg64, imm: u32) {
-        self.rex(false, 0, 0, dst.hi());
-        self.emit(0x81);
-        self.modrm(3, 7, dst.lo());
-        self.emit_u32(imm);
+        self.emit_alu_imm32(7, dst, imm);
     }
 
     /// `cmp lhs32, rhs32`
@@ -362,10 +370,7 @@ impl X86Emitter {
 
     /// `sub dst32, imm32`
     pub fn sub_ri32(&mut self, dst: Reg64, imm: u32) {
-        self.rex(false, 0, 0, dst.hi());
-        self.emit(0x81);
-        self.modrm(3, 5, dst.lo());
-        self.emit_u32(imm);
+        self.emit_alu_imm32(5, dst, imm);
     }
 
     /// `jcc rel32` (forward conditional branch)
@@ -499,7 +504,7 @@ impl X86Emitter {
         self.rex(false, (xmm >> 3) & 1, 0, base.hi());
         self.emit(0x0F);
         self.emit(0x6F);
-        self.emit_mem_disp32(xmm & 7, base, disp);
+        self.emit_mem_disp(xmm & 7, base, disp);
     }
 
     /// `movdqu [base + disp32], xmm`
@@ -508,7 +513,7 @@ impl X86Emitter {
         self.rex(false, (xmm >> 3) & 1, 0, base.hi());
         self.emit(0x0F);
         self.emit(0x7F);
-        self.emit_mem_disp32(xmm & 7, base, disp);
+        self.emit_mem_disp(xmm & 7, base, disp);
     }
 
     /// `movdqu xmm, [base + index]` (fastmem 128-bit EE `LQ`!)
@@ -738,6 +743,24 @@ impl X86Emitter {
         self.modrm(3, dst & 7, src & 7);
     }
 
+    /// `packsswb xmm_dst, xmm_src`
+    pub fn packsswb_rr(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F);
+        self.emit(0x63);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// `pmovmskb dst32, xmm`
+    pub fn pmovmskb_r32_xmm(&mut self, dst: Reg64, src: u8) {
+        self.emit(0x66);
+        self.rex(false, dst.hi(), 0, (src >> 3) & 1);
+        self.emit(0x0F);
+        self.emit(0xD7);
+        self.modrm(3, dst.lo(), src & 7);
+    }
+
     /// `packuswb xmm_dst, xmm_src`
     pub fn packuswb_rr(&mut self, dst: u8, src: u8) {
         self.emit(0x66);
@@ -756,7 +779,7 @@ impl X86Emitter {
         self.rex(false, (xmm >> 3) & 1, 0, base.hi());
         self.emit(0x0F);
         self.emit(0x10);
-        self.emit_mem_disp32(xmm & 7, base, disp);
+        self.emit_mem_disp(xmm & 7, base, disp);
     }
 
     /// `movups [base + disp32], xmm`
@@ -764,7 +787,7 @@ impl X86Emitter {
         self.rex(false, (xmm >> 3) & 1, 0, base.hi());
         self.emit(0x0F);
         self.emit(0x11);
-        self.emit_mem_disp32(xmm & 7, base, disp);
+        self.emit_mem_disp(xmm & 7, base, disp);
     }
 
     /// `movups xmm, [base + index]`
@@ -830,7 +853,7 @@ impl X86Emitter {
         self.rex(false, dst.hi(), 0, base.hi());
         self.emit(0x0F);
         self.emit(0xB7);
-        self.emit_mem_disp32(dst.lo(), base, disp);
+        self.emit_mem_disp(dst.lo(), base, disp);
     }
 
     /// `mov word ptr [base + disp32], src16` (stores 16-bit VU VI register)
@@ -838,7 +861,7 @@ impl X86Emitter {
         self.emit(0x66);
         self.rex(false, src.hi(), 0, base.hi());
         self.emit(0x89);
-        self.emit_mem_disp32(src.lo(), base, disp);
+        self.emit_mem_disp(src.lo(), base, disp);
     }
 
     // === M7: Integer comparison & EE COP1 scalar SSE FP32 instructions ===
@@ -860,17 +883,14 @@ impl X86Emitter {
 
     /// `xor dst32, imm32`
     pub fn xor_ri32(&mut self, dst: Reg64, imm: u32) {
-        self.rex(false, 0, 0, dst.hi());
-        self.emit(0x81);
-        self.modrm(3, 6, dst.lo());
-        self.emit_u32(imm);
+        self.emit_alu_imm32(6, dst, imm);
     }
 
     /// `movsxd dst64, dword ptr [base + disp32]`
     pub fn load32_sx(&mut self, dst: Reg64, base: Reg64, disp: i32) {
         self.rex(true, dst.hi(), 0, base.hi());
         self.emit(0x63);
-        self.emit_mem_disp32(dst.lo(), base, disp);
+        self.emit_mem_disp(dst.lo(), base, disp);
     }
 
     /// `mov dst32, dword ptr [base + index]` (fastmem 32-bit zero-extended load)
@@ -895,7 +915,7 @@ impl X86Emitter {
         self.rex(false, (xmm >> 3) & 1, 0, base.hi());
         self.emit(0x0F);
         self.emit(0x10);
-        self.emit_mem_disp32(xmm & 7, base, disp);
+        self.emit_mem_disp(xmm & 7, base, disp);
     }
 
     /// `movss dword ptr [base + disp32], xmm`
@@ -904,7 +924,7 @@ impl X86Emitter {
         self.rex(false, (xmm >> 3) & 1, 0, base.hi());
         self.emit(0x0F);
         self.emit(0x11);
-        self.emit_mem_disp32(xmm & 7, base, disp);
+        self.emit_mem_disp(xmm & 7, base, disp);
     }
 
     /// `addss xmm_dst, xmm_src`
@@ -1235,7 +1255,7 @@ impl X86Emitter {
         self.rex(false, (xmm >> 3) & 1, 0, base.hi());
         self.emit(0x0F);
         self.emit(0x13);
-        self.emit_mem_disp32(xmm & 7, base, disp);
+        self.emit_mem_disp(xmm & 7, base, disp);
     }
 
     /// `movhps [base + disp32], xmm` (stores high 2 FP32 lanes `.zw`)
@@ -1243,7 +1263,7 @@ impl X86Emitter {
         self.rex(false, (xmm >> 3) & 1, 0, base.hi());
         self.emit(0x0F);
         self.emit(0x17);
-        self.emit_mem_disp32(xmm & 7, base, disp);
+        self.emit_mem_disp(xmm & 7, base, disp);
     }
 
     /// `movhlps xmm_dst, xmm_src` (moves lanes 2,3 of `src` into lanes 0,1 of `dst`)
@@ -1304,12 +1324,23 @@ impl X86Emitter {
         self.modrm(3, xmm & 7, dst.lo());
     }
 
+    /// `pextrd dst32, xmm, lane` (SSE4.1 integer lane extraction).
+    pub fn pextrd_r32_xmm(&mut self, dst: Reg64, xmm: u8, lane: u8) {
+        self.emit(0x66);
+        self.rex(false, (xmm >> 3) & 1, 0, dst.hi());
+        self.emit(0x0F);
+        self.emit(0x3A);
+        self.emit(0x16);
+        self.modrm(3, xmm & 7, dst.lo());
+        self.emit(lane);
+    }
+
     /// `movsx dst32, word ptr [base + disp32]` (loads sign-extended 16-bit VU VI register)
     pub fn load16_sx(&mut self, dst: Reg64, base: Reg64, disp: i32) {
         self.rex(false, dst.hi(), 0, base.hi());
         self.emit(0x0F);
         self.emit(0xBF);
-        self.emit_mem_disp32(dst.lo(), base, disp);
+        self.emit_mem_disp(dst.lo(), base, disp);
     }
 
     /// `xorps xmm_dst, xmm_src`
@@ -1329,10 +1360,7 @@ impl X86Emitter {
 
     /// `or dst32, imm32`
     pub fn or_ri32(&mut self, dst: Reg64, imm: u32) {
-        self.rex(false, 0, 0, dst.hi());
-        self.emit(0x81);
-        self.modrm(3, 1, dst.lo());
-        self.emit_u32(imm);
+        self.emit_alu_imm32(1, dst, imm);
     }
 
     /// `mov byte ptr [base + disp32], src8`
@@ -1342,7 +1370,7 @@ impl X86Emitter {
             self.emit(0x40 | (src.hi() << 2) | base.hi());
         }
         self.emit(0x88);
-        self.emit_mem_disp32(src.lo(), base, disp);
+        self.emit_mem_disp(src.lo(), base, disp);
     }
 
     /// `cmpltps xmm_dst, xmm_src` (4×FP32 `<` compare producing all-1s/0s lane masks)

@@ -6,7 +6,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -94,8 +95,8 @@ pub enum EngineMode {
 pub enum PacingMode {
     /// Lock to PS2 hardware standard (59.94 Hz NTSC / 50.00 Hz PAL).
     HardwareNative,
-    /// Force smooth 60.00 Hz (PAL60 / 60 FPS target).
-    Fixed60Hz,
+    /// Cap display updates at 60 Hz while emulating the active video standard.
+    Display60Hz,
     /// Uncapped (run as fast as hardware allows).
     Uncapped,
 }
@@ -104,15 +105,15 @@ impl PacingMode {
     pub const fn label(self) -> &'static str {
         match self {
             Self::HardwareNative => "Sync: Native",
-            Self::Fixed60Hz => "Sync: 60Hz",
+            Self::Display60Hz => "Sync: Display 60 Hz",
             Self::Uncapped => "Sync: Max",
         }
     }
 
     pub const fn next(self) -> Self {
         match self {
-            Self::HardwareNative => Self::Fixed60Hz,
-            Self::Fixed60Hz => Self::Uncapped,
+            Self::HardwareNative => Self::Display60Hz,
+            Self::Display60Hz => Self::Uncapped,
             Self::Uncapped => Self::HardwareNative,
         }
     }
@@ -123,6 +124,7 @@ pub struct EmuLaunchConfig {
     pub primary: Option<String>,
     pub iso_mount: Option<String>,
     pub load_state: Option<String>,
+    pub save_state: Option<PathBuf>,
     pub fast_boot: bool,
     pub console_mode: bool,
     pub show_perf_hud: bool,
@@ -156,6 +158,7 @@ pub enum EmuCommand {
     ToggleAudio,
     SetDeinterlace(DeinterlaceMode),
     SetButton { mask: u16, pressed: bool },
+    SetLeftStick { x: u8, y: u8 },
     QuickSave,
     QuickLoad,
     ApplyPatch { addr: u32, word: u32 },
@@ -298,8 +301,12 @@ pub struct EmuHandle {
     cmd_tx: Sender<EmuCommand>,
     shared: Arc<Mutex<PublishedState>>,
     notify_rx: smol::channel::Receiver<()>,
+    display_frames: DisplayFrames,
     worker: Option<JoinHandle<()>>,
 }
+
+const DISPLAY_FRAME_CAPACITY: usize = 3;
+type DisplayFrames = Arc<Mutex<VecDeque<Arc<RenderImage>>>>;
 
 impl EmuHandle {
     pub fn spawn(config: EmuLaunchConfig) -> Self {
@@ -307,11 +314,13 @@ impl EmuHandle {
         let (cmd_tx, cmd_rx) = mpsc::channel::<EmuCommand>();
         let (notify_tx, notify_rx) = smol::channel::bounded::<()>(1);
         let (init_tx, init_rx) = mpsc::sync_channel::<Arc<Mutex<PublishedState>>>(1);
+        let display_frames = Arc::new(Mutex::new(VecDeque::with_capacity(DISPLAY_FRAME_CAPACITY)));
+        let worker_frames = Arc::clone(&display_frames);
 
         let worker = thread::Builder::new()
             .name("ps2-emu-60hz".to_string())
             .spawn(move || {
-                let mut core = EmuWorker::new(config, vulkan_info_worker);
+                let mut core = EmuWorker::new(config, vulkan_info_worker, worker_frames);
                 let initial = core.build_published_state();
                 let shared = Arc::new(Mutex::new(initial));
                 let _ = init_tx.send(Arc::clone(&shared));
@@ -327,6 +336,7 @@ impl EmuHandle {
             cmd_tx,
             shared,
             notify_rx,
+            display_frames,
             worker: Some(worker),
         }
     }
@@ -344,6 +354,21 @@ impl EmuHandle {
 
     pub fn notify_receiver(&self) -> smol::channel::Receiver<()> {
         self.notify_rx.clone()
+    }
+
+    pub fn display_frames_pending(&self) -> bool {
+        !self
+            .display_frames
+            .lock()
+            .expect("display frame lock")
+            .is_empty()
+    }
+
+    pub fn next_display_frame(&self) -> Option<Arc<RenderImage>> {
+        self.display_frames
+            .lock()
+            .expect("display frame lock")
+            .pop_front()
     }
 }
 
@@ -364,6 +389,10 @@ struct VkStatsSnapshot {
     native_bgra: bool,
     dmabuf_capable: bool,
     last_submit_us: u64,
+    last_prep_us: u64,
+    last_gpu_us: u64,
+    frames_submitted: u64,
+    frame_depth_only_draws: u32,
     cached_textures: u32,
     frame_unique_textures: u32,
     texture_uploads: u64,
@@ -379,6 +408,10 @@ impl VkStatsSnapshot {
             native_bgra: vk.stats.native_bgra,
             dmabuf_capable: vk.stats.dmabuf_capable,
             last_submit_us: vk.stats.last_submit_us,
+            last_prep_us: vk.stats.last_prep_us,
+            last_gpu_us: vk.stats.last_gpu_us,
+            frames_submitted: vk.stats.frames_submitted,
+            frame_depth_only_draws: vk.stats.frame_depth_only_draws,
             cached_textures: vk.stats.cached_textures,
             frame_unique_textures: vk.stats.frame_unique_textures,
             texture_uploads: vk.stats.texture_uploads,
@@ -638,8 +671,10 @@ struct EmuWorker {
     report_gen: u64,
     live_patches: BTreeMap<u32, u32>,
     quick_save_slot: Option<Vec<u8>>,
+    quick_save_path: Option<PathBuf>,
     prev_gpr: [u128; 32],
     frame_image: Option<Arc<RenderImage>>,
+    display_frames: DisplayFrames,
     inspect_req: InspectRequest,
 
     last_fps_sample: Instant,
@@ -669,7 +704,11 @@ struct EmuWorker {
 }
 
 impl EmuWorker {
-    fn new(config: EmuLaunchConfig, vulkan_info: VulkanBackendInfo) -> Self {
+    fn new(
+        config: EmuLaunchConfig,
+        vulkan_info: VulkanBackendInfo,
+        display_frames: DisplayFrames,
+    ) -> Self {
         let mut machine = Ps2Machine::new();
         let mut status_note = match config.primary {
             Some(path) => Self::load_bytes_into_machine(&mut machine, Path::new(&path)),
@@ -799,8 +838,10 @@ impl EmuWorker {
             report_gen: 1,
             live_patches: BTreeMap::new(),
             quick_save_slot: None,
+            quick_save_path: config.save_state,
             prev_gpr,
             frame_image: None,
+            display_frames,
             inspect_req: InspectRequest {
                 console_mode: config.console_mode,
                 show_perf_hud: config.show_perf_hud,
@@ -896,7 +937,7 @@ impl EmuWorker {
                 self.emu_ms_avg = self.emu_ms_avg * 0.9 + emu_ms * 0.1;
             }
 
-            // Pace presentation according to selected pacing mode (Native 59.94/50 Hz, 60 Hz, or Uncapped).
+            // Keep guest fields and SPU2 samples running at the active video standard.
             let current_video_std = self.machine.video_standard();
             if current_video_std != active_video_std {
                 active_video_std = current_video_std;
@@ -906,13 +947,7 @@ impl EmuWorker {
 
             if self.pacing_mode != PacingMode::Uncapped {
                 paced_frames += 1;
-                let target_ns = match self.pacing_mode {
-                    PacingMode::HardwareNative => {
-                        active_video_std.elapsed_ns_for_frames(paced_frames)
-                    }
-                    PacingMode::Fixed60Hz => (paced_frames * 1_000_000_000) / 60,
-                    PacingMode::Uncapped => 0,
-                };
+                let target_ns = active_video_std.elapsed_ns_for_frames(paced_frames);
                 let next_deadline = pacing_origin + Duration::from_nanos(target_ns);
                 let mut now = Instant::now();
 
@@ -1032,15 +1067,25 @@ impl EmuWorker {
         let max_g = gfxs[n - 1];
         let p50_d = dts[n / 2];
         let p95_d = dts[(n * 95) / 100];
-        let (vk_us, tex_up_total, dev) = self
+        let (vk_us, vk_prep_us, vk_gpu_us, vk_frames, tex_up_total, depth_only_draws, dev) = self
             .vk_stats
             .as_ref()
-            .map(|v| (v.last_submit_us, v.texture_uploads, v.device_name.as_str()))
-            .unwrap_or((0, 0, "SW"));
+            .map(|v| {
+                (
+                    v.last_submit_us,
+                    v.last_prep_us,
+                    v.last_gpu_us,
+                    v.frames_submitted,
+                    v.texture_uploads,
+                    v.frame_depth_only_draws,
+                    v.device_name.as_str(),
+                )
+            })
+            .unwrap_or((0, 0, 0, 0, 0, 0, "SW"));
         let tex_up_delta = tex_up_total.saturating_sub(self.prev_tex_uploads);
         self.prev_tex_uploads = tex_up_total;
         eprintln!(
-            "[ps2-emu-60hz] fps={:.2} frame={} draws={} blits={} cpu(p50={:.2} max={:.2}) gfx(p50={:.2} max={:.2}) tot(p50={:.2} p95={:.2} max={:.2}) dt(p50={:.2} p95={:.2}) vk_us={} tex_up={} dev={}",
+            "[ps2-emu-60hz] fps={:.2} frame={} draws={} blits={} cpu(p50={:.2} max={:.2}) gfx(p50={:.2} max={:.2}) tot(p50={:.2} p95={:.2} max={:.2}) dt(p50={:.2} p95={:.2}) gs_capture={} vk_frames={} vk_us={} vk_prep_us={} vk_gpu_us={} tex_up={} depth_only={} audio_drop={} dev={}",
             self.measured_fps,
             self.machine.gs.stats.frames_presented,
             self.machine.gs.presentable_draw_calls().len(),
@@ -1054,10 +1099,25 @@ impl EmuWorker {
             max_e,
             p50_d,
             p95_d,
+            self.machine.gs.frame_capture_gen(),
+            vk_frames,
             vk_us,
+            vk_prep_us,
+            vk_gpu_us,
             tex_up_delta,
+            depth_only_draws,
+            self.audio_out.frames_dropped,
             dev,
         );
+
+        emus.clear();
+        cpus.clear();
+        gfxs.clear();
+        dts.clear();
+        self.perf_window_emu_ms = emus;
+        self.perf_window_cpu_ms = cpus;
+        self.perf_window_gfx_ms = gfxs;
+        self.perf_window_dt_ms = dts;
     }
 
     fn publish(&self, shared: &Arc<Mutex<PublishedState>>, notify_tx: &smol::channel::Sender<()>) {
@@ -1071,7 +1131,15 @@ impl EmuWorker {
 
     fn handle_command(&mut self, cmd: EmuCommand) {
         match cmd {
-            EmuCommand::SetRunning(run) => self.running = run,
+            EmuCommand::SetRunning(run) => {
+                self.running = run;
+                if !run {
+                    self.display_frames
+                        .lock()
+                        .expect("display frame lock")
+                        .clear();
+                }
+            }
             EmuCommand::StepInsns(count) => {
                 self.running = false;
                 self.prev_gpr = self.machine.ee.gpr;
@@ -1145,6 +1213,10 @@ impl EmuWorker {
             }
             EmuCommand::CyclePacing => {
                 self.pacing_mode = self.pacing_mode.next();
+                self.display_frames
+                    .lock()
+                    .expect("display frame lock")
+                    .clear();
                 self.status_note = format!("Frame Pacing: {}", self.pacing_mode.label());
             }
             EmuCommand::CycleResolutionScale => {
@@ -1218,14 +1290,39 @@ impl EmuWorker {
             EmuCommand::SetButton { mask, pressed } => {
                 self.machine.sio2.pad0.set_button(mask, pressed);
             }
+            EmuCommand::SetLeftStick { x, y } => {
+                self.machine.sio2.pad0.lx = x;
+                self.machine.sio2.pad0.ly = y;
+                if self.perf_log_enabled {
+                    eprintln!("[ps2-pad0] lx={x} ly={y}");
+                }
+            }
             EmuCommand::QuickSave => {
                 let blob = self.machine.save_state_bytes();
                 let kib = (blob.len() as f64) / 1024.0;
                 let frame = self.machine.gs.stats.frames_presented;
                 let pc = self.machine.ee.pc;
-                self.quick_save_slot = Some(blob);
                 self.status_note =
                     format!("Quick Save [Slot 0] · {kib:.1} KiB · Frame {frame} · PC 0x{pc:08X}");
+                if let Some(path) = &self.quick_save_path {
+                    let result = (|| {
+                        let mut file = std::fs::File::create_new(path)?;
+                        file.write_all(&blob).inspect_err(|_| {
+                            drop(file);
+                            let _ = std::fs::remove_file(path);
+                        })
+                    })();
+                    match result {
+                        Ok(()) => self
+                            .status_note
+                            .push_str(&format!(" · Saved {}", path.display())),
+                        Err(err) => self
+                            .status_note
+                            .push_str(&format!(" · Export error: {err}")),
+                    }
+                    eprintln!("{}", self.status_note);
+                }
+                self.quick_save_slot = Some(blob);
             }
             EmuCommand::QuickLoad => {
                 let Some(blob) = self.quick_save_slot.clone() else {
@@ -1389,7 +1486,7 @@ impl EmuWorker {
                 self.last_frame_tris = done.tris;
             }
             if let Some(img) = done.image {
-                self.frame_image = Some(img);
+                self.set_frame_image(img);
             }
             if let Some(note) = done.status_note {
                 self.status_note = note;
@@ -1522,14 +1619,30 @@ impl EmuWorker {
             draw_hud_overlay(&mut bgra_buf, out_w, out_h, true, &hud_data);
         }
         if let Some(img_buf) = RgbaImage::from_raw(out_w, out_h, bgra_buf) {
-            self.frame_image = Some(Arc::new(RenderImage::new(SmallVec::from_buf([
+            self.set_frame_image(Arc::new(RenderImage::new(SmallVec::from_buf([
                 Frame::new(img_buf),
             ]))));
         }
     }
 
+    fn set_frame_image(&mut self, image: Arc<RenderImage>) {
+        if self.running && self.pacing_mode == PacingMode::Display60Hz {
+            let mut frames = self.display_frames.lock().expect("display frame lock");
+            // Bound the delay when the window cannot consume frames in real time.
+            if frames.len() == DISPLAY_FRAME_CAPACITY {
+                frames.pop_front();
+            }
+            frames.push_back(Arc::clone(&image));
+        }
+        self.frame_image = Some(image);
+    }
+
     fn refresh_framebuffer_image(&mut self) {
         self.submit_frame_mtgs(true);
+        let mut frames = self.display_frames.lock().expect("display frame lock");
+        while frames.len() > 1 {
+            frames.pop_front();
+        }
     }
 
     fn tick_frame(&mut self) {
@@ -1599,32 +1712,9 @@ impl EmuWorker {
                 .spu2
                 .drain_audio_stream(&mut self.audio_scratch);
             if !self.audio_scratch.is_empty() {
-                if self.pacing_mode == PacingMode::Fixed60Hz && self.audio_scratch.len() > 820 {
-                    // Resample PAL 960-sample/frame stream cleanly to 800 samples/frame (exact 48 kHz @ 60 Hz)
-                    // so PAL60 playback never overflows the PipeWire/ALSA 48 kHz sink.
-                    let src_len = self.audio_scratch.len();
-                    let dst_len = 800usize;
-                    let mut resampled = Vec::with_capacity(dst_len);
-                    for i in 0..dst_len {
-                        let pos = (i as f32) * ((src_len - 1) as f32) / ((dst_len - 1) as f32);
-                        let idx = (pos as usize).min(src_len - 1);
-                        let next = (idx + 1).min(src_len - 1);
-                        let frac = pos - (idx as f32);
-                        let (l0, r0) = self.audio_scratch[idx];
-                        let (l1, r1) = self.audio_scratch[next];
-                        let l = (l0 as f32 + (l1 as f32 - l0 as f32) * frac).round() as i16;
-                        let r = (r0 as f32 + (r1 as f32 - r0 as f32) * frac).round() as i16;
-                        resampled.push((l, r));
-                    }
-                    self.audio_out.push_stereo(&resampled);
-                } else {
-                    self.audio_out.push_stereo(&self.audio_scratch);
-                }
+                self.audio_out.push_stereo(&self.audio_scratch);
             } else if self.machine.spu2.active_voice_count() > 0 {
-                let fallback_samples = match self.pacing_mode {
-                    PacingMode::Fixed60Hz => 800,
-                    _ => self.machine.video_standard().audio_samples_per_frame(),
-                };
+                let fallback_samples = self.machine.video_standard().audio_samples_per_frame();
                 let pcm = self.machine.spu2.mix_samples(fallback_samples);
                 self.audio_out.push_stereo(pcm);
             }

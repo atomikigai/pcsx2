@@ -1,0 +1,41 @@
+schema_version: 1
+id: nfsmw-1080p
+adapter: cli
+warmup: 1
+runs: 3
+cpu_count: 2
+memory_max: 4G
+pmu: true
+covers:
+  - "crates/ps2-core/**"
+  - "crates/ps2-jit/**"
+  - "crates/ps2-gs/**"
+  - "crates/ps2-cli/**"
+  - "crates/ps2-ui/**"
+variants:
+  - id: intel
+    env:
+      VK_ICD_FILENAMES: "/usr/share/vulkan/icd.d/intel_icd.json"
+      PS2_GPU: igpu
+  - id: nvidia
+    env:
+      VK_ICD_FILENAMES: "/usr/share/vulkan/icd.d/nvidia_icd.json"
+      PS2_GPU: dgpu
+command:
+  - bash
+  - -euc
+  - |
+    exec "$1" boot-probe "${PS2_BIOS_PAL:?Set the local SCPH-70004 ROM path}" \
+      --iso "${PS2_NFSMW_ISO:?Set the local SLUS-21267 disc path}" \
+      --load-state "${PS2_NFSMW_RACE_STATE:?Set race.ps2s from the nfsmw-playability E2E artifacts}" \
+      --cycles 0 --bench-frames 300 --press-seq '100000000:cross:1600000000' \
+      --gpu "$PS2_GPU" --output-res 1920x1080 --fsr
+  - nfsmw
+  - "${repo}/target/release/ps2-cli"
+thresholds:
+  - metric: mtgs_fps
+    min_median: 60.0
+  - metric: core0_cpu_ms
+    max_median: 16.67
+  - metric: igpu_hw_fps
+    min_median: 100.0

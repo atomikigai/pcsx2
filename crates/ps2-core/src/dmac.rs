@@ -368,6 +368,19 @@ impl Dmac {
         }
     }
 
+    /// A DMA burst can stream directly from either RAM window while it stays contiguous.
+    /// The callers keep the scalar path for transfers that wrap at a window boundary.
+    #[inline]
+    fn dma_slice(mem: &MemoryMap, addr: u32, qwords: u32) -> Option<&[u8]> {
+        let src = resolve_ee_addr(Self::dma_addr_to_vaddr(addr));
+        let ram = match src.region {
+            MemRegion::MainRam => mem.ram(),
+            MemRegion::Scratchpad => mem.scratchpad(),
+            _ => return None,
+        };
+        ram.get(src.offset..src.offset + qwords as usize * 16)
+    }
+
     fn run_gif_dma(&mut self, mode: u8, mem: &MemoryMap, gs: &mut GsState) -> u32 {
         let ch = &mut self.channels[DmaChannelId::Gif as usize];
         let mut total_qwc = 0u32;
@@ -781,38 +794,32 @@ impl Dmac {
     fn pump_gif_one_eop_packet(&mut self, mem: &MemoryMap, gs: &mut GsState) {
         let idx = DmaChannelId::Gif as usize;
         loop {
-            // Bulk Main-RAM fast path for active GIF qword runs
+            // Bulk path for active GIF qword runs
             let ch_qwc = self.channels[idx].qwc;
-            if ch_qwc > 0 && (self.channels[idx].chcr & (1 << 8)) != 0 {
-                let vaddr = Self::dma_addr_to_vaddr(self.channels[idx].madr);
-                let resolved = resolve_ee_addr(vaddr);
-                let paddr = resolved.offset;
-                let byte_len = (ch_qwc as usize) * 16;
-                let ram = mem.ram();
-                if resolved.region == MemRegion::MainRam && paddr + byte_len <= ram.len() {
-                    let slice = &ram[paddr..paddr + byte_len];
-                    let (consumed_qw, hit_eop) = gs.push_gif_qwords_slice_is_eop(slice);
-                    self.channels[idx].madr =
-                        self.channels[idx].madr.wrapping_add(consumed_qw * 16);
-                    self.channels[idx].qwc -= consumed_qw;
-                    self.gif_total_qwc += consumed_qw;
-                    self.total_qwords += consumed_qw as u64;
-                    if self.channels[idx].qwc == 0 && (self.gif_mode == 0 || self.gif_end) {
-                        self.gif_end = false;
-                        let total = self.gif_total_qwc;
-                        let mode = self.gif_mode;
-                        self.finish_streaming_channel(
-                            DmaChannelId::Gif,
-                            mode,
-                            self.gif_start_addr,
-                            total,
-                        );
-                    }
-                    if hit_eop {
-                        break;
-                    }
-                    continue;
+            if ch_qwc > 0
+                && (self.channels[idx].chcr & (1 << 8)) != 0
+                && let Some(slice) = Self::dma_slice(mem, self.channels[idx].madr, ch_qwc)
+            {
+                let (consumed_qw, hit_eop) = gs.push_gif_qwords_slice_is_eop(slice);
+                self.channels[idx].madr = self.channels[idx].madr.wrapping_add(consumed_qw * 16);
+                self.channels[idx].qwc -= consumed_qw;
+                self.gif_total_qwc += consumed_qw;
+                self.total_qwords += consumed_qw as u64;
+                if self.channels[idx].qwc == 0 && (self.gif_mode == 0 || self.gif_end) {
+                    self.gif_end = false;
+                    let total = self.gif_total_qwc;
+                    let mode = self.gif_mode;
+                    self.finish_streaming_channel(
+                        DmaChannelId::Gif,
+                        mode,
+                        self.gif_start_addr,
+                        total,
+                    );
                 }
+                if hit_eop {
+                    break;
+                }
+                continue;
             }
             let Some(qw) = self.pull_one_gif_qword(mem) else {
                 break;
@@ -952,44 +959,37 @@ impl Dmac {
     ) -> bool {
         let idx = DmaChannelId::Vif1 as usize;
         loop {
-            // Fast bulk Main-RAM slice streaming when buffered words are drained and `qwc > 0`.
+            // Bulk slice streaming when buffered words are drained and `qwc > 0`.
             let ch_qwc = self.channels[idx].qwc;
             if self.vif1_word_idx >= self.vif1_word_len
                 && ch_qwc > 0
                 && (self.channels[idx].chcr & (1 << 8)) != 0
+                && let Some(slice) = Self::dma_slice(mem, self.channels[idx].madr, ch_qwc)
             {
-                let vaddr = Self::dma_addr_to_vaddr(self.channels[idx].madr);
-                let resolved = resolve_ee_addr(vaddr);
-                let paddr = resolved.offset;
-                let byte_len = (ch_qwc as usize) * 16;
-                let ram = mem.ram();
-                if resolved.region == MemRegion::MainRam && paddr + byte_len <= ram.len() {
-                    let slice = &ram[paddr..paddr + byte_len];
-                    let (consumed_bytes, hit_unmask) = vif1.push_bytes_slice(slice, vu1, Some(gs));
-                    let full_qw = (consumed_bytes >> 4) as u32;
-                    let rem_bytes = consumed_bytes & 15;
-                    let qwords_advanced = full_qw + u32::from(rem_bytes != 0);
-                    self.channels[idx].madr =
-                        self.channels[idx].madr.wrapping_add(qwords_advanced * 16);
-                    self.channels[idx].qwc -= qwords_advanced;
-                    self.vif1_total_qwc += qwords_advanced;
-                    self.total_qwords += qwords_advanced as u64;
-                    if rem_bytes != 0 {
-                        // Buffer remaining words of the partially consumed qword for next resume.
-                        let qw_base = (full_qw as usize) * 16;
-                        let qw_slice = &slice[qw_base..qw_base + 16];
-                        for w in 0..4 {
-                            self.vif1_word_buf[w] =
-                                u32::from_le_bytes(qw_slice[w * 4..w * 4 + 4].try_into().unwrap());
-                        }
-                        self.vif1_word_idx = (rem_bytes >> 2) as u8;
-                        self.vif1_word_len = 4;
+                let (consumed_bytes, hit_unmask) = vif1.push_bytes_slice(slice, vu1, Some(gs));
+                let full_qw = (consumed_bytes >> 4) as u32;
+                let rem_bytes = consumed_bytes & 15;
+                let qwords_advanced = full_qw + u32::from(rem_bytes != 0);
+                self.channels[idx].madr =
+                    self.channels[idx].madr.wrapping_add(qwords_advanced * 16);
+                self.channels[idx].qwc -= qwords_advanced;
+                self.vif1_total_qwc += qwords_advanced;
+                self.total_qwords += qwords_advanced as u64;
+                if rem_bytes != 0 {
+                    // Buffer remaining words of the partially consumed qword for next resume.
+                    let qw_base = (full_qw as usize) * 16;
+                    let qw_slice = &slice[qw_base..qw_base + 16];
+                    for w in 0..4 {
+                        self.vif1_word_buf[w] =
+                            u32::from_le_bytes(qw_slice[w * 4..w * 4 + 4].try_into().unwrap());
                     }
-                    if hit_unmask {
-                        return true;
-                    }
-                    continue;
+                    self.vif1_word_idx = (rem_bytes >> 2) as u8;
+                    self.vif1_word_len = 4;
                 }
+                if hit_unmask {
+                    return true;
+                }
+                continue;
             }
             let Some(word) = self.pull_one_vif1_word(mem) else {
                 return false;

@@ -1,0 +1,103 @@
+schema_version: 2
+# PS2_BIOS_PAL points to a local SCPH-70004 ROM.
+id: bios-pal-display
+adapter: desktop
+timeout_ms: 30000
+covers:
+  - "crates/ps2-ui/src/emu_thread.rs"
+  - "crates/ps2-ui/src/main.rs"
+  - "crates/ps2-core/src/ee.rs"
+  - "crates/ps2-core/src/vu.rs"
+  - "crates/ps2-gs/src/software.rs"
+  - "crates/ps2-gs/src/vulkan_renderer.rs"
+  - "crates/ps2-jit/**"
+display:
+  width: 1280
+  height: 800
+setup:
+  - run: ["bash", "-ec", 'sink="ps2_pal_e2e_$$"; pactl load-module module-null-sink "sink_name=$sink" rate=48000 > "$1/sink.module"; printf "%s" "$sink" > "$1/sink.name"', "setup", "${work}"]
+teardown:
+  - run: ["bash", "-ec", 'if test -s "$1"; then pactl unload-module "$(cat "$1")"; fi', "teardown", "${work}/sink.module"]
+launch:
+  command:
+    - bash
+    - -ec
+    - 'export PULSE_SINK="$(cat "$1")"; shift; exec "$@"'
+    - launch
+    - "${work}/sink.name"
+    - "${repo}/target/release/ps2-studio"
+    - --bios
+    - "${env:PS2_BIOS_PAL}"
+    - --console
+    - --target-fps
+    - "60"
+    - --save-state
+    - "${work}/pal.ps2s"
+  env:
+    PS2_STUDIO_PERF_LOG: "1"
+steps:
+  - wait_for:
+      run: ["grep", "frame=120 ", "${work}/app.log"]
+      expect_contains: "frame=120"
+      timeout_ms: 10000
+  - screenshot intro
+  - run:
+      run:
+        - python3
+        - -c
+        - |
+          import sys
+          from PIL import Image
+
+          with Image.open(sys.argv[1]) as image:
+              w, h = image.size
+              center = image.convert("RGB").crop((w // 4, h // 4, 3 * w // 4, 3 * h // 5))
+              blue = sum(b >= 38 and b - r >= 20 and b - g >= 8 for r, g, b in center.get_flattened_data())
+              assert blue > center.width * center.height // 100, f"missing blue cloud: {blue} pixels"
+          print("PAL intro cloud visible")
+        - "${work}/intro.png"
+      expect_contains: "PAL intro cloud visible"
+  - wait_for:
+      run:
+        - python3
+        - -c
+        - |
+          import re
+          import sys
+          from pathlib import Path
+
+          log = Path(sys.argv[1]).read_text()
+          samples = re.findall(r"frame=(\d+).*?dt\(p50=([\d.]+)", log)
+          pal_intro = [float(ms) for frame, ms in samples if 100 <= int(frame) <= 320]
+          assert len(pal_intro) >= 3, f"waiting for PAL boot frames: {samples}"
+          assert all(19.0 <= ms <= 21.0 for ms in pal_intro), pal_intro
+          refreshes = re.findall(r"\[ps2-display\].*?image_hz=([\d.]+)", log)
+          assert refreshes and 20.0 <= float(refreshes[0]) <= 51.0, refreshes
+          print("PAL clock preserved in 60 Hz mode", pal_intro)
+        - "${work}/app.log"
+      expect_contains: "PAL clock preserved in 60 Hz mode"
+      timeout_ms: 20000
+  - press a
+  - wait_for:
+      run: ["rg", "lx=0 ly=128", "${work}/app.log"]
+      expect_contains: "lx=0 ly=128"
+      timeout_ms: 3000
+  - wait_for:
+      run: ["rg", "lx=128 ly=128", "${work}/app.log"]
+      expect_contains: "lx=128 ly=128"
+      timeout_ms: 3000
+  - press F5
+  - wait_for:
+      run: ["rg", "Quick Save .* Saved .*pal.ps2s", "${work}/app.log"]
+      expect_contains: "Quick Save"
+      timeout_ms: 5000
+  - run:
+      run:
+        - "${repo}/target/release/ps2-cli"
+        - boot-probe
+        - "${env:PS2_BIOS_PAL}"
+        - --load-state
+        - "${work}/pal.ps2s"
+        - --cycles
+        - "10000"
+      expect_contains: "Loaded PS2S state"

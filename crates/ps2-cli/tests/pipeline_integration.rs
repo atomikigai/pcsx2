@@ -537,7 +537,7 @@ fn vif1_vu1_vliw_3d_transform_xgkick_to_gs_and_iso9660_boot_work_end_to_end() {
     //    transform + XGKICK) -> GS renders the VU1-transformed primitive!
     let mut m = Ps2Machine::new();
 
-    // Build a VIF1 packet stream at EE RAM 0x0018_0000:
+    // Build a VIF1 packet stream that wraps across the end of the EE scratchpad.
     let mut vif_words: Vec<u32> = Vec::new();
 
     // (a) UNPACK V4-32 (cmd=0x6C, num=10 qwords, dest=0) into VU1 Data RAM[0..10]:
@@ -640,16 +640,19 @@ fn vif1_vu1_vliw_3d_transform_xgkick_to_gs_and_iso9660_boot_work_end_to_end() {
         vif_words.push(0); // pad to 128-bit qword boundary with VIF NOPs
     }
 
-    // Write VIF1 stream into EE Main RAM at 0x0018_0000 and kick DMAC VIF1 Normal DMA via EE!
-    let base = 0x0018_0000usize;
-    for (i, &w) in vif_words.iter().enumerate() {
-        m.mem.ram_mut()[base + i * 4..base + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    // After the last qword of the scratchpad, DMA wraps and can stream the rest in one burst.
+    let scratchpad = m.mem.scratchpad_mut();
+    let base = scratchpad.len() - 16;
+    for (i, &word) in vif_words.iter().enumerate() {
+        let offset = (base + i * 4) % scratchpad.len();
+        scratchpad[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
     }
     let qwc = (vif_words.len() / 4) as u32;
-    let ee_kick: [u32; 9] = [
+    let ee_kick: [u32; 10] = [
         0x3C08_1000,       // lui $t0, 0x1000
         0x3508_9000,       // ori $t0, $t0, 0x9000 (D1_CHCR_VIF1)
-        0x3C09_0018,       // lui $t1, 0x0018      (MADR = 0x0018_0000)
+        0x3C09_8000,       // lui $t1, 0x8000
+        0x3529_3FF0,       // ori $t1, $t1, 0x3ff0 (scratchpad DMA source)
         0xAD09_0010,       // sw  $t1, 0x10($t0)
         0x240A_0000 | qwc, // addiu $t2, $zero, qwc
         0xAD0A_0020,       // sw  $t2, 0x20($t0)
@@ -680,6 +683,22 @@ fn vif1_vu1_vliw_3d_transform_xgkick_to_gs_and_iso9660_boot_work_end_to_end() {
     assert_eq!(m.gs.stats.draw_calls, 1);
     assert_eq!(m.gs.captured_draw_calls()[0].prim, PrimKind::Sprite);
     assert_eq!(m.gs.captured_draw_calls()[0].pixels_written, 100 * 70);
+
+    // Cross the VU1 memory boundary with a Path 3 tag already waiting for its payload.
+    let start = (m.vu1.data_mem().len() / 16 - 2) as u16;
+    for i in 0..5 {
+        let qword = m.vu1.read_data_qword(5 + i);
+        m.vu1.write_data_qword(start + i, qword);
+    }
+    let path3 = GifTag {
+        nloop: 1,
+        ..GifTag::decode(tag)
+    };
+    assert!(!m.gs.push_gif_qword_is_eop(path3.encode()));
+    m.vu1.execute_xgkick_pub(start, &mut m.gs);
+    assert_eq!(m.gs.captured_draw_calls()[1].prim, PrimKind::Sprite);
+    assert_eq!(m.gs.captured_draw_calls()[1].pixels_written, 100 * 70);
+    assert!(m.gs.push_gif_qword_is_eop(0x0f_u128 << 64)); // NOP
 }
 
 #[test]

@@ -1158,6 +1158,9 @@ impl EeCpu {
                 let val = self.gpr_u32(rt);
                 if rd < 16 && rd != 0 {
                     vu0.vi[rd] = val as u16;
+                } else if rd == 16 {
+                    // CTC2 writes the sticky flags and preserves the current flags.
+                    vu0.status_flags = (vu0.status_flags & 0x003F) | (val as u16 & 0x0FC0);
                 } else if rd == 21 {
                     vu0.i_reg = f32::from_bits(val);
                 } else if rd == 22 {

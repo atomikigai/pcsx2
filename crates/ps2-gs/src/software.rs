@@ -1260,24 +1260,45 @@ impl GsState {
                 let ta0 = norm_alpha(self.tex_a.0);
                 let ta1 = norm_alpha(self.tex_a.1);
                 let aem = self.tex_a_aem;
+                let decode = |p: u16| {
+                    let alpha = if p & 0x8000 != 0 {
+                        ta1
+                    } else if !aem || p & 0x7FFF != 0 {
+                        ta0
+                    } else {
+                        0
+                    };
+                    [
+                        ((p & 0x1F) as u8) << 3,
+                        (((p >> 5) & 0x1F) as u8) << 3,
+                        (((p >> 10) & 0x1F) as u8) << 3,
+                        alpha,
+                    ]
+                };
                 for y in 0..h {
                     let row_dst = y * w * 4;
                     let row = Psmct16Row::new(tbp, tbw, y, is_16s);
                     let dst_row = &mut out[row_dst..row_dst + w * 4];
-                    for x in 0..w {
+                    let columns = row.col_row();
+                    let mut x = 0;
+                    while x + 16 <= w {
+                        let base = row.block_base(x);
+                        let block = vram[base..base + 256].as_chunks::<2>().0;
+                        for (dst, &column) in dst_row[x * 4..(x + 16) * 4]
+                            .as_chunks_mut::<4>()
+                            .0
+                            .iter_mut()
+                            .zip(columns)
+                        {
+                            *dst = decode(u16::from_le_bytes(block[column as usize]));
+                        }
+                        x += 16;
+                    }
+                    while x < w {
                         let off = row.offset(x);
-                        let p = u16::from_le_bytes([vram[off], vram[off + 1]]);
-                        let dst = x * 4;
-                        dst_row[dst] = ((p & 0x1F) as u8) << 3;
-                        dst_row[dst + 1] = (((p >> 5) & 0x1F) as u8) << 3;
-                        dst_row[dst + 2] = (((p >> 10) & 0x1F) as u8) << 3;
-                        dst_row[dst + 3] = if (p & 0x8000) != 0 {
-                            ta1
-                        } else if !aem || (p & 0x7FFF) != 0 {
-                            ta0
-                        } else {
-                            0
-                        };
+                        let pixel = u16::from_le_bytes([vram[off], vram[off + 1]]);
+                        dst_row[x * 4..x * 4 + 4].copy_from_slice(&decode(pixel));
+                        x += 1;
                     }
                 }
             }
@@ -2287,32 +2308,47 @@ impl GsState {
         }
     }
 
+    /// Runs a complete Path 1 kick with its own GIF packet decoder.
+    pub fn with_gif_path1(&mut self, transfer: impl FnOnce(&mut Self)) {
+        let interrupted_stream = std::mem::take(&mut self.gif_state);
+        transfer(self);
+        // A kick can reach the end of its transfer limit with an incomplete tag.
+        // Resume the interrupted stream with its original decoder state.
+        self.gif_state = interrupted_stream;
+    }
+
     /// Feeds a 128-bit qword into the GIF stream (Path 3 DMA or FIFO).
     pub fn push_gif_qword(&mut self, qword: u128) {
         let _ = self.push_gif_qword_is_eop(qword);
     }
 
+    /// Begins a transfer from an already decoded tag at a GIF packet boundary.
+    #[inline]
+    pub fn push_gif_tag(&mut self, tag: GifTag) -> bool {
+        debug_assert!(self.gif_state.active_tag.is_none());
+        self.stats.qwords_received += 1;
+        self.stats.gif_tags_processed += 1;
+        if tag.pre {
+            self.write_internal_reg(reg::PRIM, tag.prim as u64);
+        }
+        if tag.nloop == 0 {
+            return tag.eop;
+        }
+        self.gif_state = GifStreamState {
+            active_tag: Some(tag),
+            loops_remaining: tag.nloop,
+            reg_index: 0,
+        };
+        false
+    }
+
     /// Feeds a 128-bit qword into the GIF stream and returns `true` when this qword
     /// completes a GIF packet whose `GIFtag.EOP` bit is set (used by Path 3 arbitration).
     pub fn push_gif_qword_is_eop(&mut self, qword: u128) -> bool {
-        self.stats.qwords_received += 1;
-
         let Some(tag) = self.gif_state.active_tag else {
-            let tag = GifTag::decode(qword);
-            self.stats.gif_tags_processed += 1;
-            if tag.pre {
-                self.write_internal_reg(reg::PRIM, tag.prim as u64);
-            }
-            if tag.nloop > 0 {
-                self.gif_state = GifStreamState {
-                    active_tag: Some(tag),
-                    loops_remaining: tag.nloop,
-                    reg_index: 0,
-                };
-                return false;
-            }
-            return tag.eop;
+            return self.push_gif_tag(GifTag::decode(qword));
         };
+        self.stats.qwords_received += 1;
 
         match tag.format {
             GifFormat::Packed => {
@@ -2705,22 +2741,31 @@ impl GsState {
     }
 
     #[inline]
-    /// Exact upper bound on bytes read relative to `tex0.tbp0_bytes` by `decode_texture_rgba_from_slice`
-    /// (aligned to full 8 KiB GS swizzle pages so Core 0 can snapshot raw VRAM via `memcpy` instead of
-    /// swizzle-decoding RGBA!).
+    /// Upper bound on the swizzled bytes read by the decoder, relative to the texture base.
     fn tex_vram_raw_snap_len(tex0: &Tex0State) -> usize {
         let w = tex0.width.clamp(1, MAX_TEX_DIM) as usize;
         let h = tex0.height.clamp(1, MAX_TEX_DIM) as usize;
-        let tbw_px = ((tex0.tbw_px >> 6).max(1) as usize) * 64;
-        let (pw, ph) = match tex0.psm {
-            0x02 | 0x0A => (64usize, 64usize),
-            0x13 => (128usize, 64usize),
-            0x14 => (128usize, 128usize),
-            _ => (64usize, 32usize),
+        let tbw = (tex0.tbw_px >> 6).max(1) as usize;
+        let (page_width, page_height) = match tex0.psm {
+            0x02 | 0x0A => (64, 64),
+            0x13 => (128, 64),
+            0x14 => (128, 128),
+            _ => (64, 32),
         };
-        let pages_x = tbw_px.max(w).div_ceil(pw);
-        let pages_y = h.div_ceil(ph);
-        (pages_x * pages_y * 8192).max(8192)
+        let stride = (tbw * 64).div_ceil(page_width);
+        let x = (w - 1) % page_width;
+        let y = (h - 1) % page_height;
+        let last_page = ((h - 1) / page_height) * stride + (w - 1) / page_width;
+        // Bound the last page by the largest block touched. PSMCT16S permutes
+        // rows within a page, so keep its full last page.
+        let last_page_bytes = match tex0.psm {
+            0x0A => 8192,
+            0x02 => Psmct16Row::new(0, tbw, y, false).block_base(x) + 256,
+            0x13 => Psmt8Row::new(0, tbw, y).block_base(x) + 256,
+            0x14 => Psmt4Row::new(0, tbw, y).block_base(x) + 256,
+            _ => Psmct32Row::new(0, tbw, y).block_base(x) + 256,
+        };
+        last_page * 8192 + last_page_bytes
     }
 
     fn tex_vram_range(tex0: &Tex0State) -> (usize, usize) {
@@ -2739,15 +2784,31 @@ impl GsState {
         (start, end)
     }
 
+    /// One bit per 4 KiB page, so each bitmap word spans 256 KiB of VRAM.
+    #[inline]
+    fn tex_page_words(start: usize, end: usize) -> (usize, usize, u64, u64) {
+        let first = start >> 12;
+        let last = (end - 1) >> 12;
+        (
+            first >> 6,
+            last >> 6,
+            u64::MAX << (first & 63),
+            u64::MAX >> (63 - (last & 63)),
+        )
+    }
+
     #[inline]
     fn mark_tex_pages(&mut self, start: usize, end: usize) {
         if end <= start {
             return;
         }
-        let first = start >> 12;
-        let last = ((end - 1) >> 12).min(1023);
-        for page in first..=last {
-            self.tex_read_pages[page >> 6] |= 1u64 << (page & 63);
+        let (first, last, low, high) = Self::tex_page_words(start, end);
+        if first == last {
+            self.tex_read_pages[first] |= low & high;
+        } else {
+            self.tex_read_pages[first] |= low;
+            self.tex_read_pages[first + 1..last].fill(u64::MAX);
+            self.tex_read_pages[last] |= high;
         }
     }
 
@@ -2756,14 +2817,31 @@ impl GsState {
         if end <= start {
             return false;
         }
-        let first = start >> 12;
-        let last = ((end - 1) >> 12).min(1023);
-        for page in first..=last {
-            if (bitmap[page >> 6] & (1u64 << (page & 63))) != 0 {
-                return true;
-            }
+        let (first, last, low, high) = Self::tex_page_words(start, end);
+        if first == last {
+            bitmap[first] & low & high != 0
+        } else {
+            bitmap[first] & low != 0
+                || bitmap[last] & high != 0
+                || bitmap[first + 1..last].iter().any(|&word| word != 0)
         }
-        false
+    }
+
+    #[inline]
+    fn clear_tex_pages(bitmap: &mut [u64; 16], start: usize, end: usize) {
+        let start = start.next_multiple_of(4096);
+        let end = end & !4095;
+        if end <= start {
+            return;
+        }
+        let (first, last, low, high) = Self::tex_page_words(start, end);
+        if first == last {
+            bitmap[first] &= !(low & high);
+        } else {
+            bitmap[first] &= !low;
+            bitmap[first + 1..last].fill(0);
+            bitmap[last] &= !high;
+        }
     }
 
     /// Before a mid-frame `TRXDIR` transfer overwrites GS VRAM, snapshots any earlier
@@ -2938,20 +3016,11 @@ impl GsState {
         // Only clear a 4 KiB page bit when `dst_start..dst_end` fully covers that page;
         // partial-page writes (e.g. packed 256B CLUTs / small PSMT4 textures sharing a 4 KiB
         // page) must leave the bit set so other textures on the same page remain protected!
-        let first = dst_start >> 12;
-        let last = ((dst_end - 1) >> 12).min(1023);
-        for page in first..=last {
-            let page_start = page << 12;
-            let page_end = page_start + 4096;
-            if dst_start <= page_start && dst_end >= page_end {
-                let bit = !(1u64 << (page & 63));
-                if hit_cur {
-                    self.tex_read_pages[page >> 6] &= bit;
-                }
-                if hit_last {
-                    self.last_tex_read_pages[page >> 6] &= bit;
-                }
-            }
+        if hit_cur {
+            Self::clear_tex_pages(&mut self.tex_read_pages, dst_start, dst_end);
+        }
+        if hit_last {
+            Self::clear_tex_pages(&mut self.last_tex_read_pages, dst_start, dst_end);
         }
         if let Some(t) = t0 {
             self.prof_tex_snap_ns = self
@@ -3365,7 +3434,7 @@ impl GsState {
                     let take = (trx_w - cur_x).min((n_bytes - pos) >> 2);
                     let y = dst_y + cur_y;
                     let row = Psmct32Row::new(dbp, dbw, y);
-                    let col_row = row.col_row();
+                    let row_start = usize::from(row.col_row()[0]) * 4;
                     let mut x = dst_x + cur_x;
                     let x_end = x + take;
                     while x < x_end && (x & 7) != 0 {
@@ -3376,12 +3445,14 @@ impl GsState {
                     }
                     while x + 8 <= x_end {
                         let base = row.block_base(x);
-                        let blk = &mut self.vram[base..base + 256];
-                        let s = &bytes[pos..pos + 32];
-                        for i in 0..8 {
-                            let off = (col_row[i] as usize) << 2;
-                            blk[off..off + 4].copy_from_slice(&s[i * 4..i * 4 + 4]);
-                        }
+                        // Each horizontal pair occupies 8 bytes in a 16-byte column.
+                        let start = base + row_start;
+                        let vram = &mut self.vram[start..start + 56];
+                        let pairs = bytes[pos..pos + 32].as_chunks::<8>().0;
+                        vram[..8].copy_from_slice(&pairs[0]);
+                        vram[16..24].copy_from_slice(&pairs[1]);
+                        vram[32..40].copy_from_slice(&pairs[2]);
+                        vram[48..56].copy_from_slice(&pairs[3]);
                         pos += 32;
                         x += 8;
                     }

@@ -968,7 +968,7 @@ fn lift_simple_insn(pc: u32, word: u32) -> Option<IrOp> {
         0x12 => match rs {
             0x01 if rt != 0 => IrOp::Qmfc2 { rt, rd },
             0x05 => IrOp::Qmtc2 { rt, rd },
-            0x06 if rd == 0 || (rd >= 16 && rd != 21 && rd != 22) => return None, // CTC2 to RO/unused VU0 ctrl reg is NOP
+            0x06 if rd == 0 || (rd >= 16 && !matches!(rd, 16 | 21 | 22)) => return None, // CTC2 to RO/unused VU0 ctrl reg is NOP
             0x10..=0x1F if (word & 0x7FF) == 0x3BF => return None, // VWAITQ is NOP in synchronous VU0 macro mode
             0x10..=0x1F if crate::vu_jit::is_vu0_macro_native(word) => IrOp::Vu0Macro { word },
             _ => IrOp::InterpretOne { pc },

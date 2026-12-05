@@ -6,6 +6,7 @@ mod audio;
 mod emu_thread;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use emu_thread::{
     EmuCommand, EmuHandle, EmuLaunchConfig, EngineMode, HUD_HISTORY_LEN, InspectRequest,
@@ -28,6 +29,7 @@ actions!(ps2_studio, [Quit]);
 
 struct Ps2Studio {
     focus_handle: FocusHandle,
+    stick_buttons: u16,
     emu: EmuHandle,
     state: PublishedState,
     cpu_caps: HostCpuCaps,
@@ -54,6 +56,7 @@ impl Ps2Studio {
         let mut primary: Option<String> = None;
         let mut iso_mount: Option<String> = None;
         let mut load_state: Option<String> = None;
+        let mut save_state = None;
         let mut fast_boot = false;
         let mut console_mode = false;
         let mut show_perf_hud = false;
@@ -73,6 +76,10 @@ impl Ps2Studio {
                 }
                 "--load-state" if i + 1 < args.len() => {
                     load_state = Some(args[i + 1].clone());
+                    i += 2;
+                }
+                "--save-state" if i + 1 < args.len() => {
+                    save_state = Some(std::path::PathBuf::from(&args[i + 1]));
                     i += 2;
                 }
                 "--gpu" if i + 1 < args.len() => {
@@ -120,7 +127,7 @@ impl Ps2Studio {
                 "--target-fps" if i + 1 < args.len() => {
                     pacing_mode = match args[i + 1].as_str() {
                         "0" | "max" | "off" => PacingMode::Uncapped,
-                        "60" => PacingMode::Fixed60Hz,
+                        "60" => PacingMode::Display60Hz,
                         _ => PacingMode::HardwareNative,
                     };
                     i += 2;
@@ -139,6 +146,7 @@ impl Ps2Studio {
             primary,
             iso_mount,
             load_state,
+            save_state,
             fast_boot,
             console_mode,
             show_perf_hud,
@@ -168,18 +176,73 @@ impl Ps2Studio {
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        cx.observe_window_activation(window, |studio, window, _| {
+            if !window.is_window_active() && studio.stick_buttons != 0 {
+                studio.stick_buttons = 0;
+                studio.emu.send(EmuCommand::SetLeftStick { x: 128, y: 128 });
+            }
+        })
+        .detach();
 
-        // Zero-polling wakeup loop: GPUI repaints immediately when the dedicated
-        // `ps2-emu-60hz` thread publishes a new VBlank frame or command snapshot.
         let notify_rx = emu.notify_receiver();
         cx.spawn_in(window, async move |this, cx| {
-            while notify_rx.recv().await.is_ok() {
-                let ok = this.update_in(cx, |studio, window, cx| {
-                    studio.apply_published_state(window);
-                    cx.notify();
-                });
-                if ok.is_err() {
+            const DISPLAY_FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
+            let log_display = std::env::var_os("PS2_STUDIO_PERF_LOG").is_some();
+            let mut display_deadline: Option<Instant> = None;
+            let mut display_window_start = Instant::now();
+            let mut display_images = 0;
+            let mut frames_pending = false;
+            loop {
+                if frames_pending {
+                    let _ = notify_rx.try_recv();
+                } else if notify_rx.recv().await.is_err() {
                     break;
+                }
+                if let Some(deadline) = display_deadline
+                    && Instant::now() < deadline
+                {
+                    smol::Timer::at(deadline).await;
+                    // The snapshot read below already includes this notification.
+                    let _ = notify_rx.try_recv();
+                }
+                let result = this.update_in(cx, |studio, window, cx| {
+                    let new_image = studio.apply_published_state(window);
+                    cx.notify();
+                    let active = studio.state.running;
+                    let paced = active && studio.state.pacing_mode == PacingMode::Display60Hz;
+                    (active, paced, new_image, studio.state.telemetry.frames_presented,
+                        paced && studio.emu.display_frames_pending())
+                });
+                let Ok((active, paced, new_image, field, pending)) = result else {
+                    break;
+                };
+                frames_pending = pending;
+                let now = Instant::now();
+                display_deadline = paced.then(|| {
+                    // Advance the refresh deadline from its previous phase. A
+                    // slow callback should not delay every later display slot.
+                    display_deadline
+                        .map(|deadline| deadline + DISPLAY_FRAME_INTERVAL)
+                        .filter(|&deadline| deadline > now)
+                        .unwrap_or(now + DISPLAY_FRAME_INTERVAL)
+                });
+                if log_display {
+                    if !active {
+                        display_window_start = now;
+                        display_images = 0;
+                    } else if new_image {
+                        display_images += 1;
+                        let elapsed = now.duration_since(display_window_start);
+                        if elapsed >= Duration::from_secs(2) {
+                            eprintln!(
+                                "[ps2-display] field={field} images={display_images} elapsed_ms={:.2} image_hz={:.2}",
+                                elapsed.as_secs_f64() * 1000.0,
+                                f64::from(display_images) / elapsed.as_secs_f64(),
+                            );
+                            display_window_start = now;
+                            display_images = 0;
+                        }
+                    }
                 }
             }
         })
@@ -187,6 +250,7 @@ impl Ps2Studio {
 
         let studio = Self {
             focus_handle,
+            stick_buttons: 0,
             emu,
             state,
             cpu_caps: HostCpuCaps::detect(),
@@ -208,11 +272,17 @@ impl Ps2Studio {
         studio
     }
 
-    fn apply_published_state(&mut self, window: &mut Window) {
+    fn apply_published_state(&mut self, window: &mut Window) -> bool {
         let next = self.emu.snapshot();
+        let image = if next.running && next.pacing_mode == PacingMode::Display60Hz {
+            self.emu
+                .next_display_frame()
+                .or_else(|| self.frame_image.clone())
+        } else {
+            next.frame_image.clone()
+        };
 
-        // Rotate GPUI sprite-atlas ring (keep at most 2 frames allocated in GPU VRAM).
-        let image_changed = match (&self.frame_image, &next.frame_image) {
+        let image_changed = match (&self.frame_image, &image) {
             (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
             (None, Some(_)) | (Some(_), None) => true,
             (None, None) => false,
@@ -222,7 +292,7 @@ impl Ps2Studio {
                 let _ = window.drop_image(old);
             }
             self.prev_frame_image = self.frame_image.take();
-            self.frame_image = next.frame_image.clone();
+            self.frame_image = image;
         }
 
         if next.report_gen != self.seen_report_gen {
@@ -245,6 +315,7 @@ impl Ps2Studio {
         } else {
             self.state = next;
         }
+        image_changed && self.frame_image.is_some()
     }
 
     fn current_disasm_base(&self) -> u32 {
@@ -320,10 +391,10 @@ impl Ps2Studio {
 
     fn map_key_to_pad(key: &str) -> Option<u16> {
         match key {
-            "up" | "w" => Some(pad_button::UP),
-            "down" | "s" => Some(pad_button::DOWN),
-            "left" | "a" => Some(pad_button::LEFT),
-            "right" | "d" => Some(pad_button::RIGHT),
+            "up" => Some(pad_button::UP),
+            "down" => Some(pad_button::DOWN),
+            "left" => Some(pad_button::LEFT),
+            "right" => Some(pad_button::RIGHT),
             "z" | "k" => Some(pad_button::CROSS),
             "x" | "l" => Some(pad_button::CIRCLE),
             "c" | "j" => Some(pad_button::SQUARE),
@@ -336,6 +407,38 @@ impl Ps2Studio {
             "3" => Some(pad_button::R2),
             _ => None,
         }
+    }
+
+    fn set_pad_key(&mut self, key: &str, pressed: bool) {
+        let direction = match key {
+            "w" => pad_button::UP,
+            "s" => pad_button::DOWN,
+            "a" => pad_button::LEFT,
+            "d" => pad_button::RIGHT,
+            _ => {
+                if let Some(mask) = Self::map_key_to_pad(key) {
+                    self.emu.send(EmuCommand::SetButton { mask, pressed });
+                }
+                return;
+            }
+        };
+        if pressed {
+            self.stick_buttons |= direction;
+        } else {
+            self.stick_buttons &= !direction;
+        }
+        let axis = |negative, positive| match (
+            self.stick_buttons & negative != 0,
+            self.stick_buttons & positive != 0,
+        ) {
+            (true, false) => 0,
+            (false, true) => 255,
+            _ => 128,
+        };
+        self.emu.send(EmuCommand::SetLeftStick {
+            x: axis(pad_button::LEFT, pad_button::RIGHT),
+            y: axis(pad_button::UP, pad_button::DOWN),
+        });
     }
 
     fn format_pressed_buttons(&self) -> String {
@@ -2302,21 +2405,13 @@ impl Render for Ps2Studio {
                     cx.notify();
                     return;
                 }
-                if let Some(mask) = Self::map_key_to_pad(key) {
-                    this.emu.send(EmuCommand::SetButton {
-                        mask,
-                        pressed: true,
-                    });
+                if !ev.is_held {
+                    this.set_pad_key(key, true);
                 }
             }))
             .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _, cx| {
-                if let Some(mask) = Self::map_key_to_pad(ev.keystroke.key.as_str()) {
-                    this.emu.send(EmuCommand::SetButton {
-                        mask,
-                        pressed: false,
-                    });
-                    cx.notify();
-                }
+                this.set_pad_key(ev.keystroke.key.as_str(), false);
+                cx.notify();
             }))
             .size_full()
             .bg(bg)
@@ -2374,6 +2469,11 @@ impl Render for Ps2Studio {
                         t.mc0_erases,
                         u8::from(t.zte),
                     )))
+                    .when(self.console_mode, |bar| {
+                        bar.left(div().text_xs().text_color(muted_fg).child(
+                            "WASD: left stick · Arrows: D-pad · K: Cross",
+                        ))
+                    })
                     .child(div().text_xs().text_color(muted_fg).child(format!(
                         "{} · Pixels: {}",
                         self.state.gpu_label, t.pixels_rasterized
