@@ -302,6 +302,13 @@ impl X86Emitter {
         self.emit_alu_imm32(0, dst, imm as u32);
     }
 
+    /// `lea dst32, [base + disp]`
+    pub fn lea32(&mut self, dst: Reg64, base: Reg64, disp: i32) {
+        self.rex(false, dst.hi(), 0, base.hi());
+        self.emit(0x8D);
+        self.emit_mem_disp(dst.lo(), base, disp);
+    }
+
     /// `add dst64, src64`
     pub fn add_rr64(&mut self, dst: Reg64, src: Reg64) {
         self.rex(true, src.hi(), 0, dst.hi());
@@ -808,6 +815,7 @@ impl X86Emitter {
 
     /// `addps xmm_dst, xmm_src` (4×FP32 add)
     pub fn addps_rr(&mut self, dst: u8, src: u8) {
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
         self.emit(0x0F);
         self.emit(0x58);
         self.modrm(3, dst & 7, src & 7);
@@ -815,6 +823,7 @@ impl X86Emitter {
 
     /// `subps xmm_dst, xmm_src` (4×FP32 sub)
     pub fn subps_rr(&mut self, dst: u8, src: u8) {
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
         self.emit(0x0F);
         self.emit(0x5C);
         self.modrm(3, dst & 7, src & 7);
@@ -822,8 +831,38 @@ impl X86Emitter {
 
     /// `mulps xmm_dst, xmm_src` (4×FP32 mul)
     pub fn mulps_rr(&mut self, dst: u8, src: u8) {
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
         self.emit(0x0F);
         self.emit(0x59);
+        self.modrm(3, dst & 7, src & 7);
+    }
+
+    /// Three-operand VEX.128 encoding for packed FP32 arithmetic (0F opcode map).
+    pub(crate) fn avx_ps_rrr(&mut self, opcode: u8, dst: u8, lhs: u8, rhs: u8) {
+        let r = (!dst & 8) << 4;
+        let vvvv = (!lhs & 0xF) << 3;
+        if rhs < 8 {
+            self.buf.extend_from_slice(&[0xc5, r | vvvv, opcode]);
+        } else {
+            self.buf.extend_from_slice(&[0xc4, r | 0x41, vvvv, opcode]);
+        }
+        self.modrm(3, dst & 7, rhs & 7);
+    }
+
+    /// Three-operand VEX.128 packed FP32 arithmetic with a memory source.
+    pub(crate) fn avx_ps_rrm(&mut self, opcode: u8, dst: u8, lhs: u8, base: Reg64, disp: i32) {
+        let r = (!dst & 8) << 4;
+        let b = (base.hi() ^ 1) << 5;
+        let vvvv = (!lhs & 0xf) << 3;
+        self.buf
+            .extend_from_slice(&[0xc4, r | b | 0x41, vvvv, opcode]);
+        self.emit_mem_disp(dst & 7, base, disp);
+    }
+
+    /// Two-operand SSE encoding for packed FP32 arithmetic (0F opcode map).
+    pub(crate) fn sse_ps_rr(&mut self, opcode: u8, dst: u8, src: u8) {
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.buf.extend_from_slice(&[0x0f, opcode]);
         self.modrm(3, dst & 7, src & 7);
     }
 
@@ -854,6 +893,31 @@ impl X86Emitter {
         self.emit(0x0F);
         self.emit(0xB7);
         self.emit_mem_disp(dst.lo(), base, disp);
+    }
+
+    /// `movzx dst32, src16`
+    pub fn movzx_rr16(&mut self, dst: Reg64, src: Reg64) {
+        self.rex(false, dst.hi(), 0, src.hi());
+        self.emit(0x0F);
+        self.emit(0xB7);
+        self.modrm(3, dst.lo(), src.lo());
+    }
+
+    /// `movsx dst32, src16`
+    pub fn movsx_rr16(&mut self, dst: Reg64, src: Reg64) {
+        self.rex(false, dst.hi(), 0, src.hi());
+        self.emit(0x0F);
+        self.emit(0xBF);
+        self.modrm(3, dst.lo(), src.lo());
+    }
+
+    /// `add dst16, 1`
+    pub fn add_one16(&mut self, dst: Reg64) {
+        self.emit(0x66);
+        self.rex(false, 0, 0, dst.hi());
+        self.emit(0x83);
+        self.modrm(3, 0, dst.lo());
+        self.emit(1);
     }
 
     /// `mov word ptr [base + disp32], src16` (stores 16-bit VU VI register)
@@ -915,6 +979,14 @@ impl X86Emitter {
         self.rex(false, (xmm >> 3) & 1, 0, base.hi());
         self.emit(0x0F);
         self.emit(0x10);
+        self.emit_mem_disp(xmm & 7, base, disp);
+    }
+
+    /// `vbroadcastss xmm, [base + disp]` (AVX, VEX.128.66.0F38.W0)
+    pub fn vbroadcastss_load(&mut self, xmm: u8, base: Reg64, disp: i32) {
+        // VEX encodes the register extension bits inverted.
+        let prefix = 0xe2 ^ (((xmm >> 3) & 1) << 7) ^ (base.hi() << 5);
+        self.buf.extend_from_slice(&[0xc4, prefix, 0x79, 0x18]);
         self.emit_mem_disp(xmm & 7, base, disp);
     }
 

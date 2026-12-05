@@ -109,6 +109,7 @@ pub struct Vu1NativeJit {
     blocks: Box<[Option<CompiledVuBlock>; VU_BLOCK_SLOTS]>,
     block_body_ptrs: Box<[usize; VU_BLOCK_SLOTS]>,
     cached_code_gen: u64,
+    cached_data_mask: u32,
     code_has_q_ops: bool,
     code_has_p_ops: bool,
     code_has_clip_ops: bool,
@@ -207,6 +208,7 @@ impl Vu1NativeJit {
             blocks: Box::new([None; VU_BLOCK_SLOTS]),
             block_body_ptrs: Box::new([0usize; VU_BLOCK_SLOTS]),
             cached_code_gen: u64::MAX,
+            cached_data_mask: 0,
             code_has_q_ops: true,
             code_has_p_ops: false,
             code_has_clip_ops: false,
@@ -241,13 +243,15 @@ impl Vu1NativeJit {
     }
 
     fn sync_code_gen(&mut self, vu: &VuUnit) {
-        if self.cached_code_gen == vu.code_gen {
+        let data_mask = (vu.data_mem().len() - 1) as u32;
+        if self.cached_code_gen == vu.code_gen && self.cached_data_mask == data_mask {
             return;
         }
         self.blocks.fill(None);
         self.block_body_ptrs.fill(0);
         self.code_cache.reset();
         self.cached_code_gen = vu.code_gen;
+        self.cached_data_mask = data_mask;
 
         // Scan VU1 Code Memory once per MPG upload (~5 us) to elide unused Q/P/MAC tracking!
         let code = vu.code_mem();
@@ -848,10 +852,13 @@ impl Vu1NativeJit {
             false
         };
 
-        // Static per-block hot-VF register pinning into `XMM8..XMM15` (8 full 128-bit SSE regs!).
-        // Loaded ONCE at block entry (`loop_top_pos`) and flushed ONCE on block exit; self-loops
-        // jump directly to `self_loop_inner_pos` keeping all 8 hot VFs live across iterations!
-        let pins = VfPinMap::analyze(&block_insns[..block_len], is_self_loop_block);
+        // Load pinned VF and VI registers at block entry. Self-loops can jump past
+        // these loads and keep the registers live across iterations.
+        let pins = VuRegisterMap::analyze(
+            &block_insns[..block_len],
+            is_self_loop_block,
+            self.cached_data_mask,
+        );
         pins.emit_load_all(&mut em);
         let self_loop_inner_pos = em.pos();
 
@@ -948,11 +955,11 @@ impl Vu1NativeJit {
             if !ended_with_branch {
                 em.store32_imm(Reg64::Rbx, OFF_NEXT_PC, pc as u32);
             }
-            pins.emit_flush_written(&mut em);
+            pins.emit_flush(&mut em);
         } else if self_loop_target {
             // Tight self-loop chaining inside W^X memory: if `ctx.next_pc == start_pc` and
             // `ctx.executed_insns < ctx.budget`, jump straight back to `self_loop_inner_pos`
-            // keeping all 8 pinned VFs in `XMM8..XMM15` with ZERO memory flush/reload!
+            // keeping the pinned registers live.
             em.load32(Reg64::Rax, Reg64::Rbx, OFF_NEXT_PC);
             em.cmp_ri32(Reg64::Rax, start_pc as u32);
             let exit_ne = em.jcc_rel32(Jcc::Ne);
@@ -960,13 +967,13 @@ impl Vu1NativeJit {
             em.cmp_rr32(Reg64::R13, Reg64::Rcx);
             em.jcc_to(Jcc::L, self_loop_inner_pos);
             em.patch_here(exit_ne);
-            pins.emit_flush_written(&mut em);
+            pins.emit_flush(&mut em);
             self.stats.self_loops_compiled += 1;
         } else {
             if !ended_with_branch {
                 em.store32_imm(Reg64::Rbx, OFF_NEXT_PC, pc as u32);
             }
-            pins.emit_flush_written(&mut em);
+            pins.emit_flush(&mut em);
         }
 
         if !ended_with_stop {
@@ -1015,7 +1022,7 @@ impl Vu1NativeJit {
     fn emit_single_vliw(
         &mut self,
         em: &mut X86Emitter,
-        pins: &VfPinMap,
+        pins: &VuRegisterMap,
         upper: u32,
         lower: u32,
         next_seq: u16,
@@ -1095,7 +1102,7 @@ impl Vu1NativeJit {
     fn emit_vliw_with_branch(
         &mut self,
         em: &mut X86Emitter,
-        pins: &VfPinMap,
+        pins: &VuRegisterMap,
         upper: u32,
         lower: u32,
         pc: u16,
@@ -1126,33 +1133,33 @@ impl Vu1NativeJit {
                 // BAL it, imm11
                 if it != 0 {
                     em.mov_ri32(Reg64::Rax, fallthrough as u32);
-                    em.store16(Reg64::R15, it * 2, Reg64::Rax);
+                    pins.store_vi(em, it, Reg64::Rax);
                 }
                 em.store32_imm(Reg64::Rbx, OFF_NEXT_PC, target_imm as u32);
                 (Some(target_imm), false)
             }
             0x24 => {
                 // JR is
-                em.load16_zx(Reg64::Rax, Reg64::R15, is * 2);
+                pins.load_vi(em, Reg64::Rax, is);
                 em.and_ri32(Reg64::Rax, code_mask as u32);
                 em.store32(Reg64::Rbx, OFF_NEXT_PC, Reg64::Rax);
                 (None, false)
             }
             0x25 => {
                 // JALR it, is (read `is` before writing `it`!)
-                em.load16_zx(Reg64::Rax, Reg64::R15, is * 2);
+                pins.load_vi(em, Reg64::Rax, is);
                 em.and_ri32(Reg64::Rax, code_mask as u32);
                 if it != 0 {
                     em.mov_ri32(Reg64::Rcx, fallthrough as u32);
-                    em.store16(Reg64::R15, it * 2, Reg64::Rcx);
+                    pins.store_vi(em, it, Reg64::Rcx);
                 }
                 em.store32(Reg64::Rbx, OFF_NEXT_PC, Reg64::Rax);
                 (None, false)
             }
             0x28 | 0x29 => {
                 // IBEQ / IBNE it, is, imm11
-                em.load16_zx(Reg64::Rax, Reg64::R15, is * 2);
-                em.load16_zx(Reg64::Rcx, Reg64::R15, it * 2);
+                pins.load_vi(em, Reg64::Rax, is);
+                pins.load_vi(em, Reg64::Rcx, it);
                 em.cmp_rr32(Reg64::Rax, Reg64::Rcx);
                 let cc = if top == 0x28 { Jcc::E } else { Jcc::Ne };
                 emit_cond_next_pc(em, cc, target_imm, fallthrough);
@@ -1160,7 +1167,7 @@ impl Vu1NativeJit {
             }
             0x2C..=0x2F => {
                 // IBLTZ / IBGTZ / IBLEZ / IBGEZ is, imm11 (signed 16-bit comparison vs 0)
-                em.load16_sx(Reg64::Rax, Reg64::R15, is * 2);
+                pins.load_vi_signed(em, Reg64::Rax, is);
                 em.cmp_ri32(Reg64::Rax, 0);
                 let cc = match top {
                     0x2C => Jcc::L,
@@ -1181,17 +1188,17 @@ impl Vu1NativeJit {
     fn emit_upper_or_slow(
         &mut self,
         em: &mut X86Emitter,
-        pins: &VfPinMap,
+        pins: &VuRegisterMap,
         upper: u32,
         needs_mac: bool,
     ) {
         if !needs_mac && emit_vu_upper_native(em, pins, upper) {
             return;
         }
-        // Fallback: spill live `ACC` (`xmm7`) + written pinned VFs, call helper, reload all
+        // Synchronize pinned registers before calling into the interpreter.
         self.stats.slow_upper_calls += 1;
         emit_store_acc(em);
-        pins.emit_flush_written(em);
+        pins.emit_flush(em);
         em.mov_rr64(Reg64::Rdi, Reg64::Rbx);
         em.mov_ri32(Reg64::Rsi, upper);
         em.load64(Reg64::Rax, Reg64::Rbx, OFF_SLOW_UPPER);
@@ -1203,17 +1210,17 @@ impl Vu1NativeJit {
     fn emit_lower_non_branch_or_slow(
         &mut self,
         em: &mut X86Emitter,
-        pins: &VfPinMap,
+        pins: &VuRegisterMap,
         lower: u32,
         next_seq: u16,
     ) {
         if emit_vu_lower_native(em, pins, lower) {
             return;
         }
-        // Fallback: spill live `ACC` (`xmm7`) + written pinned VFs, call helper, reload all
+        // Synchronize pinned registers before calling into the interpreter.
         self.stats.slow_lower_calls += 1;
         emit_store_acc(em);
-        pins.emit_flush_written(em);
+        pins.emit_flush(em);
         em.mov_rr64(Reg64::Rdi, Reg64::Rbx);
         em.mov_ri32(Reg64::Rsi, lower);
         em.mov_ri32(Reg64::Rdx, next_seq as u32);
@@ -1556,8 +1563,17 @@ fn emit_store_vf_masked(em: &mut X86Emitter, base: Reg64, disp: i32, xmm: u8, de
 
 /// Broadcasts a 32-bit scalar float stored at `[Rbx + ctx_off]` into all 4 lanes of `xmm`.
 fn emit_load_scalar_broadcast(em: &mut X86Emitter, xmm: u8, ctx_off: i32) {
-    em.movss_load(xmm, Reg64::Rbx, ctx_off);
-    em.shufps_rri(xmm, xmm, 0x00);
+    emit_broadcast_mem(em, xmm, Reg64::Rbx, ctx_off);
+}
+
+fn emit_broadcast_mem(em: &mut X86Emitter, xmm: u8, base: Reg64, offset: i32) {
+    if std::is_x86_feature_detected!("avx") {
+        em.vbroadcastss_load(xmm, base, offset);
+    } else {
+        // Needs hardware coverage on CPUs without AVX.
+        em.movss_load(xmm, base, offset);
+        em.shufps_rri(xmm, xmm, 0x00);
+    }
 }
 
 /// Broadcasts a constant 32-bit immediate float/int `bits` into all 4 lanes of `xmm`.
@@ -1567,20 +1583,30 @@ fn emit_const_broadcast(em: &mut X86Emitter, xmm: u8, bits: u32) {
     em.shufps_rri(xmm, xmm, 0x00);
 }
 
-/// Per-block static hot-VF register pinning into `XMM8..XMM15` (8 full 128-bit SSE regs!).
+/// Per-block register assignments for VF values and frequently used VI addresses.
 #[derive(Clone, Copy)]
-struct VfPinMap {
+struct VuRegisterMap {
     vf_to_xmm: [u8; 32],
     slots: [(u8, bool); 8],
     count: usize,
+    vi_to_host: [Option<VuViPin>; 16],
+    data_mask: u32,
 }
 
-impl VfPinMap {
-    fn analyze(insns: &[(u16, u32, u32)], is_self_loop: bool) -> Self {
+#[derive(Clone, Copy)]
+struct VuViPin {
+    reg: Reg64,
+    byte_offset: bool,
+}
+
+impl VuRegisterMap {
+    fn analyze(insns: &[(u16, u32, u32)], is_self_loop: bool, data_mask: u32) -> Self {
         let mut map = Self {
             vf_to_xmm: [0; 32],
             slots: [(0, false); 8],
             count: 0,
+            vi_to_host: Self::analyze_vi(insns, is_self_loop),
+            data_mask,
         };
         if !host_has_sse41() || (!is_self_loop && insns.len() < 6) {
             return map;
@@ -1679,32 +1705,176 @@ impl VfPinMap {
         map
     }
 
+    fn analyze_vi(insns: &[(u16, u32, u32)], is_self_loop: bool) -> [Option<VuViPin>; 16] {
+        let mut uses = [0u16; 16];
+        let mut addresses = [0u16; 16];
+        for &(_, lower, upper) in insns {
+            if upper >> 31 != 0 || lower == 0 {
+                continue;
+            }
+            let is = ((lower >> 11) & 15) as usize;
+            let it = ((lower >> 16) & 15) as usize;
+            match (lower >> 25) & 0x7F {
+                0x00 | 0x04 | 0x05 => {
+                    uses[is] += 1;
+                    addresses[is] += 1;
+                }
+                0x01 => {
+                    uses[it] += 1;
+                    addresses[it] += 1;
+                }
+                0x40 if (lower & 0x3F) >= 0x3C => {
+                    let sub = (((lower >> 6) & 0x1F) << 2) | (lower & 3);
+                    match sub {
+                        0x34 | 0x36 => uses[is] += 2, // LQI / LQD read and update the address.
+                        0x35 | 0x37 => uses[it] += 2, // SQI / SQD.
+                        0x3E | 0x3F | 0x6C => uses[is] += 1,
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut vi_to_host = [None; 16];
+        let min_uses = if is_self_loop { 2 } else { 3 };
+        for reg in [Reg64::R8, Reg64::R9, Reg64::R10, Reg64::R11] {
+            let (vi, &count) = uses
+                .iter()
+                .enumerate()
+                .skip(1)
+                .max_by_key(|&(_, count)| count)
+                .unwrap();
+            if count < min_uses {
+                break;
+            }
+            // Repeated base+displacement operations can use the scaled VI
+            // directly. Other VI uses still observe the original 16-bit value.
+            let byte_offset = addresses[vi] >= 3 && addresses[vi] == count;
+            vi_to_host[vi] = Some(VuViPin { reg, byte_offset });
+            uses[vi] = 0;
+        }
+        vi_to_host
+    }
+
     #[inline]
     fn emit_load_all(&self, em: &mut X86Emitter) {
         for (i, &(vf, _)) in self.slots.iter().enumerate().take(self.count) {
             em.movups_load(8 + (i as u8), Reg64::R12, (vf as i32) * 16);
         }
+        for (vi, &pin) in self.vi_to_host.iter().enumerate() {
+            if let Some(pin) = pin {
+                em.load16_zx(pin.reg, Reg64::R15, vi as i32 * 2);
+                if pin.byte_offset {
+                    em.shl_ri32(pin.reg, 4);
+                }
+            }
+        }
     }
 
     #[inline]
-    fn emit_flush_written(&self, em: &mut X86Emitter) {
+    fn emit_flush(&self, em: &mut X86Emitter) {
         for (i, &(vf, is_written)) in self.slots.iter().enumerate().take(self.count) {
             if is_written {
                 em.movups_store(Reg64::R12, (vf as i32) * 16, 8 + (i as u8));
             }
         }
+        // Blocks can use different assignments and the C ABI can clobber R8..R11.
+        for (vi, &pin) in self.vi_to_host.iter().enumerate() {
+            if let Some(pin) = pin {
+                let reg = if pin.byte_offset {
+                    em.mov_rr32(Reg64::Rax, pin.reg);
+                    em.shr_ri32(Reg64::Rax, 4);
+                    Reg64::Rax
+                } else {
+                    pin.reg
+                };
+                em.store16(Reg64::R15, vi as i32 * 2, reg);
+            }
+        }
+    }
+
+    fn load_vi(&self, em: &mut X86Emitter, dst: Reg64, vi: i32) {
+        if let Some(pin) = self.vi_to_host[vi as usize] {
+            em.mov_rr32(dst, pin.reg);
+            if pin.byte_offset {
+                em.shr_ri32(dst, 4);
+            }
+        } else {
+            em.load16_zx(dst, Reg64::R15, vi * 2);
+        }
+    }
+
+    fn load_vi_signed(&self, em: &mut X86Emitter, dst: Reg64, vi: i32) {
+        if let Some(pin) = self.vi_to_host[vi as usize] {
+            if pin.byte_offset {
+                // The sign bit of the guest VI is bit 19 in the scaled value.
+                em.mov_rr32(dst, pin.reg);
+                em.shl_ri32(dst, 12);
+                em.sar_ri32(dst, 16);
+            } else {
+                em.movsx_rr16(dst, pin.reg);
+            }
+        } else {
+            em.load16_sx(dst, Reg64::R15, vi * 2);
+        }
+    }
+
+    fn store_vi(&self, em: &mut X86Emitter, vi: i32, src: Reg64) {
+        if let Some(pin) = self.vi_to_host[vi as usize] {
+            em.movzx_rr16(pin.reg, src);
+            if pin.byte_offset {
+                em.shl_ri32(pin.reg, 4);
+            }
+        } else {
+            em.store16(Reg64::R15, vi * 2, src);
+        }
+    }
+
+    fn load_vi_post_inc(&self, em: &mut X86Emitter, vi: i32) {
+        self.load_vi(em, Reg64::Rax, vi);
+        if let Some(pin) = self.vi_to_host[vi as usize] {
+            if pin.byte_offset {
+                em.add_ri32(pin.reg, 16);
+                em.and_ri32(pin.reg, 0x000f_fff0);
+            } else {
+                // Keep the upper half zero while wrapping the 16-bit VI address.
+                em.add_one16(pin.reg);
+            }
+        } else if vi != 0 {
+            em.mov_rr32(Reg64::Rdx, Reg64::Rax);
+            em.add_ri32(Reg64::Rdx, 1);
+            em.store16(Reg64::R15, vi * 2, Reg64::Rdx);
+        }
     }
 
     #[inline]
     fn emit_load(&self, em: &mut X86Emitter, xmm_dst: u8, vf: i32) {
-        if (1..32).contains(&vf) {
-            let pin = self.vf_to_xmm[vf as usize];
-            if pin != 0 {
-                em.movaps_rr(xmm_dst, pin);
-                return;
-            }
+        let src = self.read_vf(em, xmm_dst, vf);
+        if src != xmm_dst {
+            em.movaps_rr(xmm_dst, src);
         }
-        em.movups_load(xmm_dst, Reg64::R12, vf * 16);
+    }
+
+    /// Select a source register for an instruction that only reads this operand.
+    fn read_vf(&self, em: &mut X86Emitter, scratch: u8, vf: i32) -> u8 {
+        let reg = self.vf_to_xmm[vf as usize];
+        if reg != 0 {
+            reg
+        } else {
+            em.movups_load(scratch, Reg64::R12, vf * 16);
+            scratch
+        }
+    }
+
+    /// Read a VU memory qword at R14 + Rax into the destination VF.
+    fn load_vf_qword(&self, em: &mut X86Emitter, vf: i32, dest: u8) {
+        let reg = self.vf_to_xmm[vf as usize];
+        if dest == 0xF && reg != 0 {
+            em.movups_load_indexed(reg, Reg64::R14, Reg64::Rax);
+        } else {
+            em.movups_load_indexed(0, Reg64::R14, Reg64::Rax);
+            self.emit_store(em, vf, 0, dest);
+        }
     }
 
     #[inline]
@@ -1732,8 +1902,7 @@ impl VfPinMap {
         if pin != 0 {
             em.pshufd_rri(dst, pin, shuffle);
         } else {
-            em.movss_load(dst, Reg64::R12, vf * 16 + ((lane & 3) as i32) * 4);
-            em.shufps_rri(dst, dst, 0);
+            emit_broadcast_mem(em, dst, Reg64::R12, vf * 16 + ((lane & 3) as i32) * 4);
         }
     }
 
@@ -1770,8 +1939,150 @@ impl VfPinMap {
     }
 }
 
-/// Lowers VU Upper floating-point vector ops to native SSE2. Returns `false` if slow helper needed.
-fn emit_vu_upper_native(em: &mut X86Emitter, pins: &VfPinMap, upper: u32) -> bool {
+fn emit_vu_arithmetic(em: &mut X86Emitter, pins: &VuRegisterMap, upper: u32) -> bool {
+    enum Operand {
+        Lane,
+        Scalar(i32),
+        Vector,
+    }
+    enum Operation {
+        Binary(u8),
+        Madd,
+        Msub,
+    }
+    use Operand::{Lane, Scalar, Vector};
+    use Operation::{Binary, Madd, Msub};
+
+    const ADD: u8 = 0x58;
+    const MUL: u8 = 0x59;
+    const SUB: u8 = 0x5c;
+    const MIN: u8 = 0x5d;
+    const MAX: u8 = 0x5f;
+
+    let primary = upper & 0x3f;
+    let to_acc = primary >= 0x3c;
+    let opcode = if to_acc {
+        (((upper >> 6) & 0x1f) << 2) | (primary & 3)
+    } else {
+        primary
+    };
+    let (op, operand) = match opcode {
+        0x00..=0x03 => (Binary(ADD), Lane),
+        0x04..=0x07 => (Binary(SUB), Lane),
+        0x08..=0x0b => (Madd, Lane),
+        0x0c..=0x0f => (Msub, Lane),
+        0x10..=0x13 if !to_acc => (Binary(MAX), Lane),
+        0x14..=0x17 if !to_acc => (Binary(MIN), Lane),
+        0x18..=0x1b => (Binary(MUL), Lane),
+        0x1c => (Binary(MUL), Scalar(OFF_Q_VAL)),
+        0x1d if !to_acc => (Binary(MAX), Scalar(OFF_I_REG)),
+        0x1e => (Binary(MUL), Scalar(OFF_I_REG)),
+        0x1f if !to_acc => (Binary(MIN), Scalar(OFF_I_REG)),
+        0x20 => (Binary(ADD), Scalar(OFF_Q_VAL)),
+        0x21 => (Madd, Scalar(OFF_Q_VAL)),
+        0x22 => (Binary(ADD), Scalar(OFF_I_REG)),
+        0x23 => (Madd, Scalar(OFF_I_REG)),
+        0x24 => (Binary(SUB), Scalar(OFF_Q_VAL)),
+        0x25 => (Msub, Scalar(OFF_Q_VAL)),
+        0x26 => (Binary(SUB), Scalar(OFF_I_REG)),
+        0x27 => (Msub, Scalar(OFF_I_REG)),
+        0x28 => (Binary(ADD), Vector),
+        0x29 => (Madd, Vector),
+        0x2a => (Binary(MUL), Vector),
+        0x2b if !to_acc => (Binary(MAX), Vector),
+        0x2c => (Binary(SUB), Vector),
+        0x2d => (Msub, Vector),
+        0x2f if !to_acc => (Binary(MIN), Vector),
+        _ => return false,
+    };
+    let fd = ((upper >> 6) & 31) as i32;
+    let mask = ((upper >> 21) & 15) as u8;
+    if mask == 0 || (!to_acc && fd == 0) {
+        return true;
+    }
+    let fs = ((upper >> 11) & 31) as i32;
+    let ft = ((upper >> 16) & 31) as i32;
+    let avx = std::is_x86_feature_detected!("avx");
+    let lhs = if avx {
+        pins.read_vf(em, 0, fs)
+    } else {
+        pins.emit_load(em, 0, fs);
+        0
+    };
+    let use_memory = avx && matches!(operand, Vector) && pins.vf_to_xmm[ft as usize] == 0;
+    let rhs = match operand {
+        Lane => {
+            pins.emit_broadcast(em, 1, ft, opcode);
+            1
+        }
+        Scalar(offset) => {
+            emit_load_scalar_broadcast(em, 1, offset);
+            1
+        }
+        Vector if use_memory => 1,
+        Vector => pins.read_vf(em, 1, ft),
+    };
+
+    let result = if avx {
+        let dst = match (mask, to_acc) {
+            (15, true) => 7,
+            (15, false) => pins.vf_to_xmm[fd as usize],
+            _ => 0,
+        };
+        let mut arithmetic = |opcode, dst| {
+            if use_memory {
+                em.avx_ps_rrm(opcode, dst, lhs, Reg64::R12, ft * 16);
+            } else {
+                em.avx_ps_rrr(opcode, dst, lhs, rhs);
+            }
+        };
+        match op {
+            Binary(code) => arithmetic(code, dst),
+            Madd => {
+                arithmetic(MUL, 0);
+                em.avx_ps_rrr(ADD, dst, 0, 7);
+            }
+            Msub => {
+                arithmetic(MUL, 0);
+                em.avx_ps_rrr(SUB, dst, 7, 0);
+            }
+        }
+        if dst != 0 {
+            return true;
+        }
+        0
+    } else {
+        match op {
+            Binary(code) => {
+                em.sse_ps_rr(code, 0, rhs);
+                0
+            }
+            Madd => {
+                em.mulps_rr(0, rhs);
+                em.addps_rr(0, 7);
+                0
+            }
+            Msub => {
+                em.mulps_rr(0, rhs);
+                em.movaps_rr(1, 7);
+                em.subps_rr(1, 0);
+                1
+            }
+        }
+    };
+    if to_acc {
+        emit_store_acc_masked(em, result, mask);
+    } else {
+        pins.emit_store(em, fd, result, mask);
+    }
+    true
+}
+
+/// Lowers VU Upper floating-point vector ops. Returns `false` if a slow helper is needed.
+fn emit_vu_upper_native(em: &mut X86Emitter, pins: &VuRegisterMap, upper: u32) -> bool {
+    if emit_vu_arithmetic(em, pins, upper) {
+        return true;
+    }
     let dest = ((upper >> 21) & 0xF) as u8;
     let ft = ((upper >> 16) & 0x1F) as i32;
     let fs = ((upper >> 11) & 0x1F) as i32;
@@ -1779,227 +2090,6 @@ fn emit_vu_upper_native(em: &mut X86Emitter, pins: &VfPinMap, upper: u32) -> boo
     let op6 = upper & 0x3F;
 
     match op6 {
-        // ADDbc / SUBbc / MADDbc / MSUBbc
-        0x00..=0x03 => {
-            if fd != 0 {
-                pins.emit_load(em, 0, fs);
-                pins.emit_broadcast(em, 1, ft, op6);
-                em.addps_rr(0, 1);
-                pins.emit_store(em, fd, 0, dest);
-            }
-        }
-        0x04..=0x07 => {
-            if fd != 0 {
-                pins.emit_load(em, 0, fs);
-                pins.emit_broadcast(em, 1, ft, op6);
-                em.subps_rr(0, 1);
-                pins.emit_store(em, fd, 0, dest);
-            }
-        }
-        0x08..=0x0B => {
-            if fd != 0 {
-                pins.emit_load(em, 0, fs);
-                pins.emit_broadcast(em, 1, ft, op6);
-                em.mulps_rr(0, 1);
-                em.addps_rr(0, 7);
-                pins.emit_store(em, fd, 0, dest);
-            }
-        }
-        0x0C..=0x0F => {
-            if fd != 0 {
-                pins.emit_load(em, 1, fs);
-                pins.emit_broadcast(em, 2, ft, op6);
-                em.mulps_rr(1, 2);
-                em.movaps_rr(0, 7);
-                em.subps_rr(0, 1);
-                pins.emit_store(em, fd, 0, dest);
-            }
-        }
-        // MAXbc / MINIbc
-        0x10..=0x13 => {
-            if fd != 0 {
-                pins.emit_load(em, 0, fs);
-                pins.emit_broadcast(em, 1, ft, op6);
-                em.maxps_rr(0, 1);
-                pins.emit_store(em, fd, 0, dest);
-            }
-        }
-        0x14..=0x17 => {
-            if fd != 0 {
-                pins.emit_load(em, 0, fs);
-                pins.emit_broadcast(em, 1, ft, op6);
-                em.minps_rr(0, 1);
-                pins.emit_store(em, fd, 0, dest);
-            }
-        }
-        // MULbc
-        0x18..=0x1B => {
-            if fd != 0 {
-                pins.emit_load(em, 0, fs);
-                pins.emit_broadcast(em, 1, ft, op6);
-                em.mulps_rr(0, 1);
-                pins.emit_store(em, fd, 0, dest);
-            }
-        }
-        // MULq
-        0x1C => {
-            if fd != 0 {
-                pins.emit_load(em, 0, fs);
-                emit_load_scalar_broadcast(em, 1, OFF_Q_VAL);
-                em.mulps_rr(0, 1);
-                pins.emit_store(em, fd, 0, dest);
-            }
-        }
-        // MAXi
-        0x1D => {
-            if fd != 0 {
-                pins.emit_load(em, 0, fs);
-                emit_load_scalar_broadcast(em, 1, OFF_I_REG);
-                em.maxps_rr(0, 1);
-                pins.emit_store(em, fd, 0, dest);
-            }
-        }
-        // MULi
-        0x1E => {
-            if fd != 0 {
-                pins.emit_load(em, 0, fs);
-                emit_load_scalar_broadcast(em, 1, OFF_I_REG);
-                em.mulps_rr(0, 1);
-                pins.emit_store(em, fd, 0, dest);
-            }
-        }
-        // MINIi
-        0x1F => {
-            if fd != 0 {
-                pins.emit_load(em, 0, fs);
-                emit_load_scalar_broadcast(em, 1, OFF_I_REG);
-                em.minps_rr(0, 1);
-                pins.emit_store(em, fd, 0, dest);
-            }
-        }
-        // ADDq / MADDq / ADDi / MADDi / SUBq / MSUBq / SUBi / MSUBi
-        0x20 => {
-            if fd != 0 {
-                pins.emit_load(em, 0, fs);
-                emit_load_scalar_broadcast(em, 1, OFF_Q_VAL);
-                em.addps_rr(0, 1);
-                pins.emit_store(em, fd, 0, dest);
-            }
-        }
-        0x21 => {
-            if fd != 0 {
-                pins.emit_load(em, 0, fs);
-                emit_load_scalar_broadcast(em, 1, OFF_Q_VAL);
-                em.mulps_rr(0, 1);
-                em.addps_rr(0, 7);
-                pins.emit_store(em, fd, 0, dest);
-            }
-        }
-        0x22 => {
-            if fd != 0 {
-                pins.emit_load(em, 0, fs);
-                emit_load_scalar_broadcast(em, 1, OFF_I_REG);
-                em.addps_rr(0, 1);
-                pins.emit_store(em, fd, 0, dest);
-            }
-        }
-        0x23 => {
-            if fd != 0 {
-                pins.emit_load(em, 0, fs);
-                emit_load_scalar_broadcast(em, 1, OFF_I_REG);
-                em.mulps_rr(0, 1);
-                em.addps_rr(0, 7);
-                pins.emit_store(em, fd, 0, dest);
-            }
-        }
-        0x24 => {
-            if fd != 0 {
-                pins.emit_load(em, 0, fs);
-                emit_load_scalar_broadcast(em, 1, OFF_Q_VAL);
-                em.subps_rr(0, 1);
-                pins.emit_store(em, fd, 0, dest);
-            }
-        }
-        0x25 => {
-            if fd != 0 {
-                pins.emit_load(em, 1, fs);
-                emit_load_scalar_broadcast(em, 2, OFF_Q_VAL);
-                em.mulps_rr(1, 2);
-                em.movaps_rr(0, 7);
-                em.subps_rr(0, 1);
-                pins.emit_store(em, fd, 0, dest);
-            }
-        }
-        0x26 => {
-            if fd != 0 {
-                pins.emit_load(em, 0, fs);
-                emit_load_scalar_broadcast(em, 1, OFF_I_REG);
-                em.subps_rr(0, 1);
-                pins.emit_store(em, fd, 0, dest);
-            }
-        }
-        0x27 => {
-            if fd != 0 {
-                pins.emit_load(em, 1, fs);
-                emit_load_scalar_broadcast(em, 2, OFF_I_REG);
-                em.mulps_rr(1, 2);
-                em.movaps_rr(0, 7);
-                em.subps_rr(0, 1);
-                pins.emit_store(em, fd, 0, dest);
-            }
-        }
-        // ADD / MADD / MUL / MAX / SUB / MSUB / OPMSUB / MINI
-        0x28 => {
-            if fd != 0 {
-                pins.emit_load(em, 0, fs);
-                pins.emit_load(em, 1, ft);
-                em.addps_rr(0, 1);
-                pins.emit_store(em, fd, 0, dest);
-            }
-        }
-        0x29 => {
-            if fd != 0 {
-                pins.emit_load(em, 0, fs);
-                pins.emit_load(em, 1, ft);
-                em.mulps_rr(0, 1);
-                em.addps_rr(0, 7);
-                pins.emit_store(em, fd, 0, dest);
-            }
-        }
-        0x2A => {
-            if fd != 0 {
-                pins.emit_load(em, 0, fs);
-                pins.emit_load(em, 1, ft);
-                em.mulps_rr(0, 1);
-                pins.emit_store(em, fd, 0, dest);
-            }
-        }
-        0x2B => {
-            if fd != 0 {
-                pins.emit_load(em, 0, fs);
-                pins.emit_load(em, 1, ft);
-                em.maxps_rr(0, 1);
-                pins.emit_store(em, fd, 0, dest);
-            }
-        }
-        0x2C => {
-            if fd != 0 {
-                pins.emit_load(em, 0, fs);
-                pins.emit_load(em, 1, ft);
-                em.subps_rr(0, 1);
-                pins.emit_store(em, fd, 0, dest);
-            }
-        }
-        0x2D => {
-            if fd != 0 {
-                pins.emit_load(em, 1, fs);
-                pins.emit_load(em, 2, ft);
-                em.mulps_rr(1, 2);
-                em.movaps_rr(0, 7);
-                em.subps_rr(0, 1);
-                pins.emit_store(em, fd, 0, dest);
-            }
-        }
         0x2E => {
             // OPMSUB: fd.xyz = ACC.xyz - (fs.yzx * ft.zxy)
             if fd != 0 {
@@ -2013,47 +2103,10 @@ fn emit_vu_upper_native(em: &mut X86Emitter, pins: &VfPinMap, upper: u32) -> boo
                 pins.emit_store(em, fd, 0, 0xE);
             }
         }
-        0x2F => {
-            if fd != 0 {
-                pins.emit_load(em, 0, fs);
-                pins.emit_load(em, 1, ft);
-                em.minps_rr(0, 1);
-                pins.emit_store(em, fd, 0, dest);
-            }
-        }
         // Special2 (0x3C..=0x3F)
         0x3C..=0x3F => {
             let sub = (((upper >> 6) & 0x1F) << 2) | (op6 & 3);
             match sub {
-                // ADDAbc / SUBAbc
-                0x00..=0x03 => {
-                    pins.emit_load(em, 0, fs);
-                    pins.emit_broadcast(em, 1, ft, sub);
-                    em.addps_rr(0, 1);
-                    emit_store_acc_masked(em, 0, dest);
-                }
-                0x04..=0x07 => {
-                    pins.emit_load(em, 0, fs);
-                    pins.emit_broadcast(em, 1, ft, sub);
-                    em.subps_rr(0, 1);
-                    emit_store_acc_masked(em, 0, dest);
-                }
-                // MADDAbc / MSUBAbc
-                0x08..=0x0B => {
-                    pins.emit_load(em, 0, fs);
-                    pins.emit_broadcast(em, 1, ft, sub);
-                    em.mulps_rr(0, 1);
-                    em.addps_rr(0, 7);
-                    emit_store_acc_masked(em, 0, dest);
-                }
-                0x0C..=0x0F => {
-                    pins.emit_load(em, 1, fs);
-                    pins.emit_broadcast(em, 2, ft, sub);
-                    em.mulps_rr(1, 2);
-                    em.movaps_rr(0, 7);
-                    em.subps_rr(0, 1);
-                    emit_store_acc_masked(em, 0, dest);
-                }
                 // ITOF0 / ITOF4 / ITOF12 / ITOF15
                 0x10..=0x13 => {
                     if ft != 0 {
@@ -2088,20 +2141,6 @@ fn emit_vu_upper_native(em: &mut X86Emitter, pins: &VfPinMap, upper: u32) -> boo
                         pins.emit_store(em, ft, 0, dest);
                     }
                 }
-                // MULAbc
-                0x18..=0x1B => {
-                    pins.emit_load(em, 0, fs);
-                    pins.emit_broadcast(em, 1, ft, sub);
-                    em.mulps_rr(0, 1);
-                    emit_store_acc_masked(em, 0, dest);
-                }
-                // MULAq
-                0x1C => {
-                    pins.emit_load(em, 0, fs);
-                    emit_load_scalar_broadcast(em, 1, OFF_Q_VAL);
-                    em.mulps_rr(0, 1);
-                    emit_store_acc_masked(em, 0, dest);
-                }
                 // ABS
                 0x1D => {
                     if ft != 0 {
@@ -2110,13 +2149,6 @@ fn emit_vu_upper_native(em: &mut X86Emitter, pins: &VfPinMap, upper: u32) -> boo
                         em.andps_rr(0, 1);
                         pins.emit_store(em, ft, 0, dest);
                     }
-                }
-                // MULAi
-                0x1E => {
-                    pins.emit_load(em, 0, fs);
-                    emit_load_scalar_broadcast(em, 1, OFF_I_REG);
-                    em.mulps_rr(0, 1);
-                    emit_store_acc_masked(em, 0, dest);
                 }
                 // CLIPw.xyz -> native SSE2 4-cycle clip_pipe update (bit-exact with VuUnit::exec_upper)
                 0x1F => {
@@ -2145,95 +2177,6 @@ fn emit_vu_upper_native(em: &mut X86Emitter, pins: &VfPinMap, upper: u32) -> boo
                     em.or_ri32(Reg64::Rdx, 0x80); // valid stage-3 tag
                     em.store8(Reg64::Rbx, OFF_CLIP_PIPE + 3, Reg64::Rdx);
                 }
-                // ADDAq / MADDAq / ADDAi / MADDAi / SUBAq / MSUBAq / SUBAi / MSUBAi
-                0x20 => {
-                    pins.emit_load(em, 0, fs);
-                    emit_load_scalar_broadcast(em, 1, OFF_Q_VAL);
-                    em.addps_rr(0, 1);
-                    emit_store_acc_masked(em, 0, dest);
-                }
-                0x21 => {
-                    pins.emit_load(em, 0, fs);
-                    emit_load_scalar_broadcast(em, 1, OFF_Q_VAL);
-                    em.mulps_rr(0, 1);
-                    em.addps_rr(0, 7);
-                    emit_store_acc_masked(em, 0, dest);
-                }
-                0x22 => {
-                    pins.emit_load(em, 0, fs);
-                    emit_load_scalar_broadcast(em, 1, OFF_I_REG);
-                    em.addps_rr(0, 1);
-                    emit_store_acc_masked(em, 0, dest);
-                }
-                0x23 => {
-                    pins.emit_load(em, 0, fs);
-                    emit_load_scalar_broadcast(em, 1, OFF_I_REG);
-                    em.mulps_rr(0, 1);
-                    em.addps_rr(0, 7);
-                    emit_store_acc_masked(em, 0, dest);
-                }
-                0x24 => {
-                    pins.emit_load(em, 0, fs);
-                    emit_load_scalar_broadcast(em, 1, OFF_Q_VAL);
-                    em.subps_rr(0, 1);
-                    emit_store_acc_masked(em, 0, dest);
-                }
-                0x25 => {
-                    pins.emit_load(em, 1, fs);
-                    emit_load_scalar_broadcast(em, 2, OFF_Q_VAL);
-                    em.mulps_rr(1, 2);
-                    em.movaps_rr(0, 7);
-                    em.subps_rr(0, 1);
-                    emit_store_acc_masked(em, 0, dest);
-                }
-                0x26 => {
-                    pins.emit_load(em, 0, fs);
-                    emit_load_scalar_broadcast(em, 1, OFF_I_REG);
-                    em.subps_rr(0, 1);
-                    emit_store_acc_masked(em, 0, dest);
-                }
-                0x27 => {
-                    pins.emit_load(em, 1, fs);
-                    emit_load_scalar_broadcast(em, 2, OFF_I_REG);
-                    em.mulps_rr(1, 2);
-                    em.movaps_rr(0, 7);
-                    em.subps_rr(0, 1);
-                    emit_store_acc_masked(em, 0, dest);
-                }
-                // ADDA / MADDA / MULA / SUBA / MSUBA / OPMULA / NOP
-                0x28 => {
-                    pins.emit_load(em, 0, fs);
-                    pins.emit_load(em, 1, ft);
-                    em.addps_rr(0, 1);
-                    emit_store_acc_masked(em, 0, dest);
-                }
-                0x29 => {
-                    pins.emit_load(em, 0, fs);
-                    pins.emit_load(em, 1, ft);
-                    em.mulps_rr(0, 1);
-                    em.addps_rr(0, 7);
-                    emit_store_acc_masked(em, 0, dest);
-                }
-                0x2A => {
-                    pins.emit_load(em, 0, fs);
-                    pins.emit_load(em, 1, ft);
-                    em.mulps_rr(0, 1);
-                    emit_store_acc_masked(em, 0, dest);
-                }
-                0x2C => {
-                    pins.emit_load(em, 0, fs);
-                    pins.emit_load(em, 1, ft);
-                    em.subps_rr(0, 1);
-                    emit_store_acc_masked(em, 0, dest);
-                }
-                0x2D => {
-                    pins.emit_load(em, 1, fs);
-                    pins.emit_load(em, 2, ft);
-                    em.mulps_rr(1, 2);
-                    em.movaps_rr(0, 7);
-                    em.subps_rr(0, 1);
-                    emit_store_acc_masked(em, 0, dest);
-                }
                 0x2E => {
                     // OPMULA: ACC.xyz = fs.yzx * ft.zxy
                     pins.emit_load(em, 0, fs);
@@ -2253,22 +2196,30 @@ fn emit_vu_upper_native(em: &mut X86Emitter, pins: &VfPinMap, upper: u32) -> boo
 }
 
 /// Computes `Rax = ((vi[base_vi] + imm11) << 4) & ctx.data_mask` (byte offset into VU Data RAM).
-fn emit_vu_data_addr(em: &mut X86Emitter, base_vi: i32, imm11: i32) {
+fn emit_vu_data_addr(em: &mut X86Emitter, pins: &VuRegisterMap, base_vi: i32, imm11: i32) {
+    let base_vi = base_vi & 15;
     if base_vi == 0 {
-        em.mov_ri32(Reg64::Rax, (imm11 as u32).wrapping_shl(4));
+        em.mov_ri32(Reg64::Rax, ((imm11 << 4) as u32) & pins.data_mask);
+        return;
+    }
+    if let Some(VuViPin {
+        reg,
+        byte_offset: true,
+    }) = pins.vi_to_host[base_vi as usize]
+    {
+        em.lea32(Reg64::Rax, reg, imm11 << 4);
     } else {
-        em.load16_zx(Reg64::Rax, Reg64::R15, (base_vi & 15) * 2);
+        pins.load_vi(em, Reg64::Rax, base_vi);
         if imm11 != 0 {
             em.add_ri32(Reg64::Rax, imm11);
         }
         em.shl_ri32(Reg64::Rax, 4);
     }
-    em.load32(Reg64::Rcx, Reg64::Rbx, OFF_DATA_MASK);
-    em.and_rr32(Reg64::Rax, Reg64::Rcx);
+    em.and_ri32(Reg64::Rax, pins.data_mask);
 }
 
 /// Lowers non-branch VU Lower instructions to native x86_64/SSE2. Returns `false` for slow helper.
-fn emit_vu_lower_native(em: &mut X86Emitter, pins: &VfPinMap, lower: u32) -> bool {
+fn emit_vu_lower_native(em: &mut X86Emitter, pins: &VuRegisterMap, lower: u32) -> bool {
     if lower == 0x8000_033C || lower == 0 {
         return true; // Lower NOP
     }
@@ -2282,18 +2233,17 @@ fn emit_vu_lower_native(em: &mut X86Emitter, pins: &VfPinMap, lower: u32) -> boo
         0x00 => {
             // LQ ft, imm11(is)
             if it != 0 && dest != 0 {
-                emit_vu_data_addr(em, is, imm11 as i32);
-                em.movups_load_indexed(0, Reg64::R14, Reg64::Rax);
-                pins.emit_store(em, it, 0, dest);
+                emit_vu_data_addr(em, pins, is, imm11 as i32);
+                pins.load_vf_qword(em, it, dest);
             }
         }
         0x01 => {
             // SQ fs, imm11(it)
             if dest != 0 {
-                emit_vu_data_addr(em, it, imm11 as i32);
+                emit_vu_data_addr(em, pins, it, imm11 as i32);
                 if dest == 0xF {
-                    pins.emit_load(em, 0, is);
-                    em.movups_store_indexed(Reg64::R14, Reg64::Rax, 0);
+                    let src = pins.read_vf(em, 0, is);
+                    em.movups_store_indexed(Reg64::R14, Reg64::Rax, src);
                 } else {
                     em.add_rr64(Reg64::Rax, Reg64::R14);
                     pins.emit_load(em, 0, is);
@@ -2306,18 +2256,18 @@ fn emit_vu_lower_native(em: &mut X86Emitter, pins: &VfPinMap, lower: u32) -> boo
             let it4 = it & 15;
             if it4 != 0 {
                 let lane_off = dest_to_lane_off(dest);
-                emit_vu_data_addr(em, is, imm11 as i32);
+                emit_vu_data_addr(em, pins, is, imm11 as i32);
                 em.add_rr64(Reg64::Rax, Reg64::R14);
                 em.load16_zx(Reg64::Rcx, Reg64::Rax, lane_off);
-                em.store16(Reg64::R15, it4 * 2, Reg64::Rcx);
+                pins.store_vi(em, it4, Reg64::Rcx);
             }
         }
         0x05 => {
             // ISW it, imm11(is).lane
             let lane_off = dest_to_lane_off(dest);
-            emit_vu_data_addr(em, is, imm11 as i32);
+            emit_vu_data_addr(em, pins, is, imm11 as i32);
             em.add_rr64(Reg64::Rax, Reg64::R14);
-            em.load16_zx(Reg64::Rcx, Reg64::R15, (it & 15) * 2);
+            pins.load_vi(em, Reg64::Rcx, it & 15);
             em.store32(Reg64::Rax, lane_off, Reg64::Rcx);
         }
         0x08 => {
@@ -2325,11 +2275,11 @@ fn emit_vu_lower_native(em: &mut X86Emitter, pins: &VfPinMap, lower: u32) -> boo
             let it4 = it & 15;
             if it4 != 0 {
                 let imm15 = ((lower & 0x7FF) | (((lower >> 21) & 0xF) << 11)) as i32;
-                em.load16_zx(Reg64::Rax, Reg64::R15, (is & 15) * 2);
+                pins.load_vi(em, Reg64::Rax, is & 15);
                 if imm15 != 0 {
                     em.add_ri32(Reg64::Rax, imm15);
                 }
-                em.store16(Reg64::R15, it4 * 2, Reg64::Rax);
+                pins.store_vi(em, it4, Reg64::Rax);
             }
         }
         0x09 => {
@@ -2337,11 +2287,11 @@ fn emit_vu_lower_native(em: &mut X86Emitter, pins: &VfPinMap, lower: u32) -> boo
             let it4 = it & 15;
             if it4 != 0 {
                 let imm15 = (lower & 0x7FF) | (((lower >> 21) & 0xF) << 11);
-                em.load16_zx(Reg64::Rax, Reg64::R15, (is & 15) * 2);
+                pins.load_vi(em, Reg64::Rax, is & 15);
                 if imm15 != 0 {
                     em.sub_ri32(Reg64::Rax, imm15);
                 }
-                em.store16(Reg64::R15, it4 * 2, Reg64::Rax);
+                pins.store_vi(em, it4, Reg64::Rax);
             }
         }
         0x10 => {
@@ -2352,7 +2302,7 @@ fn emit_vu_lower_native(em: &mut X86Emitter, pins: &VfPinMap, lower: u32) -> boo
             em.cmp_ri32(Reg64::Rax, imm24);
             em.sete_al();
             em.movzx_eax_al();
-            em.store16(Reg64::R15, 2, Reg64::Rax);
+            pins.store_vi(em, 1, Reg64::Rax);
         }
         0x11 => {
             // FCSET imm24
@@ -2367,7 +2317,7 @@ fn emit_vu_lower_native(em: &mut X86Emitter, pins: &VfPinMap, lower: u32) -> boo
             let is_zero = em.jcc_rel32(Jcc::E);
             em.mov_ri32(Reg64::Rax, 1);
             em.patch_here(is_zero);
-            em.store16(Reg64::R15, 2, Reg64::Rax);
+            pins.store_vi(em, 1, Reg64::Rax);
         }
         0x13 => {
             // FCOR vi01, imm24
@@ -2379,7 +2329,7 @@ fn emit_vu_lower_native(em: &mut X86Emitter, pins: &VfPinMap, lower: u32) -> boo
             em.cmp_ri32(Reg64::Rax, 0x00FF_FFFF);
             em.sete_al();
             em.movzx_eax_al();
-            em.store16(Reg64::R15, 2, Reg64::Rax);
+            pins.store_vi(em, 1, Reg64::Rax);
         }
         0x14 => {
             // FSEQ it, imm12
@@ -2391,7 +2341,7 @@ fn emit_vu_lower_native(em: &mut X86Emitter, pins: &VfPinMap, lower: u32) -> boo
                 em.cmp_ri32(Reg64::Rax, imm12);
                 em.sete_al();
                 em.movzx_eax_al();
-                em.store16(Reg64::R15, it4 * 2, Reg64::Rax);
+                pins.store_vi(em, it4, Reg64::Rax);
             }
         }
         0x15 => {
@@ -2404,7 +2354,7 @@ fn emit_vu_lower_native(em: &mut X86Emitter, pins: &VfPinMap, lower: u32) -> boo
             if it4 != 0 {
                 em.load32(Reg64::Rax, Reg64::Rbx, OFF_STATUS_FLAGS);
                 em.and_ri32(Reg64::Rax, lower & 0xFFF);
-                em.store16(Reg64::R15, it4 * 2, Reg64::Rax);
+                pins.store_vi(em, it4, Reg64::Rax);
             }
         }
         0x17 => {
@@ -2414,7 +2364,7 @@ fn emit_vu_lower_native(em: &mut X86Emitter, pins: &VfPinMap, lower: u32) -> boo
                 em.load32(Reg64::Rax, Reg64::Rbx, OFF_STATUS_FLAGS);
                 em.mov_ri32(Reg64::Rcx, lower & 0xFFF);
                 em.or_rr32(Reg64::Rax, Reg64::Rcx);
-                em.store16(Reg64::R15, it4 * 2, Reg64::Rax);
+                pins.store_vi(em, it4, Reg64::Rax);
             }
         }
         0x18 => {
@@ -2423,11 +2373,11 @@ fn emit_vu_lower_native(em: &mut X86Emitter, pins: &VfPinMap, lower: u32) -> boo
             if it4 != 0 {
                 em.load32(Reg64::Rax, Reg64::Rbx, OFF_MAC_FLAGS);
                 em.and_ri32(Reg64::Rax, 0xFFFF);
-                em.load16_zx(Reg64::Rcx, Reg64::R15, (is & 15) * 2);
+                pins.load_vi(em, Reg64::Rcx, is & 15);
                 em.cmp_rr32(Reg64::Rax, Reg64::Rcx);
                 em.sete_al();
                 em.movzx_eax_al();
-                em.store16(Reg64::R15, it4 * 2, Reg64::Rax);
+                pins.store_vi(em, it4, Reg64::Rax);
             }
         }
         0x1A => {
@@ -2435,9 +2385,9 @@ fn emit_vu_lower_native(em: &mut X86Emitter, pins: &VfPinMap, lower: u32) -> boo
             let it4 = it & 15;
             if it4 != 0 {
                 em.load32(Reg64::Rax, Reg64::Rbx, OFF_MAC_FLAGS);
-                em.load16_zx(Reg64::Rcx, Reg64::R15, (is & 15) * 2);
+                pins.load_vi(em, Reg64::Rcx, is & 15);
                 em.and_rr32(Reg64::Rax, Reg64::Rcx);
-                em.store16(Reg64::R15, it4 * 2, Reg64::Rax);
+                pins.store_vi(em, it4, Reg64::Rax);
             }
         }
         0x1B => {
@@ -2445,9 +2395,9 @@ fn emit_vu_lower_native(em: &mut X86Emitter, pins: &VfPinMap, lower: u32) -> boo
             let it4 = it & 15;
             if it4 != 0 {
                 em.load32(Reg64::Rax, Reg64::Rbx, OFF_MAC_FLAGS);
-                em.load16_zx(Reg64::Rcx, Reg64::R15, (is & 15) * 2);
+                pins.load_vi(em, Reg64::Rcx, is & 15);
                 em.or_rr32(Reg64::Rax, Reg64::Rcx);
-                em.store16(Reg64::R15, it4 * 2, Reg64::Rax);
+                pins.store_vi(em, it4, Reg64::Rax);
             }
         }
         0x1C => {
@@ -2456,7 +2406,7 @@ fn emit_vu_lower_native(em: &mut X86Emitter, pins: &VfPinMap, lower: u32) -> boo
             if it4 != 0 {
                 em.load32(Reg64::Rax, Reg64::Rbx, OFF_CLIP_FLAGS);
                 em.and_ri32(Reg64::Rax, 0xFFF);
-                em.store16(Reg64::R15, it4 * 2, Reg64::Rax);
+                pins.store_vi(em, it4, Reg64::Rax);
             }
         }
         0x40 => {
@@ -2466,19 +2416,19 @@ fn emit_vu_lower_native(em: &mut X86Emitter, pins: &VfPinMap, lower: u32) -> boo
                 0x30 => {
                     // IADD id, is, it
                     if id != 0 {
-                        em.load16_zx(Reg64::Rax, Reg64::R15, (is & 15) * 2);
-                        em.load16_zx(Reg64::Rcx, Reg64::R15, (it & 15) * 2);
+                        pins.load_vi(em, Reg64::Rax, is & 15);
+                        pins.load_vi(em, Reg64::Rcx, it & 15);
                         em.add_rr32(Reg64::Rax, Reg64::Rcx);
-                        em.store16(Reg64::R15, id * 2, Reg64::Rax);
+                        pins.store_vi(em, id, Reg64::Rax);
                     }
                 }
                 0x31 => {
                     // ISUB id, is, it
                     if id != 0 {
-                        em.load16_zx(Reg64::Rax, Reg64::R15, (is & 15) * 2);
-                        em.load16_zx(Reg64::Rcx, Reg64::R15, (it & 15) * 2);
+                        pins.load_vi(em, Reg64::Rax, is & 15);
+                        pins.load_vi(em, Reg64::Rcx, it & 15);
                         em.sub_rr32(Reg64::Rax, Reg64::Rcx);
-                        em.store16(Reg64::R15, id * 2, Reg64::Rax);
+                        pins.store_vi(em, id, Reg64::Rax);
                     }
                 }
                 0x32 => {
@@ -2486,29 +2436,29 @@ fn emit_vu_lower_native(em: &mut X86Emitter, pins: &VfPinMap, lower: u32) -> boo
                     let it4 = it & 15;
                     if it4 != 0 {
                         let imm5 = ((((lower >> 6) & 0x1F) as i8) << 3) >> 3;
-                        em.load16_zx(Reg64::Rax, Reg64::R15, (is & 15) * 2);
+                        pins.load_vi(em, Reg64::Rax, is & 15);
                         if imm5 != 0 {
                             em.add_ri32(Reg64::Rax, imm5 as i32);
                         }
-                        em.store16(Reg64::R15, it4 * 2, Reg64::Rax);
+                        pins.store_vi(em, it4, Reg64::Rax);
                     }
                 }
                 0x34 => {
                     // IAND id, is, it
                     if id != 0 {
-                        em.load16_zx(Reg64::Rax, Reg64::R15, (is & 15) * 2);
-                        em.load16_zx(Reg64::Rcx, Reg64::R15, (it & 15) * 2);
+                        pins.load_vi(em, Reg64::Rax, is & 15);
+                        pins.load_vi(em, Reg64::Rcx, it & 15);
                         em.and_rr32(Reg64::Rax, Reg64::Rcx);
-                        em.store16(Reg64::R15, id * 2, Reg64::Rax);
+                        pins.store_vi(em, id, Reg64::Rax);
                     }
                 }
                 0x35 => {
                     // IOR id, is, it
                     if id != 0 {
-                        em.load16_zx(Reg64::Rax, Reg64::R15, (is & 15) * 2);
-                        em.load16_zx(Reg64::Rcx, Reg64::R15, (it & 15) * 2);
+                        pins.load_vi(em, Reg64::Rax, is & 15);
+                        pins.load_vi(em, Reg64::Rcx, it & 15);
                         em.or_rr32(Reg64::Rax, Reg64::Rcx);
-                        em.store16(Reg64::R15, id * 2, Reg64::Rax);
+                        pins.store_vi(em, id, Reg64::Rax);
                     }
                 }
                 0x3C..=0x3F => {
@@ -2532,78 +2482,66 @@ fn emit_vu_lower_native(em: &mut X86Emitter, pins: &VfPinMap, lower: u32) -> boo
                         0x34 => {
                             // LQI ft, (is++)
                             let is4 = is & 15;
-                            em.load16_zx(Reg64::Rax, Reg64::R15, is4 * 2);
-                            if is4 != 0 {
-                                em.mov_rr32(Reg64::Rdx, Reg64::Rax);
-                                em.add_ri32(Reg64::Rdx, 1);
-                                em.store16(Reg64::R15, is4 * 2, Reg64::Rdx);
-                            }
+                            pins.load_vi_post_inc(em, is4);
                             if it != 0 && dest != 0 {
                                 em.shl_ri32(Reg64::Rax, 4);
                                 em.load32(Reg64::Rcx, Reg64::Rbx, OFF_DATA_MASK);
                                 em.and_rr32(Reg64::Rax, Reg64::Rcx);
-                                em.movups_load_indexed(0, Reg64::R14, Reg64::Rax);
-                                pins.emit_store(em, it, 0, dest);
+                                pins.load_vf_qword(em, it, dest);
                             }
                         }
                         0x35 => {
                             // SQI fs, (it++)
                             let it4 = it & 15;
-                            em.load16_zx(Reg64::Rax, Reg64::R15, it4 * 2);
-                            if it4 != 0 {
-                                em.mov_rr32(Reg64::Rdx, Reg64::Rax);
-                                em.add_ri32(Reg64::Rdx, 1);
-                                em.store16(Reg64::R15, it4 * 2, Reg64::Rdx);
-                            }
+                            pins.load_vi_post_inc(em, it4);
                             if dest != 0 {
                                 em.shl_ri32(Reg64::Rax, 4);
                                 em.load32(Reg64::Rcx, Reg64::Rbx, OFF_DATA_MASK);
                                 em.and_rr32(Reg64::Rax, Reg64::Rcx);
-                                pins.emit_load(em, 0, is);
+                                let src = pins.read_vf(em, 0, is);
                                 if dest == 0xF {
-                                    em.movups_store_indexed(Reg64::R14, Reg64::Rax, 0);
+                                    em.movups_store_indexed(Reg64::R14, Reg64::Rax, src);
                                 } else {
                                     em.add_rr64(Reg64::Rax, Reg64::R14);
-                                    emit_store_vf_masked(em, Reg64::Rax, 0, 0, dest);
+                                    emit_store_vf_masked(em, Reg64::Rax, 0, src, dest);
                                 }
                             }
                         }
                         0x36 => {
                             // LQD ft, (--is)
                             let is4 = is & 15;
-                            em.load16_zx(Reg64::Rax, Reg64::R15, is4 * 2);
+                            pins.load_vi(em, Reg64::Rax, is4);
                             em.sub_ri32(Reg64::Rax, 1);
                             em.and_ri32(Reg64::Rax, 0xFFFF);
                             if is4 != 0 {
-                                em.store16(Reg64::R15, is4 * 2, Reg64::Rax);
+                                pins.store_vi(em, is4, Reg64::Rax);
                             }
                             if it != 0 && dest != 0 {
                                 em.shl_ri32(Reg64::Rax, 4);
                                 em.load32(Reg64::Rcx, Reg64::Rbx, OFF_DATA_MASK);
                                 em.and_rr32(Reg64::Rax, Reg64::Rcx);
-                                em.movups_load_indexed(0, Reg64::R14, Reg64::Rax);
-                                pins.emit_store(em, it, 0, dest);
+                                pins.load_vf_qword(em, it, dest);
                             }
                         }
                         0x37 => {
                             // SQD fs, (--it)
                             let it4 = it & 15;
-                            em.load16_zx(Reg64::Rax, Reg64::R15, it4 * 2);
+                            pins.load_vi(em, Reg64::Rax, it4);
                             em.sub_ri32(Reg64::Rax, 1);
                             em.and_ri32(Reg64::Rax, 0xFFFF);
                             if it4 != 0 {
-                                em.store16(Reg64::R15, it4 * 2, Reg64::Rax);
+                                pins.store_vi(em, it4, Reg64::Rax);
                             }
                             if dest != 0 {
                                 em.shl_ri32(Reg64::Rax, 4);
                                 em.load32(Reg64::Rcx, Reg64::Rbx, OFF_DATA_MASK);
                                 em.and_rr32(Reg64::Rax, Reg64::Rcx);
-                                pins.emit_load(em, 0, is);
+                                let src = pins.read_vf(em, 0, is);
                                 if dest == 0xF {
-                                    em.movups_store_indexed(Reg64::R14, Reg64::Rax, 0);
+                                    em.movups_store_indexed(Reg64::R14, Reg64::Rax, src);
                                 } else {
                                     em.add_rr64(Reg64::Rax, Reg64::R14);
-                                    emit_store_vf_masked(em, Reg64::Rax, 0, 0, dest);
+                                    emit_store_vf_masked(em, Reg64::Rax, 0, src, dest);
                                 }
                             }
                         }
@@ -2675,13 +2613,13 @@ fn emit_vu_lower_native(em: &mut X86Emitter, pins: &VfPinMap, lower: u32) -> boo
                             if it4 != 0 {
                                 let fsf = ((lower >> 21) & 3) as i32;
                                 pins.emit_load_lane_u32(em, Reg64::Rax, is, fsf);
-                                em.store16(Reg64::R15, it4 * 2, Reg64::Rax);
+                                pins.store_vi(em, it4, Reg64::Rax);
                             }
                         }
                         0x3D => {
                             // MFIR ft, is (sign-extended 16-bit int into masked lanes)
                             if it != 0 && dest != 0 {
-                                em.load16_sx(Reg64::Rax, Reg64::R15, (is & 15) * 2);
+                                pins.load_vi_signed(em, Reg64::Rax, is & 15);
                                 em.movd_xmm_r32(0, Reg64::Rax);
                                 em.shufps_rri(0, 0, 0x00);
                                 pins.emit_store(em, it, 0, dest);
@@ -2692,18 +2630,18 @@ fn emit_vu_lower_native(em: &mut X86Emitter, pins: &VfPinMap, lower: u32) -> boo
                             let it4 = it & 15;
                             if it4 != 0 {
                                 let lane_off = dest_to_lane_off(dest);
-                                emit_vu_data_addr(em, is, 0);
+                                emit_vu_data_addr(em, pins, is, 0);
                                 em.add_rr64(Reg64::Rax, Reg64::R14);
                                 em.load16_zx(Reg64::Rcx, Reg64::Rax, lane_off);
-                                em.store16(Reg64::R15, it4 * 2, Reg64::Rcx);
+                                pins.store_vi(em, it4, Reg64::Rcx);
                             }
                         }
                         0x3F => {
                             // ISWR it, (is).lane
                             let lane_off = dest_to_lane_off(dest);
-                            emit_vu_data_addr(em, is, 0);
+                            emit_vu_data_addr(em, pins, is, 0);
                             em.add_rr64(Reg64::Rax, Reg64::R14);
-                            em.load16_zx(Reg64::Rcx, Reg64::R15, (it & 15) * 2);
+                            pins.load_vi(em, Reg64::Rcx, it & 15);
                             em.store32(Reg64::Rax, lane_off, Reg64::Rcx);
                         }
                         0x40 => {
@@ -2766,7 +2704,7 @@ fn emit_vu_lower_native(em: &mut X86Emitter, pins: &VfPinMap, lower: u32) -> boo
                             let it4 = it & 15;
                             if it4 != 0 {
                                 em.load32(Reg64::Rax, Reg64::Rbx, OFF_XTOP);
-                                em.store16(Reg64::R15, it4 * 2, Reg64::Rax);
+                                pins.store_vi(em, it4, Reg64::Rax);
                             }
                         }
                         0x69 => {
@@ -2774,14 +2712,14 @@ fn emit_vu_lower_native(em: &mut X86Emitter, pins: &VfPinMap, lower: u32) -> boo
                             let it4 = it & 15;
                             if it4 != 0 {
                                 em.load32(Reg64::Rax, Reg64::Rbx, OFF_XITOP);
-                                em.store16(Reg64::R15, it4 * 2, Reg64::Rax);
+                                pins.store_vi(em, it4, Reg64::Rax);
                             }
                         }
                         0x6C => {
-                            // XGKICK is -> spill `ACC` (`xmm7`) + written pinned VFs, call `vu_jit_xgkick`, reload all!
+                            // Commit pinned registers before the helper call.
                             emit_store_acc(em);
-                            pins.emit_flush_written(em);
-                            em.load16_zx(Reg64::Rsi, Reg64::R15, (is & 15) * 2);
+                            pins.emit_flush(em);
+                            pins.load_vi(em, Reg64::Rsi, is & 15);
                             em.mov_rr64(Reg64::Rdi, Reg64::Rbx);
                             em.load64(Reg64::Rax, Reg64::Rbx, OFF_XGKICK_FN);
                             em.call_r64(Reg64::Rax);

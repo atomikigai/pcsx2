@@ -4,6 +4,7 @@
 
 pub mod gif;
 pub mod hud_overlay;
+mod packed_vertex;
 pub mod software;
 pub mod swizzle;
 pub mod vulkan;

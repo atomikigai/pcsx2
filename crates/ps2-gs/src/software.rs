@@ -49,6 +49,10 @@ type GsFxMap<K, V> = HashMap<K, V, BuildHasherDefault<GsFxHasher>>;
 /// PS2 GS VRAM size: 4 MiB.
 pub const GS_VRAM_SIZE: usize = 4 * 1024 * 1024;
 
+const TEX_BLOCK_SIZE: usize = 256;
+const TEX_BITMAP_WORDS: usize = GS_VRAM_SIZE / (TEX_BLOCK_SIZE * 64);
+type TexBlockBitmap = [u64; TEX_BITMAP_WORDS];
+
 /// Maximum draw calls retained per frame for live RE inspection and Vulkan GPU batching.
 pub const MAX_CAPTURED_DRAW_CALLS: usize = 131_072;
 
@@ -700,10 +704,10 @@ pub struct GsState {
     last_completed_cluts: Vec<[[u8; 4]; 256]>,
     current_clut_id: Option<(u16, u64)>,
     clut_dirty: bool,
-    /// 1 bit per 4 KiB VRAM page read by a live (unsnapshotted) textured draw in the active frame.
-    tex_read_pages: [u64; 16],
-    /// 1 bit per 4 KiB VRAM page still unsnapshotted in `last_completed_frame` (until presented).
-    last_tex_read_pages: [u64; 16],
+    /// One bit per 256-byte VRAM block read by a live (unsnapshotted) textured draw in the active frame.
+    tex_read_blocks: TexBlockBitmap,
+    /// One bit per 256-byte VRAM block still unsnapshotted in `last_completed_frame` (until presented).
+    last_tex_read_blocks: TexBlockBitmap,
     /// Mid-frame decoded RGBA texture snapshots saved right before `TRXDIR` overwrites VRAM.
     /// Mid-frame texture snapshots (`(content_hash, is_raw_vram, bytes)`) preserving textures
     /// before VRAM is overwritten later in the same frame. Storing raw swizzled VRAM bytes moves
@@ -820,8 +824,8 @@ impl GsState {
             last_completed_cluts: Vec::new(),
             current_clut_id: None,
             clut_dirty: false,
-            tex_read_pages: [0u64; 16],
-            last_tex_read_pages: [0u64; 16],
+            tex_read_blocks: [0; TEX_BITMAP_WORDS],
+            last_tex_read_blocks: [0; TEX_BITMAP_WORDS],
             tex_snapshots: Vec::new(),
             last_completed_tex_snaps: Vec::new(),
             tex_snap_pool: Vec::new(),
@@ -923,8 +927,8 @@ impl GsState {
         self.last_completed_cluts.clear();
         self.current_clut_id = None;
         self.clut_dirty = false;
-        self.tex_read_pages = [0u64; 16];
-        self.last_tex_read_pages = [0u64; 16];
+        self.tex_read_blocks.fill(0);
+        self.last_tex_read_blocks.fill(0);
         self.tex_snapshots.clear();
         self.last_completed_tex_snaps.clear();
         self.tex_snap_pool.clear();
@@ -1533,8 +1537,8 @@ impl GsState {
             self.tex_snap_hash_index.clear();
             std::mem::swap(&mut self.live_tex_runs, &mut self.last_live_tex_runs);
             self.live_tex_runs.clear();
-            self.last_tex_read_pages = self.tex_read_pages;
-            self.tex_read_pages = [0u64; 16];
+            self.last_tex_read_blocks = self.tex_read_blocks;
+            self.tex_read_blocks.fill(0);
             self.last_frame_fb_blits = self.frame_fb_blits;
             self.frame_fb_blits = 0;
             self.frame_written_fb_len = 0;
@@ -1686,7 +1690,7 @@ impl GsState {
     /// Marks `last_completed_frame` as already consumed by the GPU presenter, releasing its
     /// pending VRAM overwrite protection so subsequent frames incur zero snapshot checks on it.
     pub fn mark_frame_presented(&mut self) {
-        self.last_tex_read_pages = [0u64; 16];
+        self.last_tex_read_blocks.fill(0);
         self.last_live_tex_runs.clear();
         self.last_tex_snap_index.clear();
         self.last_tex_snap_hash_index.clear();
@@ -1714,8 +1718,8 @@ impl GsState {
         self.known_gpu_tex_hashes.fill([0u64; 2]);
         self.frame_written_fb_len = 0;
         self.last_written_fb = usize::MAX;
-        self.tex_read_pages = [0u64; 16];
-        self.last_tex_read_pages = [0u64; 16];
+        self.tex_read_blocks.fill(0);
+        self.last_tex_read_blocks.fill(0);
         self.frame_fb_blits = 0;
         self.last_frame_fb_blits = 0;
     }
@@ -1990,109 +1994,26 @@ impl GsState {
                                             _pad: [0; 2],
                                         });
                                     }
-                                    let mut last_s = self.current_st.0;
-                                    let mut last_t = self.current_st.1;
-                                    let mut last_q = self.current_q;
-                                    let mut last_rgba = self.current_rgba;
-                                    let mut last_fog = self.current_fog;
-                                    let mut kicked_tris = 0u64;
-
-                                    if is_xyzf {
-                                        let slice = &chunks[idx..idx + loops * 3];
-                                        idx += loops * 3;
-                                        self.fast_verts.extend(
-                                            slice.as_chunks::<3>().0.iter().map(|tri| {
-                                                let q_st = u128::from_le_bytes(tri[0]);
-                                                let q_col = u128::from_le_bytes(tri[1]);
-                                                let q_xyz = u128::from_le_bytes(tri[2]);
-                                                let s = f32::from_bits(q_st as u32);
-                                                let t = f32::from_bits((q_st >> 32) as u32);
-                                                let q = f32::from_bits((q_st >> 64) as u32);
-                                                let clo = q_col as u64;
-                                                let chi = (q_col >> 64) as u64;
-                                                let rgba = [
-                                                    (clo & 0xFF) as u8,
-                                                    ((clo >> 32) & 0xFF) as u8,
-                                                    (chi & 0xFF) as u8,
-                                                    ((chi >> 32) & 0xFF) as u8,
-                                                ];
-                                                let xlo = q_xyz as u64;
-                                                let xhi = (q_xyz >> 64) as u64;
-                                                let rel_x = ((xlo & 0xFFFF) as i32) - xy_off.0;
-                                                let rel_y = (((xlo >> 32) & 0xFFFF) as i32) - ofy;
-                                                let z = ((xhi >> 4) & 0x00FF_FFFF) as u32;
-                                                let fog = ((xhi >> 36) & 0xFF) as u8;
-                                                let kick = u8::from(((xhi >> 47) & 1) == 0);
-                                                kicked_tris += u64::from(kick);
-                                                FastVert {
-                                                    fx: (rel_x as f32) * 0.0625,
-                                                    fy: (rel_y as f32) * 0.0625,
-                                                    z,
-                                                    rgba,
-                                                    s,
-                                                    t,
-                                                    q,
-                                                    fog,
-                                                    kick,
-                                                    _pad: [0; 2],
-                                                }
-                                            }),
-                                        );
-                                        if let Some(last) = self.fast_verts.last() {
-                                            last_s = last.s;
-                                            last_t = last.t;
-                                            last_q = last.q;
-                                            last_rgba = last.rgba;
-                                            last_fog = last.fog;
-                                        }
+                                    let vertices = chunks[idx..idx + loops * 3].as_chunks::<3>().0;
+                                    idx += loops * 3;
+                                    let offset = (xy_off.0, ofy);
+                                    let kicked_tris = if is_xyzf {
+                                        crate::packed_vertex::append::<true>(
+                                            &mut self.fast_verts,
+                                            vertices,
+                                            offset,
+                                            self.current_fog,
+                                        )
                                     } else {
-                                        let slice = &chunks[idx..idx + loops * 3];
-                                        idx += loops * 3;
-                                        let fog = last_fog;
-                                        self.fast_verts.extend(
-                                            slice.as_chunks::<3>().0.iter().map(|tri| {
-                                                let q_st = u128::from_le_bytes(tri[0]);
-                                                let q_col = u128::from_le_bytes(tri[1]);
-                                                let q_xyz = u128::from_le_bytes(tri[2]);
-                                                let s = f32::from_bits(q_st as u32);
-                                                let t = f32::from_bits((q_st >> 32) as u32);
-                                                let q = f32::from_bits((q_st >> 64) as u32);
-                                                let clo = q_col as u64;
-                                                let chi = (q_col >> 64) as u64;
-                                                let rgba = [
-                                                    (clo & 0xFF) as u8,
-                                                    ((clo >> 32) & 0xFF) as u8,
-                                                    (chi & 0xFF) as u8,
-                                                    ((chi >> 32) & 0xFF) as u8,
-                                                ];
-                                                let xlo = q_xyz as u64;
-                                                let xhi = (q_xyz >> 64) as u64;
-                                                let rel_x = ((xlo & 0xFFFF) as i32) - xy_off.0;
-                                                let rel_y = (((xlo >> 32) & 0xFFFF) as i32) - ofy;
-                                                let z = (xhi & 0xFFFF_FFFF) as u32;
-                                                let kick = u8::from(((xhi >> 47) & 1) == 0);
-                                                kicked_tris += u64::from(kick);
-                                                FastVert {
-                                                    fx: (rel_x as f32) * 0.0625,
-                                                    fy: (rel_y as f32) * 0.0625,
-                                                    z,
-                                                    rgba,
-                                                    s,
-                                                    t,
-                                                    q,
-                                                    fog,
-                                                    kick,
-                                                    _pad: [0; 2],
-                                                }
-                                            }),
-                                        );
-                                        if let Some(last) = self.fast_verts.last() {
-                                            last_s = last.s;
-                                            last_t = last.t;
-                                            last_q = last.q;
-                                            last_rgba = last.rgba;
-                                        }
-                                    }
+                                        crate::packed_vertex::append::<false>(
+                                            &mut self.fast_verts,
+                                            vertices,
+                                            offset,
+                                            self.current_fog,
+                                        )
+                                    };
+                                    let last =
+                                        *self.fast_verts.last().expect("nonempty vertex batch");
 
                                     let fv_len = self.fast_verts.len() - fv_start;
                                     let fv_to_vert = |fv: FastVert| -> Vertex {
@@ -2156,16 +2077,16 @@ impl GsState {
                                         }
                                         _ => unreachable!(),
                                     }
-                                    let qv = if last_q != 0.0 && last_q.is_finite() {
-                                        last_q
+                                    let qv = if last.q != 0.0 && last.q.is_finite() {
+                                        last.q
                                     } else {
                                         1.0
                                     };
-                                    self.current_st = (last_s, last_t);
-                                    self.current_q = last_q;
-                                    self.current_uv = (last_s / qv, last_t / qv);
-                                    self.current_rgba = last_rgba;
-                                    self.current_fog = last_fog;
+                                    self.current_st = (last.s, last.t);
+                                    self.current_q = last.q;
+                                    self.current_uv = (last.s / qv, last.t / qv);
+                                    self.current_rgba = last.rgba;
+                                    self.current_fog = last.fog;
                                     if fv_len >= 3
                                         && self.draw_calls.len() < MAX_CAPTURED_DRAW_CALLS
                                     {
@@ -2206,7 +2127,7 @@ impl GsState {
                                             last.last_dc = last_dc;
                                         } else {
                                             let (t_start, t_end) = Self::tex_vram_range(&tex0);
-                                            self.mark_tex_pages(t_start, t_end);
+                                            self.mark_tex_blocks(t_start, t_end);
                                             self.live_tex_runs.push(LiveTexRun {
                                                 key,
                                                 t_start,
@@ -2784,11 +2705,11 @@ impl GsState {
         (start, end)
     }
 
-    /// One bit per 4 KiB page, so each bitmap word spans 256 KiB of VRAM.
+    /// Track texture and transfer base addresses at their 256-byte alignment.
     #[inline]
-    fn tex_page_words(start: usize, end: usize) -> (usize, usize, u64, u64) {
-        let first = start >> 12;
-        let last = (end - 1) >> 12;
+    fn tex_block_words(start: usize, end: usize) -> (usize, usize, u64, u64) {
+        let first = start / TEX_BLOCK_SIZE;
+        let last = (end - 1) / TEX_BLOCK_SIZE;
         (
             first >> 6,
             last >> 6,
@@ -2798,26 +2719,26 @@ impl GsState {
     }
 
     #[inline]
-    fn mark_tex_pages(&mut self, start: usize, end: usize) {
+    fn mark_tex_blocks(&mut self, start: usize, end: usize) {
         if end <= start {
             return;
         }
-        let (first, last, low, high) = Self::tex_page_words(start, end);
+        let (first, last, low, high) = Self::tex_block_words(start, end);
         if first == last {
-            self.tex_read_pages[first] |= low & high;
+            self.tex_read_blocks[first] |= low & high;
         } else {
-            self.tex_read_pages[first] |= low;
-            self.tex_read_pages[first + 1..last].fill(u64::MAX);
-            self.tex_read_pages[last] |= high;
+            self.tex_read_blocks[first] |= low;
+            self.tex_read_blocks[first + 1..last].fill(u64::MAX);
+            self.tex_read_blocks[last] |= high;
         }
     }
 
     #[inline]
-    fn has_pages_in(bitmap: &[u64; 16], start: usize, end: usize) -> bool {
+    fn has_tex_blocks_in(bitmap: &TexBlockBitmap, start: usize, end: usize) -> bool {
         if end <= start {
             return false;
         }
-        let (first, last, low, high) = Self::tex_page_words(start, end);
+        let (first, last, low, high) = Self::tex_block_words(start, end);
         if first == last {
             bitmap[first] & low & high != 0
         } else {
@@ -2828,13 +2749,13 @@ impl GsState {
     }
 
     #[inline]
-    fn clear_tex_pages(bitmap: &mut [u64; 16], start: usize, end: usize) {
-        let start = start.next_multiple_of(4096);
-        let end = end & !4095;
+    fn clear_tex_blocks(bitmap: &mut TexBlockBitmap, start: usize, end: usize) {
+        let start = start.next_multiple_of(TEX_BLOCK_SIZE);
+        let end = end / TEX_BLOCK_SIZE * TEX_BLOCK_SIZE;
         if end <= start {
             return;
         }
-        let (first, last, low, high) = Self::tex_page_words(start, end);
+        let (first, last, low, high) = Self::tex_block_words(start, end);
         if first == last {
             bitmap[first] &= !(low & high);
         } else {
@@ -2860,9 +2781,9 @@ impl GsState {
         let dst_start = self.dst_base_bytes.min(GS_VRAM_SIZE - 1);
         let dst_end = (dst_start + dst_span).min(GS_VRAM_SIZE);
         let hit_cur = !self.live_tex_runs.is_empty()
-            && Self::has_pages_in(&self.tex_read_pages, dst_start, dst_end);
+            && Self::has_tex_blocks_in(&self.tex_read_blocks, dst_start, dst_end);
         let hit_last = !self.last_live_tex_runs.is_empty()
-            && Self::has_pages_in(&self.last_tex_read_pages, dst_start, dst_end);
+            && Self::has_tex_blocks_in(&self.last_tex_read_blocks, dst_start, dst_end);
         if !hit_cur && !hit_last {
             return;
         }
@@ -2935,7 +2856,7 @@ impl GsState {
                 }
             }
             if self.live_tex_runs.is_empty() {
-                self.tex_read_pages = [0u64; 16];
+                self.tex_read_blocks.fill(0);
             }
         }
 
@@ -3009,18 +2930,16 @@ impl GsState {
                 }
             }
             if self.last_live_tex_runs.is_empty() {
-                self.last_tex_read_pages = [0u64; 16];
+                self.last_tex_read_blocks.fill(0);
             }
         }
 
-        // Only clear a 4 KiB page bit when `dst_start..dst_end` fully covers that page;
-        // partial-page writes (e.g. packed 256B CLUTs / small PSMT4 textures sharing a 4 KiB
-        // page) must leave the bit set so other textures on the same page remain protected!
+        // A partial-block write can leave another texture in that block live.
         if hit_cur {
-            Self::clear_tex_pages(&mut self.tex_read_pages, dst_start, dst_end);
+            Self::clear_tex_blocks(&mut self.tex_read_blocks, dst_start, dst_end);
         }
         if hit_last {
-            Self::clear_tex_pages(&mut self.last_tex_read_pages, dst_start, dst_end);
+            Self::clear_tex_blocks(&mut self.last_tex_read_blocks, dst_start, dst_end);
         }
         if let Some(t) = t0 {
             self.prof_tex_snap_ns = self
@@ -4049,7 +3968,7 @@ impl GsState {
                     last.last_dc = dc_idx;
                 } else {
                     let (t_start, t_end) = Self::tex_vram_range(&tex0);
-                    self.mark_tex_pages(t_start, t_end);
+                    self.mark_tex_blocks(t_start, t_end);
                     self.live_tex_runs.push(LiveTexRun {
                         key,
                         t_start,
