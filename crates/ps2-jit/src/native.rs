@@ -696,7 +696,10 @@ impl NativeJit {
             em: X86Emitter::with_capacity(256),
             hot_base: predicted_base,
             cold_base,
-            spr_stack: (machine.ee.gpr[29] as u32).wrapping_sub(0x7000_0000) < 0x4000,
+            spr_bases: (1..32).fold(0u32, |mask, r| {
+                let in_spr = (machine.ee.gpr[r] as u32).wrapping_sub(0x7000_0000) < 0x4000;
+                mask | (u32::from(in_spr) << r)
+            }),
         };
         let mut reg_cache = RegCache::default();
 
@@ -1102,12 +1105,13 @@ struct ColdStubs {
     em: X86Emitter,
     hot_base: usize,
     cold_base: usize,
-    /// The guest stack (`$sp`) lived in scratchpad when the block was compiled, so
-    /// `$sp`-relative accesses test scratchpad first instead of detouring to cold stubs.
-    spr_stack: bool,
+    /// Bit `r` is set when GPR `r` pointed into scratchpad as the block was compiled (e.g. a
+    /// scratchpad stack in `$sp`); accesses based on it test scratchpad inline first instead
+    /// of detouring to cold stubs. A wrong guess only costs the extra test.
+    spr_bases: u32,
 }
 
-/// Inline scratchpad test for `$sp`-based accesses (`Rax` = guest address). On a hit it falls
+/// Inline scratchpad test for accesses whose base register pointed into scratchpad (`Rax` = guest address). On a hit it falls
 /// through with `Rax` = scratchpad base and `Rcx` = offset; the returned patches go to the
 /// generic RAM/cold path with `Rax` intact. Same bounds as the cold stub's scratchpad branch.
 fn emit_spr_stack_check(
@@ -1115,7 +1119,7 @@ fn emit_spr_stack_check(
     cold: &ColdStubs,
     base: u8,
 ) -> Option<[crate::x86_emitter::PatchRel32; 2]> {
-    if !cold.spr_stack || base != 29 {
+    if (cold.spr_bases >> (base & 31)) & 1 == 0 {
         return None;
     }
     em.mov_rr32(Reg64::Rcx, Reg64::Rax);
