@@ -20,5 +20,8 @@ ps2-re.workspace = true
 smallvec.workspace = true
 smol.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [lints]
 workspace = true

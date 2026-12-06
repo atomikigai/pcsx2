@@ -1,0 +1,84 @@
+schema_version: 2
+# Needs PS2_BIOS_PAL and PS2_NFSMW_ISO (SLUS-21267) and network for the first cover download.
+id: studio-library
+adapter: desktop
+timeout_ms: 90000
+covers:
+  - "crates/ps2-ui/src/shell.rs"
+  - "crates/ps2-ui/src/library.rs"
+  - "crates/ps2-ui/src/settings.rs"
+  - "crates/ps2-ui/src/gamepad.rs"
+  - "crates/ps2-ui/src/main.rs"
+  - "crates/ps2-ui/src/emu_thread.rs"
+setup:
+  - run:
+      - sh
+      - -c
+      - |
+        mkdir -p "$1/xdg-config/ps2-studio"
+        printf 'bios=%s\ngame_dir=%s\ngpu=igpu\nscale=1\nfullscreen=false\n' \
+          "$2" "$(dirname "$3")" > "$1/xdg-config/ps2-studio/settings.ini"
+      - sh
+      - "${work}"
+      - "${env:PS2_BIOS_PAL}"
+      - "${env:PS2_NFSMW_ISO}"
+display:
+  backend: wayland_only
+  width: 1600
+  height: 1000
+launch:
+  frame_inset: 20
+  command: ["${repo}/target/debug/ps2-studio"]
+  env:
+    XDG_CONFIG_HOME: "${work}/xdg-config"
+    XDG_CACHE_HOME: "${work}/xdg-cache"
+    XDG_DATA_HOME: "${work}/xdg-data"
+    PS2_STUDIO_NO_GAMEPAD: "1"
+    VK_ICD_FILENAMES: "/usr/share/vulkan/icd.d/intel_icd.json"
+steps:
+  # Library opens (no CLI args), finds the ISO and downloads its cover by serial.
+  - wait_for:
+      run: ["test", "-s", "${work}/xdg-cache/ps2-studio/covers/SLUS-21267.jpg"]
+      timeout_ms: 30000
+  - wait 1500
+  - screenshot library
+  - run:
+      run:
+        - python3
+        - -c
+        - |
+          import sys
+          from PIL import Image, ImageStat
+          with Image.open(sys.argv[1]) as im:
+              # First card cover, top-left of the grid.
+              cover = im.convert("L").crop((60, 110, 220, 330))
+              assert ImageStat.Stat(cover).stddev[0] > 30, "cover not drawn"
+          print("Cover visible in library")
+        - "${work}/library.png"
+      expect_contains: "Cover visible in library"
+  # Enter launches the selected game; the emulator starts presenting frames.
+  - press Return
+  - wait_for:
+      run: ["grep", "-c", "starting Need for Speed - Most Wanted (SLUS-21267)", "${work}/app.log"]
+      expect_contains: "1"
+      timeout_ms: 10000
+  - wait 8000
+  - screenshot game
+  - expect_visual:
+      before: library
+      after: game
+      region: [60, 110, 160, 220]
+      expect: changed
+  # Esc stops the emulator and returns to the same library view.
+  - press Escape
+  - wait_for:
+      run: ["grep", "-c", "back to library", "${work}/app.log"]
+      expect_contains: "1"
+      timeout_ms: 10000
+  - wait 1500
+  - screenshot back
+  - expect_visual:
+      before: library
+      after: back
+      region: [60, 110, 160, 220]
+      expect: unchanged

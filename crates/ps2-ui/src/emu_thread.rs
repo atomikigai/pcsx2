@@ -125,6 +125,8 @@ pub struct EmuLaunchConfig {
     pub iso_mount: Option<String>,
     pub load_state: Option<String>,
     pub save_state: Option<PathBuf>,
+    /// Memory Card image for slot 1: loaded at start, written back when the game saves.
+    pub memcard: Option<PathBuf>,
     pub fast_boot: bool,
     pub console_mode: bool,
     pub show_perf_hud: bool,
@@ -160,6 +162,7 @@ pub enum EmuCommand {
     SetDeinterlace(DeinterlaceMode),
     SetButton { mask: u16, pressed: bool },
     SetLeftStick { x: u8, y: u8 },
+    SetRightStick { x: u8, y: u8 },
     QuickSave,
     QuickLoad,
     ApplyPatch { addr: u32, word: u32 },
@@ -326,6 +329,7 @@ impl EmuHandle {
                 let shared = Arc::new(Mutex::new(initial));
                 let _ = init_tx.send(Arc::clone(&shared));
                 core.run_loop(cmd_rx, shared, notify_tx);
+                core.flush_memcard(true);
             })
             .expect("failed to spawn ps2-emu-60hz worker thread");
 
@@ -344,6 +348,11 @@ impl EmuHandle {
 
     pub fn send(&self, cmd: EmuCommand) {
         let _ = self.cmd_tx.send(cmd);
+    }
+
+    /// Extra command sender for input sources living on other threads (gamepad).
+    pub fn command_sender(&self) -> Sender<EmuCommand> {
+        self.cmd_tx.clone()
     }
 
     pub fn snapshot(&self) -> PublishedState {
@@ -749,6 +758,8 @@ struct EmuWorker {
     measured_fps: f32,
     emu_ms_avg: f32,
     perf_log_enabled: bool,
+    memcard_path: Option<PathBuf>,
+    memcard_flush_at: Option<Instant>,
     perf_window_emu_ms: Vec<f32>,
     perf_window_cpu_ms: Vec<f32>,
     perf_window_gfx_ms: Vec<f32>,
@@ -809,6 +820,12 @@ impl EmuWorker {
                 }
                 Err(e) => status_note = format!("ISO mount error ({e})"),
             }
+        }
+        if let Some(mc) = config.memcard.as_deref()
+            && mc.exists()
+            && let Err(e) = machine.sio2.memcard0.load_from_file(mc)
+        {
+            status_note = format!("{status_note} · {e}");
         }
         if let Some(state_path) = config.load_state {
             match std::fs::read(&state_path)
@@ -922,6 +939,8 @@ impl EmuWorker {
             measured_fps: 59.94,
             emu_ms_avg: 0.0,
             perf_log_enabled,
+            memcard_path: config.memcard,
+            memcard_flush_at: None,
             perf_window_emu_ms: Vec::with_capacity(120),
             perf_window_cpu_ms: Vec::with_capacity(120),
             perf_window_gfx_ms: Vec::with_capacity(120),
@@ -1108,7 +1127,49 @@ impl EmuWorker {
                 }
             }
 
+            self.flush_memcard(false);
             self.publish(&shared, &notify_tx);
+        }
+    }
+
+    /// Writes the Memory Card back once it has been quiet for a moment (games
+    /// write many pages per save), or immediately when `now` is set. The file is
+    /// written off the emulation thread via a snapshot to avoid a frame hitch.
+    fn flush_memcard(&mut self, now: bool) {
+        const SETTLE: Duration = Duration::from_secs(2);
+        let Some(path) = self.memcard_path.clone() else {
+            return;
+        };
+        let card = &mut self.machine.sio2.memcard0;
+        if !card.dirty {
+            return;
+        }
+        let t = Instant::now();
+        let due = *self.memcard_flush_at.get_or_insert(t + SETTLE);
+        if !now && t < due {
+            return;
+        }
+        self.memcard_flush_at = None;
+        card.dirty = false;
+        let Some(bytes) = card.raw_bytes().map(<[u8]>::to_vec) else {
+            return;
+        };
+        let write = move || {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let tmp = path.with_extension("ps2.tmp");
+            if let Err(e) = std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &path))
+            {
+                eprintln!("[memcard] failed to write {}: {e}", path.display());
+            }
+        };
+        if now {
+            write();
+        } else {
+            let _ = thread::Builder::new()
+                .name("memcard-write".into())
+                .spawn(write);
         }
     }
 
@@ -1371,6 +1432,10 @@ impl EmuWorker {
                 if self.perf_log_enabled {
                     eprintln!("[ps2-pad0] lx={x} ly={y}");
                 }
+            }
+            EmuCommand::SetRightStick { x, y } => {
+                self.machine.sio2.pad0.rx = x;
+                self.machine.sio2.pad0.ry = y;
             }
             EmuCommand::QuickSave => {
                 let blob = self.machine.save_state_bytes();

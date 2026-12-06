@@ -5543,6 +5543,7 @@ dependencies = [
  "gpui-kit",
  "gpui-kit-assets",
  "image",
+ "libc",
  "ps2-core",
  "ps2-gs",
  "ps2-jit",

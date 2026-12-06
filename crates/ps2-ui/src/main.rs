@@ -1,9 +1,14 @@
 //! PCSX2-RS Bare-Metal PS2 Emulator & Reverse Engineering Studio built on `gpui-kit`.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod audio;
 mod emu_thread;
+#[cfg(target_os = "linux")]
+mod gamepad;
+mod library;
+mod settings;
+mod shell;
 mod studio_assets;
 
 use std::sync::Arc;
@@ -52,15 +57,39 @@ struct Ps2Studio {
     /// `--fullscreen`: borderless game view without title, tool and status bars.
     fullscreen: bool,
     show_perf_hud: bool,
+    from_library: bool,
 }
 
-impl Ps2Studio {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let args: Vec<String> = std::env::args().skip(1).collect();
+/// Everything needed to start an emulator session inside the Studio view.
+pub struct StudioLaunch {
+    pub emu: EmuLaunchConfig,
+    pub fullscreen: bool,
+    pub audio: bool,
+    /// Started from the game library: Esc / Guide go back to it.
+    pub from_library: bool,
+}
+
+/// Emitted when the player leaves a game started from the library.
+pub struct ExitToLibrary;
+
+impl EventEmitter<ExitToLibrary> for Ps2Studio {}
+
+impl StudioLaunch {
+    /// True when the command line names something to boot; otherwise the
+    /// library opens.
+    fn args_request_session(args: &[String]) -> bool {
+        args.iter().any(|a| {
+            matches!(a.as_str(), "--bios" | "--iso" | "--load-state" | "--studio")
+                || !a.starts_with("--")
+        })
+    }
+
+    fn from_args(args: &[String]) -> Self {
         let mut primary: Option<String> = None;
         let mut iso_mount: Option<String> = None;
         let mut load_state: Option<String> = None;
         let mut save_state = None;
+        let mut memcard = None;
         let mut fast_boot = false;
         let mut console_mode = false;
         let mut fullscreen = false;
@@ -85,6 +114,10 @@ impl Ps2Studio {
                 }
                 "--save-state" if i + 1 < args.len() => {
                     save_state = Some(std::path::PathBuf::from(&args[i + 1]));
+                    i += 2;
+                }
+                "--memcard" if i + 1 < args.len() => {
+                    memcard = Some(std::path::PathBuf::from(&args[i + 1]));
                     i += 2;
                 }
                 "--gpu" if i + 1 < args.len() => {
@@ -156,30 +189,43 @@ impl Ps2Studio {
             }
         }
 
-        // Benchmarks and profilers need Studio to end by itself after a fixed window.
-        if let Some(secs) = std::env::var("PS2_STUDIO_EXIT_AFTER_SECS")
-            .ok()
-            .and_then(|v| v.parse::<f64>().ok())
-            .filter(|s| *s > 0.0)
-        {
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs_f64(secs));
-                std::process::exit(0);
-            });
+        Self {
+            emu: EmuLaunchConfig {
+                primary,
+                iso_mount,
+                load_state,
+                save_state,
+                memcard,
+                fast_boot,
+                console_mode,
+                show_perf_hud,
+                gpu_pref,
+                upscale_cfg,
+                pacing_mode,
+            },
+            fullscreen,
+            audio: true,
+            from_library: false,
         }
+    }
+}
 
-        let emu = EmuHandle::spawn(EmuLaunchConfig {
-            primary,
-            iso_mount,
-            load_state,
-            save_state,
-            fast_boot,
-            console_mode,
-            show_perf_hud,
-            gpu_pref,
-            upscale_cfg,
-            pacing_mode,
-        });
+impl Ps2Studio {
+    fn new(launch: StudioLaunch, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let StudioLaunch {
+            emu: config,
+            fullscreen,
+            audio,
+            from_library,
+        } = launch;
+        let console_mode = config.console_mode;
+        let show_perf_hud = config.show_perf_hud;
+        let emu = EmuHandle::spawn(config);
+        if !audio {
+            emu.send(EmuCommand::ToggleAudio);
+        }
+        #[cfg(target_os = "linux")]
+        gamepad::set_emu_target(Some(emu.command_sender()));
         let state = emu.snapshot();
         let selected_fn_idx = state
             .report
@@ -292,6 +338,7 @@ impl Ps2Studio {
             console_mode,
             fullscreen,
             show_perf_hud,
+            from_library,
         };
         if show_perf_hud {
             studio.sync_inspect_request();
@@ -2424,6 +2471,10 @@ impl Render for Ps2Studio {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 let key = ev.keystroke.key.as_str();
+                if this.from_library && key == "escape" {
+                    cx.emit(ExitToLibrary);
+                    return;
+                }
                 if key.eq_ignore_ascii_case("f3") {
                     this.show_perf_hud = !this.show_perf_hud;
                     this.sync_inspect_request();
@@ -2539,8 +2590,23 @@ fn main() {
         ]);
         cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
 
+        // Benchmarks and profilers need Studio to end by itself after a fixed window.
+        if let Some(secs) = std::env::var("PS2_STUDIO_EXIT_AFTER_SECS")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|s| *s > 0.0)
+        {
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+                std::process::exit(0);
+            });
+        }
+
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let open_library = !StudioLaunch::args_request_session(&args);
+
         let window_bounds = WindowBounds::centered(None, size(px(1440.), px(880.)), cx);
-        let window_bounds = if std::env::args().any(|a| a == "--fullscreen") {
+        let window_bounds = if args.iter().any(|a| a == "--fullscreen") {
             WindowBounds::Fullscreen(window_bounds.get_bounds())
         } else {
             window_bounds
@@ -2554,7 +2620,8 @@ fn main() {
             window.activate_window();
             window.set_window_title("PCSX2-RS · Bare-Metal PS2 Studio");
             Theme::change(ThemeMode::Dark, Some(window), cx);
-            cx.new(|cx| Ps2Studio::new(window, cx))
+            let launch = (!open_library).then(|| StudioLaunch::from_args(&args));
+            cx.new(|cx| shell::Shell::new(launch, window, cx))
         })
         .expect("failed to open PCSX2-RS Studio window");
     });
