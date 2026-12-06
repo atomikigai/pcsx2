@@ -135,6 +135,10 @@ pub struct NativeJitStats {
     pub cross_block_chains: u64,
     pub reg_cache_hits: u64,
     pub guest_insns_executed: u64,
+    /// Full code-cache flushes by cause: hot region full, verified I-cache change, RAM patch.
+    pub flushes_capacity: u64,
+    pub flushes_icache: u64,
+    pub flushes_page: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -451,6 +455,7 @@ impl NativeJit {
             .keys()
             .any(|&start_pc| (start_pc & !0xFFF) == page);
         if has_hit {
+            self.stats.flushes_page += 1;
             // Direct cross-block links in the hot code cache may target blocks on `page`;
             // flush the code cache so no stale direct jump survives a live RAM hot-patch.
             self.clear_dispatch_from_blocks();
@@ -599,6 +604,7 @@ impl NativeJit {
             };
             if flush {
                 self.pending_icache_verify = false;
+                self.stats.flushes_icache += 1;
                 self.clear_dispatch_from_blocks();
                 self.blocks.clear();
                 self.pending_links.clear();
@@ -676,6 +682,7 @@ impl NativeJit {
             || self.code_cache.next_aligned_cold_offset() + 65_536
                 > self.code_cache.capacity_bytes()
         {
+            self.stats.flushes_capacity += 1;
             self.clear_dispatch_from_blocks();
             self.blocks.clear();
             self.pending_links.clear();
@@ -689,6 +696,7 @@ impl NativeJit {
             em: X86Emitter::with_capacity(256),
             hot_base: predicted_base,
             cold_base,
+            spr_stack: (machine.ee.gpr[29] as u32).wrapping_sub(0x7000_0000) < 0x4000,
         };
         let mut reg_cache = RegCache::default();
 
@@ -1094,6 +1102,31 @@ struct ColdStubs {
     em: X86Emitter,
     hot_base: usize,
     cold_base: usize,
+    /// The guest stack (`$sp`) lived in scratchpad when the block was compiled, so
+    /// `$sp`-relative accesses test scratchpad first instead of detouring to cold stubs.
+    spr_stack: bool,
+}
+
+/// Inline scratchpad test for `$sp`-based accesses (`Rax` = guest address). On a hit it falls
+/// through with `Rax` = scratchpad base and `Rcx` = offset; the returned patches go to the
+/// generic RAM/cold path with `Rax` intact. Same bounds as the cold stub's scratchpad branch.
+fn emit_spr_stack_check(
+    em: &mut X86Emitter,
+    cold: &ColdStubs,
+    base: u8,
+) -> Option<[crate::x86_emitter::PatchRel32; 2]> {
+    if !cold.spr_stack || base != 29 {
+        return None;
+    }
+    em.mov_rr32(Reg64::Rcx, Reg64::Rax);
+    em.sub_ri32(Reg64::Rcx, 0x7000_0000);
+    em.cmp_ri32(Reg64::Rcx, 0x3FF0);
+    let out_of_range = em.jae_rel32();
+    // Fastmem off (`R14` = 0) keeps every access on the slow helper, as in the cold stub.
+    em.test_rr64(Reg64::R14, Reg64::R14);
+    let fastmem_off = em.jcc_rel32(Jcc::E);
+    em.load64(Reg64::Rax, Reg64::Rbx, 88);
+    Some([out_of_range, fastmem_off])
 }
 
 fn emit_ir_op(
@@ -1465,6 +1498,14 @@ fn emit_ir_op(
             if offset != 0 {
                 em.add_ri32(Reg64::Rax, offset as i32);
             }
+            let spr_done = emit_spr_stack_check(em, cold, base).map(|misses| {
+                em.load32_sx_indexed(Reg64::Rdx, Reg64::Rax, Reg64::Rcx);
+                let done = em.jmp_rel32();
+                for m in misses {
+                    em.patch_here(m);
+                }
+                done
+            });
             em.mov_rr32(Reg64::Rcx, Reg64::Rax);
             em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
             em.cmp_rr32(Reg64::Rcx, Reg64::R14);
@@ -1473,6 +1514,9 @@ fn emit_ir_op(
             let ram_hit = cold.hot_base + em.pos();
             em.load32_sx_indexed(Reg64::Rdx, Reg64::R13, Reg64::Rcx);
             let resume = cold.hot_base + em.pos();
+            if let Some(done) = spr_done {
+                em.patch_here(done);
+            }
             // Out-of-line cold stub (upper 16 MiB)
             cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
             cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
@@ -1511,6 +1555,14 @@ fn emit_ir_op(
                 em.add_ri32(Reg64::Rax, offset as i32);
             }
             let s = rc.read_gpr(em, src);
+            let spr_done = emit_spr_stack_check(em, cold, base).map(|misses| {
+                em.store32_indexed(Reg64::Rax, Reg64::Rcx, s);
+                let done = em.jmp_rel32();
+                for m in misses {
+                    em.patch_here(m);
+                }
+                done
+            });
             em.mov_rr32(Reg64::Rcx, Reg64::Rax);
             em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
             em.cmp_rr32(Reg64::Rcx, Reg64::R14);
@@ -1519,6 +1571,9 @@ fn emit_ir_op(
             let ram_hit = cold.hot_base + em.pos();
             em.store32_indexed(Reg64::R13, Reg64::Rcx, s);
             let resume = cold.hot_base + em.pos();
+            if let Some(done) = spr_done {
+                em.patch_here(done);
+            }
             cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
             cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
             cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
@@ -1551,6 +1606,14 @@ fn emit_ir_op(
             if offset != 0 {
                 em.add_ri32(Reg64::Rax, offset as i32);
             }
+            let spr_done = emit_spr_stack_check(em, cold, base).map(|misses| {
+                em.load64_indexed(Reg64::Rdx, Reg64::Rax, Reg64::Rcx);
+                let done = em.jmp_rel32();
+                for m in misses {
+                    em.patch_here(m);
+                }
+                done
+            });
             em.mov_rr32(Reg64::Rcx, Reg64::Rax);
             em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
             em.cmp_rr32(Reg64::Rcx, Reg64::R14);
@@ -1559,6 +1622,9 @@ fn emit_ir_op(
             let ram_hit = cold.hot_base + em.pos();
             em.load64_indexed(Reg64::Rdx, Reg64::R13, Reg64::Rcx);
             let resume = cold.hot_base + em.pos();
+            if let Some(done) = spr_done {
+                em.patch_here(done);
+            }
             cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
             cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
             cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
@@ -1595,6 +1661,14 @@ fn emit_ir_op(
                 em.add_ri32(Reg64::Rax, offset as i32);
             }
             let s = rc.read_gpr(em, src);
+            let spr_done = emit_spr_stack_check(em, cold, base).map(|misses| {
+                em.store64_indexed(Reg64::Rax, Reg64::Rcx, s);
+                let done = em.jmp_rel32();
+                for m in misses {
+                    em.patch_here(m);
+                }
+                done
+            });
             em.mov_rr32(Reg64::Rcx, Reg64::Rax);
             em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
             em.cmp_rr32(Reg64::Rcx, Reg64::R14);
@@ -1603,6 +1677,9 @@ fn emit_ir_op(
             let ram_hit = cold.hot_base + em.pos();
             em.store64_indexed(Reg64::R13, Reg64::Rcx, s);
             let resume = cold.hot_base + em.pos();
+            if let Some(done) = spr_done {
+                em.patch_here(done);
+            }
             cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
             cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
             cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
@@ -1636,6 +1713,15 @@ fn emit_ir_op(
                 em.add_ri32(Reg64::Rax, offset as i32);
             }
             em.and_ri32(Reg64::Rax, !0xF);
+            let spr_done = emit_spr_stack_check(em, cold, base).map(|misses| {
+                em.movdqu_load_indexed(0, Reg64::Rax, Reg64::Rcx);
+                em.movdqu_store(Reg64::R12, (dst as i32) * 16, 0);
+                let done = em.jmp_rel32();
+                for m in misses {
+                    em.patch_here(m);
+                }
+                done
+            });
             em.mov_rr32(Reg64::Rcx, Reg64::Rax);
             em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
             em.cmp_rr32(Reg64::Rcx, Reg64::R14);
@@ -1645,6 +1731,9 @@ fn emit_ir_op(
             em.movdqu_load_indexed(0, Reg64::R13, Reg64::Rcx);
             em.movdqu_store(Reg64::R12, (dst as i32) * 16, 0);
             let resume = cold.hot_base + em.pos();
+            if let Some(done) = spr_done {
+                em.patch_here(done);
+            }
             cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
             cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
             cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
@@ -1677,6 +1766,15 @@ fn emit_ir_op(
                 em.add_ri32(Reg64::Rax, offset as i32);
             }
             em.and_ri32(Reg64::Rax, !0xF);
+            let spr_done = emit_spr_stack_check(em, cold, base).map(|misses| {
+                em.movdqu_load(0, Reg64::R12, (src as i32) * 16);
+                em.movdqu_store_indexed(Reg64::Rax, Reg64::Rcx, 0);
+                let done = em.jmp_rel32();
+                for m in misses {
+                    em.patch_here(m);
+                }
+                done
+            });
             em.mov_rr32(Reg64::Rcx, Reg64::Rax);
             em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
             em.cmp_rr32(Reg64::Rcx, Reg64::R14);
@@ -1686,6 +1784,9 @@ fn emit_ir_op(
             em.movdqu_load(0, Reg64::R12, (src as i32) * 16);
             em.movdqu_store_indexed(Reg64::R13, Reg64::Rcx, 0);
             let resume = cold.hot_base + em.pos();
+            if let Some(done) = spr_done {
+                em.patch_here(done);
+            }
             cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
             cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
             cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
@@ -1811,6 +1912,16 @@ fn emit_ir_op(
             if offset != 0 {
                 em.add_ri32(Reg64::Rax, offset as i32);
             }
+            let spr_done = emit_spr_stack_check(em, cold, base).map(|misses| {
+                em.load32_indexed(Reg64::Rdx, Reg64::Rax, Reg64::Rcx);
+                em.load64(Reg64::R10, Reg64::Rbx, 48);
+                em.store32(Reg64::R10, (ft as i32) * 4, Reg64::Rdx);
+                let done = em.jmp_rel32();
+                for m in misses {
+                    em.patch_here(m);
+                }
+                done
+            });
             em.mov_rr32(Reg64::Rcx, Reg64::Rax);
             em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
             em.cmp_rr32(Reg64::Rcx, Reg64::R14);
@@ -1821,6 +1932,9 @@ fn emit_ir_op(
             em.load64(Reg64::R10, Reg64::Rbx, 48);
             em.store32(Reg64::R10, (ft as i32) * 4, Reg64::Rdx);
             let resume = cold.hot_base + em.pos();
+            if let Some(done) = spr_done {
+                em.patch_here(done);
+            }
             cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
             cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
             cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
@@ -1855,6 +1969,16 @@ fn emit_ir_op(
             if offset != 0 {
                 em.add_ri32(Reg64::Rax, offset as i32);
             }
+            let spr_done = emit_spr_stack_check(em, cold, base).map(|misses| {
+                em.load64(Reg64::R10, Reg64::Rbx, 48);
+                em.load32(Reg64::Rdx, Reg64::R10, (ft as i32) * 4);
+                em.store32_indexed(Reg64::Rax, Reg64::Rcx, Reg64::Rdx);
+                let done = em.jmp_rel32();
+                for m in misses {
+                    em.patch_here(m);
+                }
+                done
+            });
             em.mov_rr32(Reg64::Rcx, Reg64::Rax);
             em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
             em.cmp_rr32(Reg64::Rcx, Reg64::R14);
@@ -1865,6 +1989,9 @@ fn emit_ir_op(
             em.load32(Reg64::Rdx, Reg64::R10, (ft as i32) * 4);
             em.store32_indexed(Reg64::R13, Reg64::Rcx, Reg64::Rdx);
             let resume = cold.hot_base + em.pos();
+            if let Some(done) = spr_done {
+                em.patch_here(done);
+            }
             cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
             cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
             cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);

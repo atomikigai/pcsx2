@@ -761,7 +761,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 }
                 (None, 0u64, 0u64)
             } else {
-                let mut jit = NativeJit::new(16 * 1024 * 1024)?;
+                let mut jit = NativeJit::new(128 * 1024 * 1024)?;
                 if let Ok(vu1_jit) = ps2_jit::Vu1NativeJit::new(4 * 1024 * 1024) {
                     machine.vu1.set_jit_executor(Some(Box::new(vu1_jit)));
                 }
@@ -1609,12 +1609,16 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 let total_ops = (st.native_ops_emitted + st.fallback_ops_emitted).max(1);
                 let pct = (st.native_ops_emitted as f64) * 100.0 / (total_ops as f64);
                 println!(
-                    "EE Native JIT: blocks={} · native={}/{} ({pct:.1}%) · self_loops={} · cache_hits={}",
+                    "EE Native JIT: blocks={} · native={}/{} ({pct:.1}%) · self_loops={} · cache_hits={} · flushes(capacity={} icache={} page={}) code_bytes={}",
                     st.blocks_compiled,
                     st.native_ops_emitted,
                     total_ops,
                     st.self_chained_loops,
-                    st.cache_hits
+                    st.cache_hits,
+                    st.flushes_capacity,
+                    st.flushes_icache,
+                    st.flushes_page,
+                    st.code_bytes_emitted
                 );
             }
             println!(
@@ -1749,7 +1753,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     if let Ok(vu1_jit) = ps2_jit::Vu1NativeJit::new(4 * 1024 * 1024) {
                         machine.vu1.set_jit_executor(Some(Box::new(vu1_jit)));
                     }
-                    let mut jit = NativeJit::new(32 * 1024 * 1024)?;
+                    let mut jit = NativeJit::new(128 * 1024 * 1024)?;
                     jit.prof_enabled = profile;
                     Some(jit)
                 } else {
@@ -2504,7 +2508,7 @@ fn run_regression_check(
 
     let frames = frames.max(1);
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-    let mut native_jit = NativeJit::new(16 * 1024 * 1024).ok();
+    let mut native_jit = NativeJit::new(128 * 1024 * 1024).ok();
     let mut vk = VulkanGsRenderer::new_bgra(m.gs.fb_width.max(1), m.gs.fb_height.max(1)).ok();
     m.gs.skip_main_fb_sw_raster = vk.is_some();
     let mut bgra = Vec::new();

@@ -866,7 +866,7 @@ impl EmuWorker {
         };
         let use_vulkan_submit = mtgs_vk.is_some();
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-        let native_jit = NativeJit::new(32 * 1024 * 1024).ok();
+        let native_jit = NativeJit::new(128 * 1024 * 1024).ok();
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         if native_jit.is_some()
             && let Ok(vu1_jit) = ps2_jit::Vu1NativeJit::new(4 * 1024 * 1024)
