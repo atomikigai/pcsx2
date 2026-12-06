@@ -84,12 +84,34 @@ struct GpuRttSlot {
     image_set: vk::DescriptorSet,
 }
 
+/// Frames the CPU may record ahead of the GPU.
+const FRAMES_IN_FLIGHT: usize = 2;
+
+/// Per-frame GPU resources written by the CPU while the other slot may still execute.
+struct FrameSlot {
+    cmd_buf: vk::CommandBuffer,
+    fence: vk::Fence,
+    /// A submission signals `fence` and has not been waited on yet.
+    pending: bool,
+    /// Bytes of output pixels this slot copies to its readback buffer, unread so far.
+    readback_len: Option<usize>,
+    vbuf: vk::Buffer,
+    vbuf_mem: vk::DeviceMemory,
+    vbuf_mapped: *mut GpuVertex,
+    tex_staging_buf: vk::Buffer,
+    tex_staging_mem: vk::DeviceMemory,
+    tex_staging_mapped: *mut u8,
+}
+
 struct FeedbackImage {
     image: vk::Image,
     mem: vk::DeviceMemory,
     view: vk::ImageView,
     alloc_bytes: u64,
     image_set: vk::DescriptorSet,
+    /// True once the image holds a snapshot and rests in `SHADER_READ_ONLY_OPTIMAL`, so
+    /// partial snapshots can keep the texels outside the copied rectangle.
+    ready: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -323,6 +345,8 @@ pub struct VulkanRendererStats {
     pub frame_depth_only_draws: u32,
     pub last_submit_us: u64,
     pub last_prep_us: u64,
+    /// Time the last frame blocked on GPU fences. With two frames in flight this is the
+    /// stall left after overlapping CPU work, not the GPU execution time.
     pub last_gpu_us: u64,
     pub vram_bytes_allocated: u64,
 }
@@ -336,8 +360,14 @@ pub struct VulkanGsRenderer {
     device: ash::Device,
     queue: vk::Queue,
     cmd_pool: vk::CommandPool,
+    /// Current frame-slot aliases of `frames[frame_slot]` (command buffer, fence, vertex and
+    /// texture staging buffers). Two slots let the CPU build frame N+1 while the GPU runs N.
     cmd_buf: vk::CommandBuffer,
     fence: vk::Fence,
+    frames: [FrameSlot; FRAMES_IN_FLIGHT],
+    frame_slot: usize,
+    /// Microseconds the current frame spent blocked on GPU fences.
+    frame_wait_us: u64,
 
     // Color & Depth attachments + optional DMA-BUF zero-copy exporter
     mem_props: vk::PhysicalDeviceMemoryProperties,
@@ -360,7 +390,6 @@ pub struct VulkanGsRenderer {
     tex_samplers: [vk::Sampler; SAMPLER_VARIANTS],
     sampler_sets: [vk::DescriptorSet; SAMPLER_VARIANTS],
     tex_staging_buf: vk::Buffer,
-    tex_staging_mem: vk::DeviceMemory,
     tex_staging_mapped: *mut u8,
     tex_decode_scratch: Vec<u8>,
     frame_tex_map: HashMap<FrameTexKey, usize>,
@@ -398,13 +427,19 @@ pub struct VulkanGsRenderer {
 
     // Persistently mapped Vertex & Readback/Staging buffers
     vbuf: vk::Buffer,
-    vbuf_mem: vk::DeviceMemory,
     vbuf_mapped: *mut GpuVertex,
 
     staging_buf: vk::Buffer,
     staging_mem: vk::DeviceMemory,
     staging_mapped: *mut u8,
     staging_size: usize,
+    /// Second readback buffer so frame slot 1 can copy its output while slot 0's copy is
+    /// still unread (`render_scene_pipelined`). Same size as `staging_buf`.
+    staging2_buf: vk::Buffer,
+    staging2_mem: vk::DeviceMemory,
+    staging2_mapped: *mut u8,
+    /// Set by `render_scene_pipelined`: record the readback without waiting for it.
+    async_readback: bool,
 
     pub stats: VulkanRendererStats,
 }
@@ -595,6 +630,14 @@ impl VulkanGsRenderer {
                 vk::BufferUsageFlags::TRANSFER_SRC,
                 false,
             )?;
+        let (tex_staging_buf2, tex_staging_mem2, tex_staging_mapped2, tex_stg_bytes2) =
+            create_host_buffer(
+                &device,
+                &mem_props,
+                TEX_STAGING_BYTES,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                false,
+            )?;
 
         let create_layout = |descriptor_type| {
             let bindings = [vk::DescriptorSetLayoutBinding::default()
@@ -701,6 +744,7 @@ impl VulkanGsRenderer {
             view: fb_copy_view,
             alloc_bytes: fb_copy_bytes,
             image_set: feedback_image_set,
+            ready: false,
         };
         let fsr_src_ds = target_sets[MAX_RTT_SLOTS + 1];
         bind_sampled_image(&device, image_view, fsr_src_ds);
@@ -1311,11 +1355,25 @@ impl VulkanGsRenderer {
             vk::BufferUsageFlags::VERTEX_BUFFER,
             false,
         )?;
+        let (vbuf2, vbuf_mem2, vbuf_ptr2, vbuf_alloc_bytes2) = create_host_buffer(
+            &device,
+            &mem_props,
+            vbuf_bytes,
+            vk::BufferUsageFlags::VERTEX_BUFFER,
+            false,
+        )?;
         let (staging_buf, staging_mem, staging_mapped, staging_alloc_bytes) = create_host_buffer(
             &device,
             &mem_props,
             frame_bytes,
             vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+            true,
+        )?;
+        let (staging2_buf, staging2_mem, staging2_mapped, _) = create_host_buffer(
+            &device,
+            &mem_props,
+            frame_bytes,
+            vk::BufferUsageFlags::TRANSFER_DST,
             true,
         )?;
 
@@ -1333,12 +1391,41 @@ impl VulkanGsRenderer {
                 &vk::CommandBufferAllocateInfo::default()
                     .command_pool(cmd_pool)
                     .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
+                    .command_buffer_count(FRAMES_IN_FLIGHT as u32),
             )
         }
-        .map_err(|e| format!("vkAllocateCommandBuffers: {e}"))?[0];
+        .map_err(|e| format!("vkAllocateCommandBuffers: {e}"))?;
         let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
             .map_err(|e| format!("vkCreateFence: {e}"))?;
+        let fence2 = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
+            .map_err(|e| format!("vkCreateFence: {e}"))?;
+        let frames = [
+            FrameSlot {
+                cmd_buf: cmd_buf[0],
+                fence,
+                pending: false,
+                readback_len: None,
+                vbuf,
+                vbuf_mem,
+                vbuf_mapped: vbuf_ptr.cast::<GpuVertex>(),
+                tex_staging_buf,
+                tex_staging_mem,
+                tex_staging_mapped,
+            },
+            FrameSlot {
+                cmd_buf: cmd_buf[1],
+                fence: fence2,
+                pending: false,
+                readback_len: None,
+                vbuf: vbuf2,
+                vbuf_mem: vbuf_mem2,
+                vbuf_mapped: vbuf_ptr2.cast::<GpuVertex>(),
+                tex_staging_buf: tex_staging_buf2,
+                tex_staging_mem: tex_staging_mem2,
+                tex_staging_mapped: tex_staging_mapped2,
+            },
+        ];
+        let cmd_buf = cmd_buf[0];
 
         let mut renderer = Self {
             _entry: entry,
@@ -1348,6 +1435,9 @@ impl VulkanGsRenderer {
             cmd_pool,
             cmd_buf,
             fence,
+            frames,
+            frame_slot: 0,
+            frame_wait_us: 0,
             mem_props,
             color_format,
             color_alloc_size: color_bytes,
@@ -1366,7 +1456,6 @@ impl VulkanGsRenderer {
             tex_samplers,
             sampler_sets,
             tex_staging_buf,
-            tex_staging_mem,
             tex_staging_mapped,
             tex_decode_scratch: Vec::with_capacity(256 * 256 * 4),
             frame_tex_map: HashMap::with_capacity(64),
@@ -1398,12 +1487,15 @@ impl VulkanGsRenderer {
             fsr_src_ds,
             fsr_targets: None,
             vbuf,
-            vbuf_mem,
             vbuf_mapped: vbuf_ptr.cast::<GpuVertex>(),
             staging_buf,
             staging_mem,
             staging_mapped,
             staging_size: frame_bytes,
+            staging2_buf,
+            staging2_mem,
+            staging2_mapped,
+            async_readback: false,
             stats: VulkanRendererStats {
                 device_name,
                 device_kind,
@@ -1431,7 +1523,9 @@ impl VulkanGsRenderer {
                     + depth_bytes
                     + fb_copy_bytes
                     + tex_stg_bytes
+                    + tex_stg_bytes2
                     + vbuf_alloc_bytes
+                    + vbuf_alloc_bytes2
                     + staging_alloc_bytes,
             },
         };
@@ -1527,6 +1621,51 @@ impl VulkanGsRenderer {
         true
     }
 
+    /// Blocks until frame slot `idx` finishes on the GPU. Returns the microseconds spent waiting.
+    fn wait_frame_slot(&mut self, idx: usize) -> Result<u64, String> {
+        if !self.frames[idx].pending {
+            return Ok(0);
+        }
+        let t = Instant::now();
+        let fence = self.frames[idx].fence;
+        unsafe {
+            self.device
+                .wait_for_fences(&[fence], true, u64::MAX)
+                .map_err(|e| format!("vkWaitForFences: {e}"))?;
+            self.device
+                .reset_fences(&[fence])
+                .map_err(|e| format!("vkResetFences: {e}"))?;
+        }
+        self.frames[idx].pending = false;
+        let us = t.elapsed().as_micros() as u64;
+        self.frame_wait_us += us;
+        Ok(us)
+    }
+
+    /// Waits for every in-flight frame. Required before destroying or re-describing resources
+    /// (images, descriptor sets) that a pending submission may still reference.
+    fn wait_gpu_idle(&mut self) -> Result<(), String> {
+        for idx in 0..FRAMES_IN_FLIGHT {
+            self.wait_frame_slot(idx)?;
+        }
+        Ok(())
+    }
+
+    /// Switches to the next frame slot, waiting only for the submission that last used it.
+    fn begin_frame_slot(&mut self) -> Result<(), String> {
+        self.frame_wait_us = 0;
+        self.frame_slot = (self.frame_slot + 1) % FRAMES_IN_FLIGHT;
+        self.wait_frame_slot(self.frame_slot)?;
+        let f = &self.frames[self.frame_slot];
+        self.cmd_buf = f.cmd_buf;
+        self.fence = f.fence;
+        self.vbuf = f.vbuf;
+        self.vbuf_mapped = f.vbuf_mapped;
+        self.tex_staging_buf = f.tex_staging_buf;
+        self.tex_staging_mapped = f.tex_staging_mapped;
+        Ok(())
+    }
+
     /// Ensures texture slot `slot_idx` owns a `VkImage` + `VkImageView` of exact dimensions
     /// `(width, height)` and updates its sampled-image descriptor.
     fn ensure_slot_image(
@@ -1544,7 +1683,10 @@ impl VulkanGsRenderer {
             return Ok(());
         }
 
-        // Destroy previous image if dimensions changed (caller guarantees GPU is idle).
+        // Destroy previous image if dimensions changed; in-flight frames may still sample it.
+        if self.tex_slots[slot_idx].gpu.is_some() {
+            self.wait_gpu_idle()?;
+        }
         if let Some(old) = self.tex_slots[slot_idx].gpu.take() {
             unsafe {
                 self.device.destroy_image_view(old.view, None);
@@ -1724,6 +1866,7 @@ impl VulkanGsRenderer {
         if uploads.is_empty() {
             return Ok(());
         }
+        self.wait_frame_slot(self.frame_slot)?;
         unsafe {
             self.device
                 .reset_command_buffer(self.cmd_buf, vk::CommandBufferResetFlags::empty())
@@ -1765,6 +1908,7 @@ impl VulkanGsRenderer {
     ) -> Result<(), String> {
         let w = src_w.clamp(1, MAX_TEX_DIM);
         let h = src_h.clamp(1, MAX_TEX_DIM);
+        self.wait_gpu_idle()?;
         self.ensure_slot_image(0, w, h)?;
         let byte_len = (w as usize) * (h as usize) * 4;
         let copy_len = byte_len.min(rgba.len()).min(TEX_STAGING_BYTES);
@@ -1913,6 +2057,7 @@ impl VulkanGsRenderer {
             self.feedback.mem = new_fb_copy_mem;
             self.feedback.view = new_fb_copy_view;
             self.feedback.alloc_bytes = new_fb_copy_bytes;
+            self.feedback.ready = false;
             self.framebuffer = new_framebuffer;
             self.stats.width = width;
             self.stats.height = height;
@@ -1999,6 +2144,25 @@ impl VulkanGsRenderer {
             self.staging_mem = new_staging_mem;
             self.staging_mapped = new_staging_mapped;
             self.staging_size = needed_staging;
+            let (buf2, mem2, mapped2, _) = create_host_buffer(
+                &self.device,
+                &self.mem_props,
+                needed_staging,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                true,
+            )?;
+            unsafe {
+                self.device.unmap_memory(self.staging2_mem);
+                self.device.destroy_buffer(self.staging2_buf, None);
+                self.device.free_memory(self.staging2_mem, None);
+            }
+            self.staging2_buf = buf2;
+            self.staging2_mem = mem2;
+            self.staging2_mapped = mapped2;
+            // Unread pipelined frames pointed into the old buffers.
+            for f in &mut self.frames {
+                f.readback_len = None;
+            }
         }
         Ok(())
     }
@@ -2018,6 +2182,9 @@ impl VulkanGsRenderer {
             && gpu.height == h
         {
             return Ok(());
+        }
+        if self.rtt_slots[rtt_idx].gpu.is_some() {
+            self.wait_gpu_idle()?;
         }
         if let Some(old) = self.rtt_slots[rtt_idx].gpu.take() {
             unsafe {
@@ -2182,6 +2349,32 @@ impl VulkanGsRenderer {
         }
     }
 
+    /// Like `render_scene` with a readback, but returns the previous frame's pixels in `out`
+    /// (empty on the first frame or after a resize) so the GPU never stalls the caller.
+    /// Adds one frame of latency; intended for presentation paths that copy to the UI.
+    pub fn render_scene_pipelined(
+        &mut self,
+        gs: &GsState,
+        out: &mut Vec<u8>,
+    ) -> Result<u32, String> {
+        self.async_readback = true;
+        let res = self.render_scene(gs, Some(out));
+        self.async_readback = false;
+        res
+    }
+
+    /// Delivers the newest frame still held back by `render_scene_pipelined` (for pauses and
+    /// single steps). Returns `false` when nothing is pending.
+    pub fn flush_pipelined_readback(&mut self, out: &mut Vec<u8>) -> Result<bool, String> {
+        let slot = self.frame_slot;
+        let Some(len) = self.frames[slot].readback_len.take() else {
+            return Ok(false);
+        };
+        self.wait_frame_slot(slot)?;
+        self.copy_completed_readback(slot, out, len);
+        Ok(true)
+    }
+
     /// Renders an entire `GsState` scene: dynamically adapts to resolution changes, executes
     /// live offscreen GPU render-to-texture passes (reflections, bloom, motion blur) and main-FB
     /// feedback passes in chronological order, resolves textured draws through the 512-slot LRU
@@ -2198,6 +2391,7 @@ impl VulkanGsRenderer {
         self.gs_height = gs_h;
         let scale = self.upscale.internal_scale.clamp(1, 4);
         self.resize(gs_w.saturating_mul(scale), gs_h.saturating_mul(scale))?;
+        self.begin_frame_slot()?;
         self.frame_counter = self.frame_counter.wrapping_add(1);
         let frame_id = self.frame_counter;
 
@@ -2819,6 +3013,7 @@ impl VulkanGsRenderer {
         let gs_w = self.gs_width.max(1);
         let gs_h = self.gs_height.max(1);
         self.resize(gs_w.saturating_mul(scale), gs_h.saturating_mul(scale))?;
+        self.begin_frame_slot()?;
         self.stats.frame_depth_only_draws = 0;
         self.render_draw_calls_internal(draw_calls, &[], None, None, None, &[], out_rgba, t0)
     }
@@ -2871,12 +3066,18 @@ impl VulkanGsRenderer {
         struct PassChunk {
             target: RenderTarget,
             snapshot_main_fb: bool,
+            /// Normalized `[u0, v0, u1, v1]` union of the feedback texels sampled from this
+            /// chunk's snapshot (`None` = nothing sampled yet). `snap_full` forces a full copy.
+            snap_rect: Option<[f32; 4]>,
+            snap_full: bool,
             sampled_rtts: u16,
             ops: Vec<BatchOp>,
         }
 
         let mut chunks: Vec<PassChunk> = Vec::with_capacity(32);
         let mut main_fb_dirty_since_snap = false;
+        // Chunk that owns the newest MainFb snapshot; later feedback draws sample from it.
+        let mut last_snap_chunk: Option<usize> = None;
         type FeedbackSig = (bool, u8, u8, u8, u8, u8, [u8; 4]);
         let mut last_feedback_sig: Option<FeedbackSig> = None;
 
@@ -3079,10 +3280,15 @@ impl VulkanGsRenderer {
 
             // Ensure current PassChunk targets `rt` (and breaks when a feedback snapshot is needed)
             let need_new_chunk = need_snap || chunks.last().is_none_or(|c| c.target != rt);
+            if need_snap {
+                last_snap_chunk = Some(chunks.len());
+            }
             if need_new_chunk {
                 chunks.push(PassChunk {
                     target: rt,
                     snapshot_main_fb: need_snap,
+                    snap_rect: None,
+                    snap_full: false,
                     sampled_rtts: 0,
                     ops: Vec::with_capacity(16),
                 });
@@ -3570,6 +3776,30 @@ impl VulkanGsRenderer {
             }
             let emitted = (vbuf_local.len() as u32) - batch_start;
             if emitted > 0
+                && tex_binding == TexBinding::Feedback
+                && let Some(snap) = last_snap_chunk.and_then(|i| chunks.get_mut(i))
+                && !snap.snap_full
+            {
+                match feedback_sample_bounds(
+                    &vbuf_local[batch_start as usize..],
+                    dc.clamp_1.wms,
+                    dc.clamp_1.wmt,
+                ) {
+                    Some(b) => {
+                        snap.snap_rect = Some(match snap.snap_rect {
+                            Some(r) => [
+                                r[0].min(b[0]),
+                                r[1].min(b[1]),
+                                r[2].max(b[2]),
+                                r[3].max(b[3]),
+                            ],
+                            None => b,
+                        });
+                    }
+                    None => snap.snap_full = true,
+                }
+            }
+            if emitted > 0
                 && let Some(cur) = chunks.last_mut()
             {
                 let sc = to_scissor_rect(dc.scissor, rt, tw, th);
@@ -3696,6 +3926,8 @@ impl VulkanGsRenderer {
                 chunks.push(PassChunk {
                     target: RenderTarget::MainFb,
                     snapshot_main_fb: false,
+                    snap_rect: None,
+                    snap_full: false,
                     sampled_rtts: 0,
                     ops: vec![op],
                 });
@@ -3741,6 +3973,22 @@ impl VulkanGsRenderer {
                 .map_err(|e| format!("begin_command_buffer: {e}"))?;
         }
 
+        // The previous frame may still execute on the queue: order all of its attachment,
+        // sampling and transfer accesses before this frame touches the shared images.
+        unsafe {
+            let mb = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
+            self.device.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &mb,
+                &[],
+                &[],
+            );
+        }
         // Record all new CPU->GPU texture uploads BEFORE entering any RenderPass!
         self.record_pending_uploads(pending_uploads);
 
@@ -3759,14 +4007,37 @@ impl VulkanGsRenderer {
             chunks.push(PassChunk {
                 target: RenderTarget::MainFb,
                 snapshot_main_fb: false,
+                snap_rect: None,
+                snap_full: false,
                 sampled_rtts: 0,
                 ops: Vec::new(),
             });
         }
 
+        // The newest snapshot outlives the frame: draws in the next frame may sample it before
+        // taking their own, so it stays a full copy to keep the previous contents exact.
+        if let Some(last) = chunks.iter_mut().rev().find(|c| c.snapshot_main_fb) {
+            last.snap_full = true;
+        }
         for chunk in &chunks {
             // 1. Snapshot MainFb -> Feedback image if requested by this chunk
-            if chunk.snapshot_main_fb {
+            let snap_copy = if !chunk.snapshot_main_fb {
+                None
+            } else if chunk.snap_full || !self.feedback.ready {
+                Some(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: vk::Extent2D {
+                        width: main_w,
+                        height: main_h,
+                    },
+                })
+            } else {
+                chunk
+                    .snap_rect
+                    .map(|r| feedback_copy_rect(r, main_w, main_h, scale_x.max(scale_y)))
+                    .filter(|r| r.extent.width > 0 && r.extent.height > 0)
+            };
+            if let Some(copy_rect) = snap_copy {
                 if !main_fb_started {
                     let rp_begin = vk::RenderPassBeginInfo::default()
                         .render_pass(self.render_pass)
@@ -3798,9 +4069,15 @@ impl VulkanGsRenderer {
                     vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
                     vk::AccessFlags::TRANSFER_READ,
                 );
+                let full_copy =
+                    copy_rect.extent.width == main_w && copy_rect.extent.height == main_h;
                 self.cmd_image_barrier(
                     self.feedback.image,
-                    vk::ImageLayout::UNDEFINED,
+                    if full_copy || !self.feedback.ready {
+                        vk::ImageLayout::UNDEFINED
+                    } else {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    },
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     vk::PipelineStageFlags::FRAGMENT_SHADER,
                     vk::PipelineStageFlags::TRANSFER,
@@ -3814,17 +4091,25 @@ impl VulkanGsRenderer {
                         base_array_layer: 0,
                         layer_count: 1,
                     },
-                    src_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                    src_offset: vk::Offset3D {
+                        x: copy_rect.offset.x,
+                        y: copy_rect.offset.y,
+                        z: 0,
+                    },
                     dst_subresource: vk::ImageSubresourceLayers {
                         aspect_mask: vk::ImageAspectFlags::COLOR,
                         mip_level: 0,
                         base_array_layer: 0,
                         layer_count: 1,
                     },
-                    dst_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                    dst_offset: vk::Offset3D {
+                        x: copy_rect.offset.x,
+                        y: copy_rect.offset.y,
+                        z: 0,
+                    },
                     extent: vk::Extent3D {
-                        width: main_w,
-                        height: main_h,
+                        width: copy_rect.extent.width,
+                        height: copy_rect.extent.height,
                         depth: 1,
                     },
                 }];
@@ -3857,6 +4142,7 @@ impl VulkanGsRenderer {
                     vk::AccessFlags::TRANSFER_WRITE,
                     vk::AccessFlags::SHADER_READ,
                 );
+                self.feedback.ready = true;
             }
 
             // 2. Transition every offscreen RTT sampled in this chunk to SHADER_READ_ONLY_OPTIMAL
@@ -4347,7 +4633,7 @@ impl VulkanGsRenderer {
                     self.cmd_buf,
                     final_image,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    self.staging_buf,
+                    self.readback_buffer(self.frame_slot).0,
                     &final_copy,
                 );
             }
@@ -4365,19 +4651,27 @@ impl VulkanGsRenderer {
             self.device
                 .queue_submit(self.queue, &submits, self.fence)
                 .map_err(|e| format!("vkQueueSubmit: {e}"))?;
-            self.device
-                .wait_for_fences(&[self.fence], true, u64::MAX)
-                .map_err(|e| format!("vkWaitForFences: {e}"))?;
-            self.device
-                .reset_fences(&[self.fence])
-                .map_err(|e| format!("vkResetFences: {e}"))?;
         }
-        let gpu_us = t_gpu.elapsed().as_micros() as u64;
-
+        self.frames[self.frame_slot].pending = true;
+        let _ = t_gpu;
         if let Some(out) = out_rgba {
             let copy_len = out_bytes.min(self.staging_size);
-            self.copy_completed_readback(out, copy_len);
+            if self.async_readback {
+                // Deliver the previous frame instead: it ran while this one was prepared.
+                self.frames[self.frame_slot].readback_len = Some(copy_len);
+                let prev = (self.frame_slot + 1) % FRAMES_IN_FLIGHT;
+                out.clear();
+                if let Some(len) = self.frames[prev].readback_len.take() {
+                    self.wait_frame_slot(prev)?;
+                    self.copy_completed_readback(prev, out, len);
+                }
+            } else {
+                self.wait_frame_slot(self.frame_slot)?;
+                self.copy_completed_readback(self.frame_slot, out, copy_len);
+            }
         }
+        // Time this frame spent blocked on GPU completion (previous slot, resources, readback).
+        let gpu_us = self.frame_wait_us;
 
         let tris = (scene_vert_count / 3) as u32;
         self.stats.frames_submitted += 1;
@@ -4395,6 +4689,7 @@ impl VulkanGsRenderer {
         readback_rgba: Option<&mut Vec<u8>>,
     ) -> Result<(), String> {
         let copy_len = rgba_pixels.len().min(self.staging_size);
+        self.wait_gpu_idle()?;
         let t0 = Instant::now();
 
         unsafe {
@@ -4505,7 +4800,7 @@ impl VulkanGsRenderer {
         }
 
         if let Some(out) = readback_rgba {
-            self.copy_completed_readback(out, copy_len);
+            self.copy_completed_readback(0, out, copy_len);
         }
 
         self.stats.frames_submitted += 1;
@@ -4513,11 +4808,20 @@ impl VulkanGsRenderer {
         Ok(())
     }
 
-    fn copy_completed_readback(&self, out: &mut Vec<u8>, len: usize) {
+    /// Readback buffer and mapping used by frame `slot`.
+    fn readback_buffer(&self, slot: usize) -> (vk::Buffer, *mut u8) {
+        if slot == 0 {
+            (self.staging_buf, self.staging_mapped)
+        } else {
+            (self.staging2_buf, self.staging2_mapped)
+        }
+    }
+
+    fn copy_completed_readback(&self, slot: usize, out: &mut Vec<u8>, len: usize) {
         debug_assert!(len <= self.staging_size);
         // The caller has waited for the transfer fence. The coherent mapping is
         // valid for the staging allocation and is not written during this copy.
-        let pixels = unsafe { std::slice::from_raw_parts(self.staging_mapped, len) };
+        let pixels = unsafe { std::slice::from_raw_parts(self.readback_buffer(slot).1, len) };
         out.clear();
         out.extend_from_slice(pixels);
     }
@@ -4528,7 +4832,9 @@ impl Drop for VulkanGsRenderer {
         let _init_guard = VK_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let _ = self.device.device_wait_idle();
-            self.device.destroy_fence(self.fence, None);
+            for f in &self.frames {
+                self.device.destroy_fence(f.fence, None);
+            }
             self.device.destroy_command_pool(self.cmd_pool, None);
             for &pipe in &self.pipelines {
                 self.device.destroy_pipeline(pipe, None);
@@ -4553,9 +4859,11 @@ impl Drop for VulkanGsRenderer {
             self.device.destroy_render_pass(self.fsr_render_pass, None);
             self.device.destroy_render_pass(self.render_pass_load, None);
             self.device.destroy_render_pass(self.render_pass, None);
-            self.device.unmap_memory(self.tex_staging_mem);
-            self.device.destroy_buffer(self.tex_staging_buf, None);
-            self.device.free_memory(self.tex_staging_mem, None);
+            for f in &self.frames {
+                self.device.unmap_memory(f.tex_staging_mem);
+                self.device.destroy_buffer(f.tex_staging_buf, None);
+                self.device.free_memory(f.tex_staging_mem, None);
+            }
             for &sampler in &self.tex_samplers {
                 self.device.destroy_sampler(sampler, None);
             }
@@ -4580,12 +4888,17 @@ impl Drop for VulkanGsRenderer {
             self.device.destroy_image_view(self.feedback.view, None);
             self.device.destroy_image(self.feedback.image, None);
             self.device.free_memory(self.feedback.mem, None);
-            self.device.unmap_memory(self.vbuf_mem);
-            self.device.destroy_buffer(self.vbuf, None);
-            self.device.free_memory(self.vbuf_mem, None);
+            for f in &self.frames {
+                self.device.unmap_memory(f.vbuf_mem);
+                self.device.destroy_buffer(f.vbuf, None);
+                self.device.free_memory(f.vbuf_mem, None);
+            }
             self.device.unmap_memory(self.staging_mem);
             self.device.destroy_buffer(self.staging_buf, None);
             self.device.free_memory(self.staging_mem, None);
+            self.device.unmap_memory(self.staging2_mem);
+            self.device.destroy_buffer(self.staging2_buf, None);
+            self.device.free_memory(self.staging2_mem, None);
             self.device.destroy_image_view(self.depth_view, None);
             self.device.destroy_image(self.depth_image, None);
             self.device.free_memory(self.depth_mem, None);
@@ -4617,6 +4930,61 @@ fn device_supports_dmabuf(instance: &ash::Instance, phys: vk::PhysicalDevice) ->
         }
     }
     has_ext_fd && has_dma_buf
+}
+
+/// Normalized `[u0, v0, u1, v1]` bounds of the feedback texels a draw can sample, or `None`
+/// when the whole snapshot is needed (non-positive Q or wrapping outside the image).
+/// `noperspective` S, T, Q with Q > 0 keeps every S/Q inside the hull of the vertex values.
+fn feedback_sample_bounds(verts: &[GpuVertex], wms: u8, wmt: u8) -> Option<[f32; 4]> {
+    if wms == 3 || wmt == 3 {
+        return None;
+    }
+    let mut b = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for v in verts {
+        let q = v.stq[2];
+        if !(q.is_finite() && q > 1e-7) {
+            return None;
+        }
+        let (u, t) = (v.stq[0] / q, v.stq[1] / q);
+        if !(u.is_finite() && t.is_finite()) {
+            return None;
+        }
+        b = [b[0].min(u), b[1].min(t), b[2].max(u), b[3].max(t)];
+    }
+    // REPEAT samples the whole axis once coordinates leave [0, 1]; the other modes clamp.
+    if wms == 0 && (b[0] < 0.0 || b[2] > 1.0) || wmt == 0 && (b[1] < 0.0 || b[3] > 1.0) {
+        return None;
+    }
+    Some([
+        b[0].clamp(0.0, 1.0),
+        b[1].clamp(0.0, 1.0),
+        b[2].clamp(0.0, 1.0),
+        b[3].clamp(0.0, 1.0),
+    ])
+}
+
+/// Physical copy rectangle for normalized feedback bounds, padded for bilinear taps.
+fn feedback_copy_rect(r: [f32; 4], w: u32, h: u32, scale: f32) -> vk::Rect2D {
+    let pad = scale.ceil() as i64 + 2;
+    let x0 = ((r[0] * w as f32).floor() as i64 - pad).clamp(0, w as i64);
+    let y0 = ((r[1] * h as f32).floor() as i64 - pad).clamp(0, h as i64);
+    let x1 = ((r[2] * w as f32).ceil() as i64 + pad).clamp(x0, w as i64);
+    let y1 = ((r[3] * h as f32).ceil() as i64 + pad).clamp(y0, h as i64);
+    vk::Rect2D {
+        offset: vk::Offset2D {
+            x: x0 as i32,
+            y: y0 as i32,
+        },
+        extent: vk::Extent2D {
+            width: (x1 - x0) as u32,
+            height: (y1 - y0) as u32,
+        },
+    }
 }
 
 fn bind_sampled_image(device: &ash::Device, view: vk::ImageView, set: vk::DescriptorSet) {

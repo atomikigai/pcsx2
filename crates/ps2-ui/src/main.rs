@@ -148,6 +148,18 @@ impl Ps2Studio {
             }
         }
 
+        // Benchmarks and profilers need Studio to end by itself after a fixed window.
+        if let Some(secs) = std::env::var("PS2_STUDIO_EXIT_AFTER_SECS")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|s| *s > 0.0)
+        {
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+                std::process::exit(0);
+            });
+        }
+
         let emu = EmuHandle::spawn(EmuLaunchConfig {
             primary,
             iso_mount,

@@ -436,6 +436,8 @@ enum MtgsVkJob {
     Render {
         pkt: Box<GsState>,
         hud: Option<MtgsHudInput>,
+        /// Return this frame's pixels instead of the pipelined previous frame.
+        synchronous: bool,
     },
     SetUpscale(UpscaleConfig),
     SwitchGpu {
@@ -455,6 +457,8 @@ struct MtgsVkDone {
     gfx_ms: f32,
     tris: u32,
     status_note: Option<String>,
+    /// Sent by the worker on its own (held pipelined frame), not as a reply to a job.
+    unsolicited: bool,
 }
 
 struct MtgsVkWorker {
@@ -477,9 +481,63 @@ impl MtgsVkWorker {
                 let mut host_mon = HostResourceMonitor::new();
                 let mut bgra_buf = Vec::new();
                 let mut vk_opt = Some(vk);
-                while let Ok(job) = job_rx.recv() {
+                // A pipelined frame waits in the renderer until the next one is submitted.
+                let mut held_frame = false;
+                loop {
+                    let job = if held_frame {
+                        match job_rx.recv_timeout(Duration::from_millis(30)) {
+                            Ok(job) => job,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                // Emulation paused or stepped: show the newest frame now.
+                                // Needs proper testing with pause, frame step and GPU switch.
+                                held_frame = false;
+                                let mut image = None;
+                                if let Some(vk_ref) = vk_opt.as_mut()
+                                    && let Ok(true) = vk_ref.flush_pipelined_readback(&mut bgra_buf)
+                                {
+                                    let (out_w, out_h) =
+                                        (vk_ref.output_width(), vk_ref.output_height());
+                                    if bgra_buf.len() == (out_w as usize) * (out_h as usize) * 4
+                                        && let Some(img_buf) = RgbaImage::from_raw(
+                                            out_w,
+                                            out_h,
+                                            std::mem::take(&mut bgra_buf),
+                                        )
+                                    {
+                                        image =
+                                            Some(Arc::new(RenderImage::new(SmallVec::from_buf([
+                                                Frame::new(img_buf),
+                                            ]))));
+                                    }
+                                }
+                                if image.is_some() {
+                                    let _ = done_tx.send(MtgsVkDone {
+                                        pkt: None,
+                                        image,
+                                        new_hashes: Vec::new(),
+                                        stats: None,
+                                        gfx_ms: 0.0,
+                                        tris: 0,
+                                        status_note: None,
+                                        unsolicited: true,
+                                    });
+                                }
+                                continue;
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        match job_rx.recv() {
+                            Ok(job) => job,
+                            Err(_) => break,
+                        }
+                    };
                     match job {
-                        MtgsVkJob::Render { pkt, hud } => {
+                        MtgsVkJob::Render {
+                            pkt,
+                            hud,
+                            synchronous,
+                        } => {
                             let t_g = Instant::now();
                             let mut image = None;
                             let mut new_hashes = Vec::new();
@@ -487,8 +545,13 @@ impl MtgsVkWorker {
                             let mut stats = None;
                             if let Some(vk_ref) = vk_opt.as_mut()
                                 && !pkt.presentable_draw_calls().is_empty()
-                                && let Ok(t) = vk_ref.render_scene(&pkt, Some(&mut bgra_buf))
+                                && let Ok(t) = if synchronous {
+                                    vk_ref.render_scene(&pkt, Some(&mut bgra_buf))
+                                } else {
+                                    vk_ref.render_scene_pipelined(&pkt, &mut bgra_buf)
+                                }
                             {
+                                held_frame = !synchronous;
                                 let out_w = vk_ref.output_width();
                                 let out_h = vk_ref.output_height();
                                 tris = t;
@@ -558,6 +621,7 @@ impl MtgsVkWorker {
                                 gfx_ms,
                                 tris,
                                 status_note: None,
+                                unsolicited: false,
                             });
                         }
                         MtgsVkJob::SetUpscale(cfg) => {
@@ -595,6 +659,7 @@ impl MtgsVkWorker {
                                         gfx_ms: 0.0,
                                         tris: 0,
                                         status_note: Some(note),
+                                        unsolicited: false,
                                     });
                                 }
                                 Err(err) => {
@@ -606,6 +671,7 @@ impl MtgsVkWorker {
                                         gfx_ms: 0.0,
                                         tris: 0,
                                         status_note: Some(format!("GPU switch failed: {err}")),
+                                        unsolicited: false,
                                     });
                                 }
                             }
@@ -1474,7 +1540,9 @@ impl EmuWorker {
                 return;
             };
             if let Some(mtgs) = self.mtgs_vk.as_mut() {
-                mtgs.inflight = mtgs.inflight.saturating_sub(1);
+                if !done.unsolicited {
+                    mtgs.inflight = mtgs.inflight.saturating_sub(1);
+                }
                 if let Some(pkt) = done.pkt {
                     mtgs.return_pkt(pkt);
                 }
@@ -1569,7 +1637,14 @@ impl EmuWorker {
                 self.last_rendered_capture_gen = cur_cap_gen;
                 let hud = self.build_mtgs_hud_input();
                 if let Some(mtgs) = self.mtgs_vk.as_mut()
-                    && mtgs.job_tx.send(MtgsVkJob::Render { pkt, hud }).is_ok()
+                    && mtgs
+                        .job_tx
+                        .send(MtgsVkJob::Render {
+                            pkt,
+                            hud,
+                            synchronous,
+                        })
+                        .is_ok()
                 {
                     mtgs.inflight += 1;
                 }
