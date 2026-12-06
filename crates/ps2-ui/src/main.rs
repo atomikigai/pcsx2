@@ -49,6 +49,8 @@ struct Ps2Studio {
     prev_frame_image: Option<Arc<RenderImage>>,
     status_override: Option<String>,
     console_mode: bool,
+    /// `--fullscreen`: borderless game view without title, tool and status bars.
+    fullscreen: bool,
     show_perf_hud: bool,
 }
 
@@ -61,6 +63,7 @@ impl Ps2Studio {
         let mut save_state = None;
         let mut fast_boot = false;
         let mut console_mode = false;
+        let mut fullscreen = false;
         let mut show_perf_hud = false;
         let mut gpu_pref = GpuPreference::from_env();
         let mut upscale_cfg = UpscaleConfig::default();
@@ -120,6 +123,11 @@ impl Ps2Studio {
                 }
                 "--console" => {
                     console_mode = true;
+                    i += 1;
+                }
+                "--fullscreen" => {
+                    console_mode = true;
+                    fullscreen = true;
                     i += 1;
                 }
                 "--hud" => {
@@ -282,6 +290,7 @@ impl Ps2Studio {
             prev_frame_image: None,
             status_override: None,
             console_mode,
+            fullscreen,
             show_perf_hud,
         };
         if show_perf_hud {
@@ -2301,7 +2310,8 @@ impl Render for Ps2Studio {
             // to authentic PlayStation 2 4:3 CRT display aspect ratio for native scanout.
             let vp = window.viewport_size();
             let avail_w = f32::from(vp.width).max(320.0);
-            let avail_h = (f32::from(vp.height) - 112.0).max(240.0);
+            let chrome_h = if self.fullscreen { 0.0 } else { 112.0 };
+            let avail_h = (f32::from(vp.height) - chrome_h).max(240.0);
             let aspect = match self.state.upscale_cfg.output_resolution {
                 Some((ow, oh)) if ow > 0 && oh > 0 => (ow as f32) / (oh as f32),
                 _ => 4.0 / 3.0,
@@ -2449,7 +2459,7 @@ impl Render for Ps2Studio {
             .size_full()
             .bg(bg)
             .text_color(fg)
-            .child(
+            .when(!self.fullscreen, |root| root.child(
                 TitleBar::new().child(
                     h_flex()
                         .w_full()
@@ -2474,10 +2484,10 @@ impl Render for Ps2Studio {
                                 .child(self.status_line().to_string()),
                         ),
                 ),
-            )
-            .child(toolbar)
+            ))
+            .when(!self.fullscreen, |root| root.child(toolbar))
             .child(main_body)
-            .child(
+            .when(!self.fullscreen, |root| root.child(
                 StatusBar::new()
                     .left(
                         div()
@@ -2511,7 +2521,7 @@ impl Render for Ps2Studio {
                         "{} · Pixels: {}",
                         self.state.gpu_label, t.pixels_rasterized
                     ))),
-            )
+            ))
     }
 }
 
@@ -2529,8 +2539,14 @@ fn main() {
         ]);
         cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
 
+        let window_bounds = WindowBounds::centered(None, size(px(1440.), px(880.)), cx);
+        let window_bounds = if std::env::args().any(|a| a == "--fullscreen") {
+            WindowBounds::Fullscreen(window_bounds.get_bounds())
+        } else {
+            window_bounds
+        };
         let window_options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(1440.), px(880.)), cx)),
+            window_bounds: Some(window_bounds),
             ..TitleBar::window_options()
         };
 
