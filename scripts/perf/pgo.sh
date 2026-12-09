@@ -26,7 +26,7 @@ for gpu in dgpu igpu; do
   done
 done
 "$profdata_tool" merge -o "$out/nfsmw.profdata" "$out"/raw/*.profraw
-RUSTFLAGS="-Ctarget-cpu=x86-64-v3 -Cprofile-use=$out/nfsmw.profdata -Wno-backend-plugin" \
+RUSTFLAGS="-Ctarget-cpu=x86-64-v3 -Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,--icf=all -Cprofile-use=$out/nfsmw.profdata -Wno-backend-plugin" \
   cargo build --locked --release -p ps2-cli -p ps2-ui --target $triple --target-dir "$target_dir"
 cp "$target_dir/$triple/release/ps2-cli" "$target_dir/$triple/release/ps2-studio" "$out/"
 echo "PGO binaries in $out"

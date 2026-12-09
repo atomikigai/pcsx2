@@ -160,6 +160,12 @@ enum Command {
         /// Optional path to capture 48 kHz stereo SPU2 PCM audio as a standard WAV file during `--bench-frames`.
         #[arg(long)]
         dump_wav: Option<PathBuf>,
+        /// Optional 8 MiB `.ps2` Memory Card image for slot 1 (loaded if present, saved if dirty).
+        #[arg(long)]
+        memcard: Option<PathBuf>,
+        /// Run with no Memory Card inserted in slot 1 (e.g. deterministic menu-skip tests).
+        #[arg(long, default_value_t = false)]
+        no_memcard: bool,
     },
     /// Deterministic fast (~2-5 s) regression gate: 480i diff==0, NTSC/PAL pacing, SPU2 audio, emu_ms < budget, DMA-BUF probe.
     RegressionCheck {
@@ -642,6 +648,8 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             gpu,
             hud,
             dump_wav,
+            memcard,
+            no_memcard,
         } => {
             let (mut machine, report) = load_machine_and_report(file.as_ref())?;
             if let Some(iso_path) = &iso {
@@ -663,6 +671,17 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 {
                     println!("BIOS EELOAD FastBoot enabled -> {target}");
                 }
+            }
+            if no_memcard {
+                machine.sio2.memcard0.inserted = false;
+            } else if let Some(mc_path) = &memcard
+                && mc_path.exists()
+            {
+                machine
+                    .sio2
+                    .memcard0
+                    .load_from_file(mc_path)
+                    .map_err(|e| format!("failed to load memcard {}: {e}", mc_path.display()))?;
             }
             if let Some(state_path) = &load_state {
                 let bytes = std::fs::read(state_path)
@@ -1676,6 +1695,16 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     ev.qwords_transferred
                 );
             }
+            if !no_memcard
+                && let Some(mc_path) = &memcard
+                && machine.sio2.memcard0.dirty
+            {
+                machine
+                    .sio2
+                    .memcard0
+                    .save_to_file(mc_path)
+                    .map_err(|e| format!("failed to save memcard {}: {e}", mc_path.display()))?;
+            }
             if let Some(state_path) = &save_state {
                 let bytes = machine
                     .save_state_file(state_path)
@@ -1797,61 +1826,9 @@ fn run_cli(cli: Cli) -> Result<(), String> {
 
                 // True 2-Core Multi-Threaded GS (MTGS) Pipeline:
                 // Core 0 runs EE + VU1 + IOP + GS capture; Core 1 runs Vulkan prep + GPU submit
-                // in parallel using two recycled `GsState` shadow packets (zero per-frame allocs).
-                struct MtgsJob {
-                    pkt: Box<ps2_gs::GsState>,
-                    readback: bool,
-                }
-                struct MtgsDone {
-                    pkt: Box<ps2_gs::GsState>,
-                    new_hashes: Vec<u64>,
-                    prep_ms: f64,
-                    hw_gpu_ms: f64,
-                    gpu_tot_ms: f64,
-                    tris: u32,
-                    rgba: Option<Vec<u8>>,
-                }
-                let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<MtgsJob>(1);
-                let (done_tx, done_rx) =
-                    std::sync::mpsc::sync_channel::<Result<MtgsDone, String>>(2);
-                let mtgs_handle = std::thread::Builder::new()
-                    .name("ps2-mtgs-vk".to_string())
-                    .spawn(move || -> VulkanGsRenderer {
-                        while let Ok(job) = job_rx.recv() {
-                            let t_g = Instant::now();
-                            let mut rb_buf = job.readback.then(Vec::new);
-                            let res = vk.render_scene(&job.pkt, rb_buf.as_mut());
-                            let gpu_tot_ms = t_g.elapsed().as_secs_f64() * 1000.0;
-                            match res {
-                                Ok(tris) => {
-                                    let mut new_hashes = Vec::new();
-                                    let _ = vk.collect_resident_hashes(&mut new_hashes);
-                                    let _ = done_tx.send(Ok(MtgsDone {
-                                        pkt: job.pkt,
-                                        new_hashes,
-                                        prep_ms: (vk.stats.last_prep_us as f64) / 1000.0,
-                                        hw_gpu_ms: (vk.stats.last_gpu_us as f64) / 1000.0,
-                                        gpu_tot_ms,
-                                        tris,
-                                        rgba: rb_buf,
-                                    }));
-                                }
-                                Err(e) => {
-                                    let _ = done_tx.send(Err(e));
-                                    break;
-                                }
-                            }
-                        }
-                        vk
-                    })
-                    .map_err(|e| format!("failed to spawn MTGS thread: {e}"))?;
-
-                let mut free_pkt: Option<Box<ps2_gs::GsState>> =
-                    Some(Box::new(ps2_gs::GsState::new()));
-                let mut spare_pkt: Option<Box<ps2_gs::GsState>> =
-                    Some(Box::new(ps2_gs::GsState::new()));
-                let mut inflight = 0usize;
-                let mut last_sent_gen = machine.gs.frame_capture_gen();
+                // True deterministic 3-stage pipeline (T-0005 Phase 1 + Phase 2):
+                // Core 0 (EE/IOP/DMAC) → ps2-mtvu (VIF1 + VU1 JIT) → ps2-mtgs-vk (GsState + Vulkan).
+                machine.attach_mtvu_mtgs(vk)?;
 
                 let mut cpu_ms_samples = Vec::with_capacity(bench_frames as usize);
                 let mut wait_ms_samples = Vec::with_capacity(bench_frames as usize);
@@ -1861,6 +1838,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 let mut gpu_tot_ms_samples = Vec::with_capacity(bench_frames as usize);
                 let mut total_tris = 0u64;
                 let mut last_vk_rgba = Vec::new();
+                let mut mtgs_done_scratch = Vec::with_capacity(4);
 
                 let prof0_vif1 = machine.dmac.prof_vif1_ns;
                 let prof0_gif = machine.dmac.prof_gif_ns;
@@ -1878,6 +1856,9 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 let bench_start = Instant::now();
                 for fi in 0..bench_frames {
                     let t_f = Instant::now();
+                    if dump_vulkan_ppm.is_some() && fi + 1 == bench_frames {
+                        machine.gs.mtgs_request_next_vblank_readback();
+                    }
                     let f0 = machine.gs.stats.frames_presented;
                     let frame_cyc_budget = machine.video_standard().frame_cycles() + 300_000;
                     let mut ran = 0u64;
@@ -1901,6 +1882,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                         ran = ran.saturating_add(c.max(1));
                     }
                     if machine.gs.stats.frames_presented == f0 {
+                        let _ = machine.detach_mtvu_mtgs();
                         return Err(format!("No guest VBlank during benchmark frame {}", fi + 1));
                     }
                     let cpu_ms = t_f.elapsed().as_secs_f64() * 1000.0;
@@ -1910,46 +1892,10 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     }
 
                     let t_w = Instant::now();
-                    // Reap completed MTGS jobs non-blockingly (or block if both ping-pong buffers are busy)
-                    while inflight > 0
-                        && (free_pkt.is_none()
-                            || done_rx.try_recv().is_ok_and(|r| {
-                                if let Ok(done) = r {
-                                    if !done.new_hashes.is_empty() {
-                                        machine.gs.clear_gpu_tex_hashes();
-                                        for h in done.new_hashes {
-                                            machine.gs.register_gpu_tex_hash(h);
-                                        }
-                                    }
-                                    prep_ms_samples.push(done.prep_ms);
-                                    hw_gpu_ms_samples.push(done.hw_gpu_ms);
-                                    gpu_tot_ms_samples.push(done.gpu_tot_ms);
-                                    total_tris += done.tris as u64;
-                                    if let Some(rgba) = done.rgba {
-                                        last_vk_rgba = rgba;
-                                    }
-                                    if free_pkt.is_none() {
-                                        free_pkt = Some(done.pkt);
-                                    } else {
-                                        spare_pkt = Some(done.pkt);
-                                    }
-                                    inflight -= 1;
-                                    true
-                                } else {
-                                    false
-                                }
-                            }))
-                    {
-                        if free_pkt.is_none() && inflight > 0 {
-                            let done = done_rx
-                                .recv()
-                                .map_err(|e| format!("MTGS channel closed: {e}"))??;
-                            if !done.new_hashes.is_empty() {
-                                machine.gs.clear_gpu_tex_hashes();
-                                for h in done.new_hashes {
-                                    machine.gs.register_gpu_tex_hash(h);
-                                }
-                            }
+                    mtgs_done_scratch.clear();
+                    machine.gs.mtgs_pump_completions(&mut mtgs_done_scratch)?;
+                    for done in mtgs_done_scratch.drain(..) {
+                        if done.rendered {
                             prep_ms_samples.push(done.prep_ms);
                             hw_gpu_ms_samples.push(done.hw_gpu_ms);
                             gpu_tot_ms_samples.push(done.gpu_tot_ms);
@@ -1957,32 +1903,6 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                             if let Some(rgba) = done.rgba {
                                 last_vk_rgba = rgba;
                             }
-                            free_pkt = Some(done.pkt);
-                            inflight -= 1;
-                        }
-                    }
-
-                    let cur_gen = machine.gs.frame_capture_gen();
-                    let force_last_rb = dump_vulkan_ppm.is_some() && fi + 1 == bench_frames;
-                    if cur_gen != last_sent_gen || force_last_rb {
-                        let mut pkt = free_pkt
-                            .take()
-                            .or_else(|| spare_pkt.take())
-                            .expect("ping-pong packet available");
-                        if force_last_rb && cur_gen == last_sent_gen {
-                            pkt.frame_capture_gen = u64::MAX;
-                        }
-                        if machine.gs.take_completed_frame_into(&mut pkt) {
-                            last_sent_gen = cur_gen;
-                            job_tx
-                                .send(MtgsJob {
-                                    pkt,
-                                    readback: force_last_rb,
-                                })
-                                .map_err(|e| format!("MTGS send failed: {e}"))?;
-                            inflight += 1;
-                        } else {
-                            free_pkt = Some(pkt);
                         }
                     }
 
@@ -1998,24 +1918,19 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 }
                 let wall_s = bench_start.elapsed().as_secs_f64().max(1e-6);
 
-                // Drain remaining in-flight GPU work (including optional 1080p PPM readback)
-                while inflight > 0 {
-                    let done = done_rx
-                        .recv()
-                        .map_err(|e| format!("MTGS drain failed: {e}"))??;
-                    prep_ms_samples.push(done.prep_ms);
-                    hw_gpu_ms_samples.push(done.hw_gpu_ms);
-                    gpu_tot_ms_samples.push(done.gpu_tot_ms);
-                    total_tris += done.tris as u64;
-                    if let Some(rgba) = done.rgba {
-                        last_vk_rgba = rgba;
+                // Drain remaining in-flight MTVU + MTGS + Vulkan work and restore authoritative state.
+                let (vk, remaining) = machine.detach_mtvu_mtgs()?;
+                for done in remaining {
+                    if done.rendered {
+                        prep_ms_samples.push(done.prep_ms);
+                        hw_gpu_ms_samples.push(done.hw_gpu_ms);
+                        gpu_tot_ms_samples.push(done.gpu_tot_ms);
+                        total_tris += done.tris as u64;
+                        if let Some(rgba) = done.rgba {
+                            last_vk_rgba = rgba;
+                        }
                     }
-                    inflight -= 1;
                 }
-                drop(job_tx);
-                let vk = mtgs_handle
-                    .join()
-                    .map_err(|_| "MTGS worker thread panicked".to_string())?;
 
                 let fps = (bench_frames as f64) / wall_s;
                 let avg = |v: &[f64]| v.iter().sum::<f64>() / (v.len().max(1) as f64);

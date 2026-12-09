@@ -1,0 +1,92 @@
+schema_version: 2
+# End-to-end PS2 Memory Card format, alias creation, save, persistence, and cold-boot reload in SLUS-21267.
+id: memcard-detection
+adapter: cli
+timeout_ms: 120000
+covers:
+  - "crates/ps2-core/src/sio2.rs"
+  - "crates/ps2-core/src/cdvd.rs"
+  - "crates/ps2-cli/src/main.rs"
+steps:
+  - run:
+      run:
+        - bash
+        - -euc
+        - |
+          set -o pipefail
+          buttons='12000000000:start:50000000,13000000000:start:50000000,14500000000:start:50000000,15500000000:start:50000000'
+          buttons+=',16600000000:cross:50000000'
+          buttons+=',17400000000:left:50000000,17550000000:cross:50000000'
+          buttons+=',18600000000:cross:50000000'
+          buttons+=',19800000000:cross:50000000'
+          buttons+=',21000000000:cross:50000000,21200000000:start:50000000'
+          buttons+=',23000000000:left:50000000,23150000000:cross:50000000'
+          buttons+=',25500000000:left:50000000,25650000000:cross:50000000'
+          buttons+=',27100000000:left:50000000,27250000000:cross:50000000'
+          VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/intel_icd.json "$1" boot-probe "$2" \
+            --iso "$3" --fast-boot --memcard "$4/Mcd001.ps2" --cycles 33000000000 \
+            --press-seq "$buttons" --dump-vulkan-ppm "$4/saved.ppm" \
+            --gpu igpu --output-res 1280x720 | tee "$4/save.log"
+        - format-and-save
+        - "${repo}/target/release/ps2-cli"
+        - "${env:PS2_BIOS_PAL}"
+        - "${env:PS2_NFSMW_ISO}"
+        - "${work}"
+      expect_contains: 'SLUS_212.67'
+      timeout_ms: 60000
+  - run:
+      run:
+        - bash
+        - -euc
+        - |
+          set -o pipefail
+          VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/intel_icd.json "$1" boot-probe "$2" \
+            --iso "$3" --fast-boot --memcard "$4/Mcd001.ps2" --cycles 16500000000 \
+            --press-seq '12000000000:start:50000000,13000000000:start:50000000,14500000000:start:50000000,15500000000:start:50000000' \
+            --dump-vulkan-ppm "$4/reloaded.ppm" \
+            --gpu igpu --output-res 1280x720 | tee "$4/reload.log"
+        - cold-reload
+        - "${repo}/target/release/ps2-cli"
+        - "${env:PS2_BIOS_PAL}"
+        - "${env:PS2_NFSMW_ISO}"
+        - "${work}"
+      expect_contains: 'SLUS_212.67'
+      timeout_ms: 45000
+  - run:
+      run:
+        - python3
+        - -c
+        - |
+          import re
+          import sys
+          from pathlib import Path
+          from PIL import Image, ImageStat
+
+          work = Path(sys.argv[1])
+          mcd = work / "Mcd001.ps2"
+          assert mcd.exists(), "Mcd001.ps2 was not persisted to disk"
+          raw = mcd.read_bytes()
+          assert len(raw) == 8_650_752, f"unexpected memcard size: {len(raw)}"
+          assert b"Sony PS2 Memory Card Format 1.2.0.0" in raw, "missing PS2 MCFS superblock"
+          assert b"BASLUS-21267-A" in raw, "missing NFSMW alias directory BASLUS-21267-A"
+
+          save_log = (work / "save.log").read_text()
+          m_save = re.search(r"mc0\(r=(\d+) w=(\d+)\)", save_log)
+          assert m_save, "missing mc0 telemetry in save.log"
+          sr, sw = int(m_save.group(1)), int(m_save.group(2))
+          assert sr >= 10_000 and sw >= 5_000, f"expected format+save I/O, got r={sr} w={sw}"
+
+          reload_log = (work / "reload.log").read_text()
+          m_rel = re.search(r"mc0\(r=(\d+) w=(\d+)\)", reload_log)
+          assert m_rel, "missing mc0 telemetry in reload.log"
+          rr, rw = int(m_rel.group(1)), int(m_rel.group(2))
+          assert rr >= 500, f"expected cold-boot alias load reads >= 500, got r={rr} w={rw}"
+
+          for name in ("saved.ppm", "reloaded.ppm"):
+              with Image.open(work / name) as img:
+                  stat = ImageStat.Stat(img.convert("L"))
+                  assert stat.stddev[0] > 10.0, f"{name} looks blank (stddev={stat.stddev[0]:.2f})"
+
+          print(f"Memory Card E2E OK: save(r={sr},w={sw}) reload(r={rr},w={rw}) size={len(raw)}B BASLUS-21267-A")
+        - "${work}"
+      expect_contains: "Memory Card E2E OK"

@@ -1117,7 +1117,8 @@ impl VuUnit {
                     0x31 => self.set_vi(id & 15, self.vi[is & 15].wrapping_sub(self.vi[it & 15])), // ISUB
                     0x32 => {
                         let imm5 = (((lower >> 6) & 0x1F) as i8) << 3 >> 3;
-                        self.set_vi(it & 15, self.vi[is & 15].wrapping_add(imm5 as i16 as u16)); // IADDI
+                        self.set_vi(it & 15, self.vi[is & 15].wrapping_add(imm5 as i16 as u16));
+                        // IADDI
                     }
                     0x34 => self.set_vi(id & 15, self.vi[is & 15] & self.vi[it & 15]), // IAND
                     0x35 => self.set_vi(id & 15, self.vi[is & 15] | self.vi[it & 15]), // IOR
@@ -1127,7 +1128,8 @@ impl VuUnit {
                             0x30 => self.write_vf_masked(it, dest, self.vf[is]), // MOVE
                             0x31 => {
                                 let s = self.vf[is];
-                                self.write_vf_masked(it, dest, [s[1], s[2], s[3], s[0]]); // MR32
+                                self.write_vf_masked(it, dest, [s[1], s[2], s[3], s[0]]);
+                                // MR32
                             }
                             0x34 => {
                                 // LQI ft, (is++)
@@ -1430,21 +1432,26 @@ impl VuUnit {
         let mut emitted = 0usize;
 
         while emitted < max_qwords {
-            let tag = GifTag::decode(self.read_data_qword(cursor));
+            let raw_tag = self.read_data_qword(cursor);
+            let tag = GifTag::decode(raw_tag);
             let data_qwords = match tag.format {
                 GifFormat::Packed => (tag.nloop as usize) * (tag.nreg as usize),
                 GifFormat::RegList => ((tag.nloop as usize) * (tag.nreg as usize)).div_ceil(2),
                 GifFormat::Image | GifFormat::Disable => tag.nloop as usize,
             };
             let take_data = data_qwords.min(max_qwords.saturating_sub(emitted + 1));
-            gs.push_gif_tag(tag);
             if take_data != 0 {
                 let start = (usize::from(cursor) + 1) & (dmem_qwords - 1);
                 let tail = take_data.min(dmem_qwords - start);
-                gs.push_gif_qwords_slice(&self.data_mem[start * 16..(start + tail) * 16]);
-                if tail < take_data {
-                    gs.push_gif_qwords_slice(&self.data_mem[..(take_data - tail) * 16]);
-                }
+                let s1 = &self.data_mem[start * 16..(start + tail) * 16];
+                let s2 = if tail < take_data {
+                    &self.data_mem[..(take_data - tail) * 16]
+                } else {
+                    &[]
+                };
+                gs.push_gif_path1_packet(raw_tag, tag, s1, s2);
+            } else {
+                gs.push_gif_path1_packet(raw_tag, tag, &[], &[]);
             }
             let pkt_qwords = 1 + take_data;
             cursor = cursor.wrapping_add(pkt_qwords as u16);

@@ -1445,6 +1445,15 @@ impl X86Emitter {
         self.emit_mem_disp(src.lo(), base, disp);
     }
 
+    /// `cmpeqps xmm_dst, xmm_src` (4×FP32 `==` compare producing all-1s/0s lane masks)
+    pub fn cmpeqps_rr(&mut self, dst: u8, src: u8) {
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F);
+        self.emit(0xC2);
+        self.modrm(3, dst & 7, src & 7);
+        self.emit(0x00); // EQ
+    }
+
     /// `cmpltps xmm_dst, xmm_src` (4×FP32 `<` compare producing all-1s/0s lane masks)
     pub fn cmpltps_rr(&mut self, dst: u8, src: u8) {
         self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);

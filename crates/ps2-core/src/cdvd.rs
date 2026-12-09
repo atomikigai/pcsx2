@@ -172,6 +172,7 @@ pub struct CdvdController {
 
     pub rtc: Ps2Rtc,
     pub nvram: [u8; 1024],
+    pub nvram_dirty: bool,
     config_rw: u8,
     config_offset: u8,
     config_num_blocks: u8,
@@ -215,6 +216,7 @@ impl CdvdController {
             disc_type: CdvdDiscType::NoDisc,
             rtc: Ps2Rtc::default(),
             nvram: [0u8; 1024],
+            nvram_dirty: false,
             config_rw: 0,
             config_offset: 0,
             config_num_blocks: 0,
@@ -249,6 +251,37 @@ impl CdvdController {
         self.nvram[0x310..0x320].copy_from_slice(&DEFAULT_OSD_CONFIG1_B1);
         // Also populate config0 (0x280..0x2C0) initialized marker for Slim v2.00+ OSDSYS
         self.nvram[0x290..0x2A0].copy_from_slice(&DEFAULT_OSD_CONFIG1_B1);
+        self.nvram_dirty = false;
+    }
+
+    /// Loads a 1024-byte PS2 MechaCon NVRAM (`.nvm`) image from disk.
+    pub fn load_nvram_file(&mut self, path: impl AsRef<Path>) -> Result<(), String> {
+        let bytes =
+            std::fs::read(path.as_ref()).map_err(|e| format!("failed to read NVRAM: {e}"))?;
+        if bytes.len() != self.nvram.len() {
+            return Err(format!(
+                "invalid PS2 NVRAM size: {} bytes (expected {})",
+                bytes.len(),
+                self.nvram.len()
+            ));
+        }
+        self.nvram.copy_from_slice(&bytes);
+        self.nvram_dirty = false;
+        Ok(())
+    }
+
+    /// Writes the 1024-byte PS2 MechaCon NVRAM (`.nvm`) image atomically to disk.
+    pub fn save_nvram_file(&mut self, path: impl AsRef<Path>) -> Result<(), String> {
+        let path = path.as_ref();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("failed to create NVRAM dir: {e}"))?;
+        }
+        let tmp = path.with_extension("nvm.tmp");
+        std::fs::write(&tmp, self.nvram)
+            .and_then(|()| std::fs::rename(&tmp, path))
+            .map_err(|e| format!("failed to write NVRAM: {e}"))?;
+        self.nvram_dirty = false;
+        Ok(())
     }
 
     pub fn reset(&mut self) {
@@ -648,6 +681,7 @@ impl CdvdController {
                     let off = word_addr * 2;
                     self.nvram[off] = params[3];
                     self.nvram[off + 1] = params[2];
+                    self.nvram_dirty = true;
                     self.s_result.push_back(0x00);
                 } else {
                     self.s_result.push_back(0xFF);
@@ -727,6 +761,7 @@ impl CdvdController {
                         for (i, &b) in params.iter().take(16).enumerate() {
                             self.nvram[base + i] = b;
                         }
+                        self.nvram_dirty = true;
                     }
                     self.config_block_idx = self.config_block_idx.saturating_add(1);
                 }

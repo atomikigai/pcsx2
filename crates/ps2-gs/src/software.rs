@@ -146,6 +146,7 @@ pub mod reg {
     pub const TRXREG: u8 = 0x52;
     pub const TRXDIR: u8 = 0x53;
     pub const HWREG: u8 = 0x54;
+    pub const SIGNAL: u8 = 0x60;
     pub const FINISH: u8 = 0x61;
     pub const LABEL: u8 = 0x62;
     pub const NOP: u8 = 0x0F;
@@ -621,10 +622,26 @@ pub struct GsStats {
 
 /// Internal GIF streaming state machine.
 #[derive(Debug, Clone, Copy, Default)]
-struct GifStreamState {
+pub(crate) struct GifStreamState {
     active_tag: Option<GifTag>,
     loops_remaining: u16,
     reg_index: u8,
+}
+
+#[inline(always)]
+const fn tag_has_ad(tag: GifTag) -> bool {
+    // Borrow-free SWAR test: bit 0 of nibble k in `z` is 1 iff nibble k of `tag.regs` == 0xE.
+    let d = tag.regs ^ 0xEEEE_EEEE_EEEE_EEEE;
+    let nz = (d | (d >> 1)) & 0x5555_5555_5555_5555;
+    let nz = (nz | (nz >> 2)) & 0x1111_1111_1111_1111;
+    let z = (!nz) & 0x1111_1111_1111_1111;
+    let shift = (tag.nreg as u32) * 4;
+    let mask = if shift >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << shift) - 1
+    };
+    (z & mask) != 0
 }
 
 /// GS Drawing Context 2 registers (selected when `PRIM.CTXT == 1`).
@@ -804,6 +821,7 @@ pub struct GsState {
     pub prof_enabled: bool,
     pub prof_tex_snap_ns: u64,
     pub prof_tex_snaps: u64,
+    mtgs: Option<Box<dyn crate::mtgs::GsCommandSink>>,
 }
 
 impl Default for GsState {
@@ -914,6 +932,439 @@ impl GsState {
             prof_enabled: false,
             prof_tex_snap_ns: 0,
             prof_tex_snaps: 0,
+            mtgs: None,
+        }
+    }
+
+    /// Creates a lightweight zero-VRAM shadow `GsState` mirroring `self`'s privileged
+    /// registers and GIF stream state (for chaining `EE → MTVU → MTGS`).
+    pub fn new_shadow_from(&self) -> Self {
+        self.build_mtgs_placeholder(None)
+    }
+
+    /// Attaches a `GsCommandSink` to an already-constructed shadow `GsState`.
+    pub fn set_sink(&mut self, sink: Box<dyn crate::mtgs::GsCommandSink>) {
+        self.mtgs = Some(sink);
+    }
+
+    /// Replaces `self` with a lightweight EE-side shadow `GsState` backed by `sink`
+    /// and returns the authoritative `GsState` (with its 4 MiB VRAM, zero clone).
+    pub fn attach_sink(
+        &mut self,
+        sink: Box<dyn crate::mtgs::GsCommandSink>,
+    ) -> Result<Box<GsState>, String> {
+        if self.mtgs.is_some() {
+            return Err("GS command sink already attached".to_string());
+        }
+        let placeholder = self.build_mtgs_placeholder(Some(sink));
+        Ok(Box::new(std::mem::replace(self, placeholder)))
+    }
+
+    /// Detaches and returns the active `GsCommandSink` so the caller can shut it down
+    /// and restore the authoritative `GsState` back into `self`.
+    pub fn detach_sink(&mut self) -> Result<Box<dyn crate::mtgs::GsCommandSink>, String> {
+        self.mtgs
+            .take()
+            .ok_or_else(|| "GS command sink is not attached".to_string())
+    }
+
+    #[inline]
+    pub fn is_mtvu_active(&self) -> bool {
+        self.mtgs.as_deref().is_some_and(|m| m.is_mtvu())
+    }
+
+    #[inline]
+    pub fn mtvu_push_vif1_slice(&mut self, bytes: &[u8]) {
+        if let Some(m) = self.mtgs.as_deref_mut() {
+            m.push_vif1_slice(bytes);
+        }
+    }
+
+    #[inline]
+    pub fn mtvu_push_vif1_word(&mut self, word: u32) {
+        if let Some(m) = self.mtgs.as_deref_mut() {
+            m.push_vif1_word(word);
+        }
+    }
+
+    #[inline]
+    pub fn mtvu_push_vif1_write32(&mut self, offset: usize, val: u32) {
+        if let Some(m) = self.mtgs.as_deref_mut() {
+            m.push_vif1_write32(offset, val);
+        }
+    }
+
+    /// Scans Path 2 (`VIF1 DIRECT`) GIF qwords on EE solely to mirror `SIGNAL`/`FINISH`/`LABEL`
+    /// without re-queuing them into the command sink (they travel inside the VIF1 stream).
+    pub fn shadow_scan_direct_gif(&mut self, bytes: &[u8]) {
+        let mut off = 0usize;
+        let len = bytes.len() & !15;
+        while off < len {
+            let (consumed, _) = self.shadow_scan_gif_slice_is_eop(&bytes[off..len]);
+            if consumed == 0 {
+                break;
+            }
+            off += (consumed as usize) * 16;
+        }
+    }
+
+    fn build_mtgs_placeholder(&self, sink: Option<Box<dyn crate::mtgs::GsCommandSink>>) -> Self {
+        Self {
+            vram: Vec::new().into_boxed_slice(),
+            priv_regs: self.priv_regs.clone(),
+            stats: self.stats,
+            crt_mode: self.crt_mode,
+            deinterlace_mode: self.deinterlace_mode,
+            fb_base_bytes: self.fb_base_bytes,
+            disp_base_bytes: self.disp_base_bytes,
+            seen_disp_fbs: self.seen_disp_fbs,
+            skip_main_fb_sw_raster: self.skip_main_fb_sw_raster,
+            fb_width: self.fb_width,
+            fb_height: self.fb_height,
+            fb_psm: self.fb_psm,
+            fb_mask: self.fb_mask,
+            prim_raw: self.prim_raw,
+            prmode_raw: self.prmode_raw,
+            prmodecont: self.prmodecont,
+            current_rgba: self.current_rgba,
+            current_uv: self.current_uv,
+            current_st: self.current_st,
+            current_uv_px: self.current_uv_px,
+            current_q: self.current_q,
+            tex0_1: self.tex0_1,
+            tex1_1: self.tex1_1,
+            clamp_1: self.clamp_1,
+            alpha_1: self.alpha_1,
+            test_1: self.test_1,
+            zbuf_1: self.zbuf_1,
+            xy_offset: self.xy_offset,
+            scissor: self.scissor,
+            fog_col: self.fog_col,
+            current_fog: self.current_fog,
+            tex_a: self.tex_a,
+            tex_a_aem: self.tex_a_aem,
+            clut_cache: [[0; 4]; 256],
+            clut_loaded: false,
+            clut_cbp0: 0,
+            clut_cbp1: 0,
+            last_clut_sig: (0, 0, 0, false, 0),
+            clut_snapshots: Vec::new(),
+            last_completed_cluts: Vec::new(),
+            current_clut_id: None,
+            clut_dirty: false,
+            tex_read_blocks: [0u64; 256],
+            last_tex_read_blocks: [0u64; 256],
+            tex_snapshots: Vec::new(),
+            last_completed_tex_snaps: Vec::new(),
+            tex_snap_pool: Vec::new(),
+            tex_snap_index: GsFxMap::default(),
+            last_tex_snap_index: GsFxMap::default(),
+            tex_snap_hash_index: GsFxMap::default(),
+            last_tex_snap_hash_index: GsFxMap::default(),
+            live_tex_runs: LiveTexRuns::default(),
+            last_live_tex_runs: LiveTexRuns::default(),
+            known_gpu_tex_hashes: vec![[0u64; 2]; 8192]
+                .into_boxed_slice()
+                .try_into()
+                .expect("known_gpu_tex_hashes exact size"),
+            frame_written_fbs: [usize::MAX; 16],
+            frame_written_fb_len: 0,
+            last_written_fb: usize::MAX,
+            ctx2: self.ctx2,
+            zbuf_shadow: Vec::new(),
+            vertex_queue: [Vertex::default(); 3],
+            vertex_len: 0,
+            src_base_bytes: 0,
+            src_stride_px: 320,
+            src_psm: 0,
+            trx_src_x: 0,
+            trx_src_y: 0,
+            dst_base_bytes: 0,
+            dst_stride_px: 320,
+            dst_psm: 0,
+            trx_dst_x: 0,
+            trx_dst_y: 0,
+            trx_w: 0,
+            trx_h: 0,
+            trx_cur_x: 0,
+            trx_cur_y: 0,
+            trx_active: false,
+            trx_rgb24_buf: [0; 3],
+            trx_rgb24_len: 0,
+            gif_state: self.gif_state,
+            draw_calls: Vec::new(),
+            last_completed_frame: Vec::new(),
+            fast_verts: Vec::new(),
+            last_completed_fast_verts: Vec::new(),
+            vram_gen: self.vram_gen,
+            vram_dirty_gen: vec![0u64; 1024]
+                .into_boxed_slice()
+                .try_into()
+                .expect("vram_dirty_gen exact size"),
+            state_seq: self.state_seq,
+            frame_capture_gen: self.frame_capture_gen,
+            frame_fb_blits: 0,
+            last_frame_fb_blits: 0,
+            prof_enabled: self.prof_enabled,
+            prof_tex_snap_ns: self.prof_tex_snap_ns,
+            prof_tex_snaps: self.prof_tex_snaps,
+            mtgs: sink,
+        }
+    }
+
+    /// Moves this authoritative `GsState` and `vk` onto a dedicated `ps2-mtgs-vk` thread
+    /// and replaces `self` with a lightweight O(1)-GIFtag shadow producer.
+    pub fn attach_mtgs(
+        &mut self,
+        vk: crate::vulkan_renderer::VulkanGsRenderer,
+    ) -> Result<(), String> {
+        if self.mtgs.is_some() {
+            return Err("MTGS worker already attached".to_string());
+        }
+        let placeholder = self.build_mtgs_placeholder(None);
+        let worker_gs = Box::new(std::mem::replace(self, placeholder));
+        match crate::mtgs::MtgsProducer::spawn(worker_gs, vk) {
+            Ok(producer) => {
+                self.mtgs = Some(Box::new(producer));
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Flushes and shuts down the MTGS worker thread, restoring the authoritative `GsState`
+    /// back into `self` and returning `(VulkanGsRenderer, remaining_completed_frames)`.
+    pub fn detach_mtgs(
+        &mut self,
+    ) -> Result<
+        (
+            crate::vulkan_renderer::VulkanGsRenderer,
+            Vec<crate::mtgs::MtgsFrameDone>,
+        ),
+        String,
+    > {
+        let sink = self
+            .mtgs
+            .take()
+            .ok_or_else(|| "MTGS worker is not attached".to_string())?;
+        let producer = sink
+            .into_any()
+            .downcast::<crate::mtgs::MtgsProducer>()
+            .map_err(|_| "attached sink is not a standalone MtgsProducer".to_string())?;
+        let (worker_gs, vk, remaining) = producer.shutdown()?;
+        *self = *worker_gs;
+        Ok((vk, remaining))
+    }
+
+    #[inline]
+    pub fn mtgs_request_next_vblank_readback(&mut self) {
+        if let Some(m) = self.mtgs.as_deref_mut() {
+            m.request_next_vblank_readback();
+        }
+    }
+
+    pub fn mtgs_pump_completions(
+        &mut self,
+        out: &mut Vec<crate::mtgs::MtgsFrameDone>,
+    ) -> Result<(), String> {
+        if let Some(m) = self.mtgs.as_deref_mut() {
+            m.pump_completions()?;
+            m.drain_completed(out);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn take_gif_stream_state(&mut self) -> GifStreamState {
+        std::mem::take(&mut self.gif_state)
+    }
+
+    #[inline]
+    pub(crate) fn restore_gif_stream_state(&mut self, state: GifStreamState) {
+        self.gif_state = state;
+    }
+
+    #[inline]
+    fn shadow_apply_ad_qword(&mut self, chunk: &[u8; 16]) {
+        let addr = chunk[8];
+        if (reg::SIGNAL..=reg::LABEL).contains(&addr) {
+            let value = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            match addr {
+                reg::SIGNAL => {
+                    let id = value as u32;
+                    let mask = (value >> 32) as u32;
+                    let cur = self.priv_regs.siglblid as u32;
+                    let next = (cur & !mask) | (id & mask);
+                    self.priv_regs.siglblid =
+                        (self.priv_regs.siglblid & 0xFFFF_FFFF_0000_0000) | (next as u64);
+                    self.priv_regs.csr |= 1 << 0;
+                }
+                reg::FINISH => {
+                    self.priv_regs.csr |= 1 << 1;
+                }
+                reg::LABEL => {
+                    let id = value as u32;
+                    let mask = (value >> 32) as u32;
+                    let cur = (self.priv_regs.siglblid >> 32) as u32;
+                    let next = (cur & !mask) | (id & mask);
+                    self.priv_regs.siglblid =
+                        (self.priv_regs.siglblid & 0xFFFF_FFFF) | ((next as u64) << 32);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Ultra-lightweight O(1)-per-GIFtag EE shadow scanner for MTGS mode.
+    fn shadow_scan_gif_slice_is_eop(&mut self, bytes: &[u8]) -> (u32, bool) {
+        let chunks = bytes.as_chunks::<16>().0;
+        let total = chunks.len();
+        let mut idx = 0usize;
+        while idx < total {
+            if let Some(tag) = self.gif_state.active_tag {
+                match tag.format {
+                    GifFormat::Image | GifFormat::Disable => {
+                        let rem = self.gif_state.loops_remaining as usize;
+                        let take = rem.min(total - idx);
+                        idx += take;
+                        self.gif_state.loops_remaining -= take as u16;
+                        if self.gif_state.loops_remaining == 0 {
+                            self.gif_state.active_tag = None;
+                            if tag.eop {
+                                return (idx as u32, true);
+                            }
+                        }
+                    }
+                    GifFormat::RegList => {
+                        let nreg = (tag.nreg as usize).max(1);
+                        let rem_regs = (self.gif_state.loops_remaining as usize) * nreg
+                            - (self.gif_state.reg_index as usize);
+                        let rem_qw = rem_regs.div_ceil(2);
+                        let take = rem_qw.min(total - idx);
+                        idx += take;
+                        if take == rem_qw {
+                            self.gif_state.active_tag = None;
+                            self.gif_state.loops_remaining = 0;
+                            self.gif_state.reg_index = 0;
+                            if tag.eop {
+                                return (idx as u32, true);
+                            }
+                        } else {
+                            let adv = (self.gif_state.reg_index as usize) + take * 2;
+                            self.gif_state.loops_remaining -= (adv / nreg) as u16;
+                            self.gif_state.reg_index = (adv % nreg) as u8;
+                        }
+                    }
+                    GifFormat::Packed => {
+                        let nreg = (tag.nreg as usize).max(1);
+                        if !tag_has_ad(tag) {
+                            let rem_qw = (self.gif_state.loops_remaining as usize) * nreg
+                                - (self.gif_state.reg_index as usize);
+                            let take = rem_qw.min(total - idx);
+                            idx += take;
+                            if take == rem_qw {
+                                self.gif_state.active_tag = None;
+                                self.gif_state.loops_remaining = 0;
+                                self.gif_state.reg_index = 0;
+                                if tag.eop {
+                                    return (idx as u32, true);
+                                }
+                            } else {
+                                let adv = (self.gif_state.reg_index as usize) + take;
+                                self.gif_state.loops_remaining -= (adv / nreg) as u16;
+                                self.gif_state.reg_index = (adv % nreg) as u8;
+                            }
+                        } else if nreg == 1 {
+                            let take = (self.gif_state.loops_remaining as usize).min(total - idx);
+                            for c in &chunks[idx..idx + take] {
+                                self.shadow_apply_ad_qword(c);
+                            }
+                            idx += take;
+                            self.gif_state.loops_remaining -= take as u16;
+                            if self.gif_state.loops_remaining == 0 {
+                                self.gif_state.active_tag = None;
+                                if tag.eop {
+                                    return (idx as u32, true);
+                                }
+                            }
+                        } else {
+                            let desc = tag.reg_at(self.gif_state.reg_index);
+                            if desc == 0xE {
+                                self.shadow_apply_ad_qword(&chunks[idx]);
+                            }
+                            idx += 1;
+                            self.gif_state.reg_index += 1;
+                            if self.gif_state.reg_index >= tag.nreg {
+                                self.gif_state.reg_index = 0;
+                                self.gif_state.loops_remaining -= 1;
+                                if self.gif_state.loops_remaining == 0 {
+                                    self.gif_state.active_tag = None;
+                                    if tag.eop {
+                                        return (idx as u32, true);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let tag = GifTag::decode(u128::from_le_bytes(chunks[idx]));
+                idx += 1;
+                if tag.nloop == 0 {
+                    if tag.eop {
+                        return (idx as u32, true);
+                    }
+                } else {
+                    self.gif_state = GifStreamState {
+                        active_tag: Some(tag),
+                        loops_remaining: tag.nloop,
+                        reg_index: 0,
+                    };
+                }
+            }
+        }
+        (idx as u32, false)
+    }
+
+    /// Streams one VU1 Path 1 (`XGKICK`) GIF packet (`tag_raw` + `s1` + optional wrap `s2`).
+    #[inline]
+    pub fn push_gif_path1_packet(&mut self, tag_raw: u128, tag: GifTag, s1: &[u8], s2: &[u8]) {
+        if self.mtgs.is_some() {
+            if tag.format == GifFormat::Packed && tag_has_ad(tag) {
+                let nreg = (tag.nreg as usize).max(1);
+                if nreg == 1 {
+                    for c in s1.as_chunks::<16>().0 {
+                        self.shadow_apply_ad_qword(c);
+                    }
+                    for c in s2.as_chunks::<16>().0 {
+                        self.shadow_apply_ad_qword(c);
+                    }
+                } else {
+                    let mut ri = 0u8;
+                    for c in s1.as_chunks::<16>().0.iter().chain(s2.as_chunks::<16>().0) {
+                        if tag.reg_at(ri) == 0xE {
+                            self.shadow_apply_ad_qword(c);
+                        }
+                        ri += 1;
+                        if ri >= tag.nreg {
+                            ri = 0;
+                        }
+                    }
+                }
+            }
+            if let Some(m) = self.mtgs.as_deref_mut() {
+                m.push_path1_packet(tag_raw, s1, s2);
+            }
+            return;
+        }
+        self.push_gif_tag(tag);
+        if !s1.is_empty() {
+            self.push_gif_qwords_slice(s1);
+        }
+        if !s2.is_empty() {
+            self.push_gif_qwords_slice(s2);
         }
     }
 
@@ -1144,12 +1595,13 @@ impl GsState {
                         let mut x = 0usize;
                         while x + 16 <= w {
                             let base = row.block_base(x);
-                            let blk = &vram[base..base + 256];
-                            let d = &mut dst_row[x * 4..(x + 16) * 4];
-                            for i in 0..16 {
-                                let p = palette[blk[col_row[i] as usize] as usize];
-                                d[i * 4..i * 4 + 4].copy_from_slice(&p);
-                            }
+                            let blk: &[u8; 256] = vram[base..base + 256]
+                                .try_into()
+                                .expect("256-byte VRAM block");
+                            let d: &mut [u8; 64] = (&mut dst_row[x * 4..(x + 16) * 4])
+                                .try_into()
+                                .expect("64-byte RGBA row block");
+                            crate::asm_kernels::decode_psmt8_block(d, blk, y, col_row, &palette);
                             x += 16;
                         }
                         while x < w {
@@ -1168,18 +1620,13 @@ impl GsState {
                         let mut x = 0usize;
                         while x + 32 <= w {
                             let base = row.block_base(x);
-                            let blk = &vram[base..base + 256];
-                            let d = &mut dst_row[x * 4..(x + 32) * 4];
-                            for i in 0..32 {
-                                let nib = col_row[i] as usize;
-                                let byte = blk[nib >> 1];
-                                let idx = if (nib & 1) != 0 {
-                                    (byte >> 4) as usize
-                                } else {
-                                    (byte & 0x0F) as usize
-                                };
-                                d[i * 4..i * 4 + 4].copy_from_slice(&palette[idx]);
-                            }
+                            let blk: &[u8; 256] = vram[base..base + 256]
+                                .try_into()
+                                .expect("256-byte VRAM block");
+                            let d: &mut [u8; 128] = (&mut dst_row[x * 4..(x + 32) * 4])
+                                .try_into()
+                                .expect("128-byte RGBA row block");
+                            crate::asm_kernels::decode_psmt4_block(d, blk, y, col_row, &palette);
                             x += 32;
                         }
                         while x < w {
@@ -1537,6 +1984,9 @@ impl GsState {
     /// Signals an HBlank scanline boundary (sets `CSR.HSINT`, bit 2).
     pub fn begin_hblank(&mut self) {
         self.priv_regs.csr |= 1 << 2; // HSINT
+        if let Some(m) = self.mtgs.as_deref_mut() {
+            m.push_hblank();
+        }
     }
 
     /// Signals a VBlank frame boundary (sets `CSR.VSINT`, increments frame counter,
@@ -1545,6 +1995,10 @@ impl GsState {
         self.priv_regs.csr |= 1 << 3; // VSINT
         self.priv_regs.csr ^= 1 << 13; // FIELD toggle
         self.stats.frames_presented += 1;
+        if let Some(m) = self.mtgs.as_deref_mut() {
+            m.push_vblank();
+            return;
+        }
         if !self.draw_calls.is_empty() {
             self.frame_capture_gen = self.frame_capture_gen.wrapping_add(1);
             std::mem::swap(&mut self.last_completed_frame, &mut self.draw_calls);
@@ -1867,12 +2321,24 @@ impl GsState {
             0x1080 => self.priv_regs.siglblid = value,
             _ => {}
         }
+        if let Some(m) = self.mtgs.as_deref_mut() {
+            m.push_write_priv(offset, value);
+        }
     }
 
     /// Feeds a contiguous slice of 16-byte GIF qwords (Path 3 DMA burst), stopping at EOP.
     /// Accelerates `GifFormat::Image` texture/CLUT uploads with row-hoisted swizzled bulk writes.
     /// Returns `(qwords_consumed, hit_eop)`.
     pub fn push_gif_qwords_slice_is_eop(&mut self, bytes: &[u8]) -> (u32, bool) {
+        if self.mtgs.is_some() {
+            let (consumed, hit_eop) = self.shadow_scan_gif_slice_is_eop(bytes);
+            if consumed > 0
+                && let Some(m) = self.mtgs.as_deref_mut()
+            {
+                m.push_gif_slice(&bytes[..(consumed as usize) * 16]);
+            }
+            return (consumed, hit_eop);
+        }
         let chunks = bytes.as_chunks::<16>().0;
         let total = chunks.len();
         let mut idx = 0usize;
@@ -2241,11 +2707,17 @@ impl GsState {
 
     /// Runs a complete Path 1 kick with its own GIF packet decoder.
     pub fn with_gif_path1(&mut self, transfer: impl FnOnce(&mut Self)) {
+        if let Some(m) = self.mtgs.as_deref_mut() {
+            m.push_path1_begin();
+        }
         let interrupted_stream = std::mem::take(&mut self.gif_state);
         transfer(self);
         // A kick can reach the end of its transfer limit with an incomplete tag.
         // Resume the interrupted stream with its original decoder state.
         self.gif_state = interrupted_stream;
+        if let Some(m) = self.mtgs.as_deref_mut() {
+            m.push_path1_end();
+        }
     }
 
     /// Feeds a 128-bit qword into the GIF stream (Path 3 DMA or FIFO).
@@ -2276,6 +2748,10 @@ impl GsState {
     /// Feeds a 128-bit qword into the GIF stream and returns `true` when this qword
     /// completes a GIF packet whose `GIFtag.EOP` bit is set (used by Path 3 arbitration).
     pub fn push_gif_qword_is_eop(&mut self, qword: u128) -> bool {
+        if self.mtgs.is_some() {
+            let bytes = qword.to_le_bytes();
+            return self.push_gif_qwords_slice_is_eop(&bytes).1;
+        }
         let Some(tag) = self.gif_state.active_tag else {
             return self.push_gif_tag(GifTag::decode(qword));
         };
@@ -3458,11 +3934,12 @@ impl GsState {
                     }
                     while x + 16 <= x_end {
                         let base = row.block_base(x);
-                        let blk = &mut self.vram[base..base + 256];
-                        let s = &bytes[pos..pos + 16];
-                        for i in 0..16 {
-                            blk[col_row[i] as usize] = s[i];
-                        }
+                        let blk: &mut [u8; 256] = (&mut self.vram[base..base + 256])
+                            .try_into()
+                            .expect("256-byte VRAM block");
+                        let s: &[u8; 16] =
+                            bytes[pos..pos + 16].try_into().expect("16-byte PSMT8 row");
+                        crate::asm_kernels::swizzle_psmt8_block(blk, s, col_row);
                         pos += 16;
                         x += 16;
                     }
@@ -3587,13 +4064,13 @@ impl GsState {
                     }
                     while x + 16 <= x_end {
                         let base = row.block_base(x);
-                        let blk = &mut self.vram[base..base + 256];
-                        let s = &bytes[pos..pos + 32];
-                        for i in 0..16 {
-                            let off = (col_row[i] as usize) << 1;
-                            blk[off] = s[i * 2];
-                            blk[off + 1] = s[i * 2 + 1];
-                        }
+                        let blk: &mut [u8; 256] = (&mut self.vram[base..base + 256])
+                            .try_into()
+                            .expect("256-byte VRAM block");
+                        let s: &[u8; 32] = bytes[pos..pos + 32]
+                            .try_into()
+                            .expect("32-byte PSMCT16 row");
+                        crate::asm_kernels::swizzle_psmct16_block(blk, s, y, col_row);
                         pos += 32;
                         x += 16;
                     }

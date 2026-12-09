@@ -4,8 +4,6 @@
 //! cycle scheduler, DMAC (including GIF Path 3), hardware timers/INTC/SIF, ELF32 & BIOS
 //! `ROMDIR` loaders, and a built-in R5900 demo binary for self-contained verification.
 
-#![forbid(unsafe_code)]
-
 pub mod bios;
 pub mod cdvd;
 pub mod demo;
@@ -19,6 +17,7 @@ pub mod ipu;
 pub mod kernel;
 pub mod machine;
 pub mod memory;
+pub mod mtvu;
 pub mod savestate;
 pub mod scheduler;
 pub mod sif;
@@ -26,6 +25,7 @@ pub mod sio2;
 pub mod spu2;
 pub mod tlb;
 pub mod vif;
+mod vif_asm;
 pub mod vu;
 
 pub use bios::{BiosInfo, RomDirEntry};
@@ -45,6 +45,7 @@ pub use memory::{
     BIOS_ROM_SIZE, IOP_RAM_SIZE, MAIN_RAM_SIZE, MemRegion, MemoryMap, SCRATCHPAD_SIZE,
     resolve_ee_addr,
 };
+pub use mtvu::MtvuProducer;
 pub use ps2_gs::GsState;
 pub use savestate::{SAVESTATE_MAGIC, SAVESTATE_VERSION, decode_machine, encode_machine};
 pub use scheduler::{

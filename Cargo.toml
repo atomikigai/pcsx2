@@ -71,6 +71,7 @@ ropey = { opt-level = 3 }
 [profile.release]
 lto = "fat"
 codegen-units = 1
+panic = "abort"
 strip = "symbols"
 
 [profile.release.package.clap_builder]

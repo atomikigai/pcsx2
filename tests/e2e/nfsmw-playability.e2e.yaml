@@ -17,7 +17,7 @@ steps:
         - |
           set -o pipefail
           VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/intel_icd.json "$1" boot-probe "$2" \
-            --iso "$3" --fast-boot --cycles 11000000000 \
+            --iso "$3" --fast-boot --no-memcard --cycles 11000000000 \
             --press-seq '3010000000:left:25000000,3080000000:cross:35000000' \
             --save-state "$4/trailer.ps2s" --dump-vulkan-ppm "$4/trailer.ppm" \
             --gpu igpu --output-res 1920x1080 --fsr | tee "$4/trailer.log"
@@ -39,7 +39,7 @@ steps:
           buttons+=',18630000000:right:50000000,18830000000:cross:45000000,19430000000:cross:45000000'
           buttons+=',20180000000:cross:45000000,20930000000:cross:45000000,22340000000:cross:2250000000'
           VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/intel_icd.json "$1" boot-probe "$2" \
-            --iso "$3" --load-state "$4/trailer.ps2s" --cycles 24530000000 --press-seq "$buttons" \
+            --iso "$3" --no-memcard --load-state "$4/trailer.ps2s" --cycles 24530000000 --press-seq "$buttons" \
             --save-state "$4/race.ps2s" --dump-vulkan-ppm "$4/race.ppm" \
             --gpu igpu --output-res 1920x1080 --fsr | tee "$4/race.log"
         - race
@@ -89,7 +89,7 @@ steps:
           buttons+=',31600000000:cross:50000000,32260000000:right:50000000,32580000000:cross:50000000'
           buttons+=',33260000000:right:50000000,33600000000:cross:50000000,34400000000:cross:50000000,35150000000:cross:50000000'
           VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/intel_icd.json "$1" boot-probe "$2" \
-            --iso "$3" --load-state "$4/trailer.ps2s" --cycles 35900000000 --press-seq "$buttons" \
+            --iso "$3" --no-memcard --load-state "$4/trailer.ps2s" --cycles 35900000000 --press-seq "$buttons" \
             --save-state "$4/garage.ps2s" --dump-vulkan-ppm "$4/garage-preview.ppm" \
             --gpu igpu | tee "$4/garage.log"
           for config in igpu:intel dgpu:nvidia; do

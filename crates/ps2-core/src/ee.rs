@@ -1881,7 +1881,7 @@ impl EeCpu {
                 } else if (0x3800..0x3A00).contains(&resolved.offset) {
                     vif0.write32(resolved.offset - 0x3800, val);
                 } else if (0x3C00..0x3E00).contains(&resolved.offset) {
-                    vif1.write32(resolved.offset - 0x3C00, val);
+                    vif1.write32_with_gs(resolved.offset - 0x3C00, val, Some(gs));
                 } else if resolved.offset == 0x2000 {
                     hw.ipu
                         .exec_cmd_with_refill(val, &mut |dev| dmac.pull_one_to_ipu_qword(mem, dev));

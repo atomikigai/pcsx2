@@ -388,27 +388,40 @@ impl MemoryCard {
         out
     }
 
-    /// Processes a PS2 Memory Card SIO2 packet (`cmd[0] == 0x81`).
+    /// Processes a PS2 Memory Card SIO2 packet (`cmd[0] == 0x81`), matching
+    /// real PS2 hardware / MCMAN framing (0x00 lead bytes, MagicGate `0xF0`/`0xF3`/`0xF7`
+    /// handshake, and exact `0x2B` + terminator offsets).
     pub fn process_packet(&mut self, cmd: &[u8]) -> Vec<u8> {
-        let len = cmd.len().max(4);
-        let mut out = vec![0xFFu8; len];
+        self.process_packet_sized(cmd, cmd.len())
+    }
+
+    /// Processes a PS2 Memory Card SIO2 packet when the SIO2 descriptor requests `out_len` reply bytes.
+    pub fn process_packet_sized(&mut self, cmd: &[u8], out_len: usize) -> Vec<u8> {
+        let len = out_len.max(cmd.len()).max(4);
         if cmd.len() < 2 || cmd[0] != 0x81 || !self.inserted {
-            return out;
+            return vec![0xFFu8; len];
         }
         let op = cmd[1];
         let term = self.terminator;
+        // Present PS2 Memory Card responds with 0x00 lead bytes on SIO2 (not 0xFF).
+        let mut out = vec![0x00u8; len];
+
+        let put_2b_term = |buf: &mut [u8], frame_len: usize, t: u8| {
+            let n = frame_len.min(buf.len());
+            if n >= 2 {
+                buf[n - 2] = 0x2B;
+                buf[n - 1] = t;
+            }
+        };
 
         match op {
             0x11 | 0x12 => {
-                // Probe / Unknown flush
+                // Probe / UnknownWriteDeleteEnd -> The2bTerminator(4)
                 self.flag &= !0x08;
-                if len >= 4 {
-                    out[len - 2] = 0x2B;
-                    out[len - 1] = term;
-                }
+                put_2b_term(&mut out, 4, term);
             }
             0x21..=0x23 => {
-                // 0x21 = Erase Block, 0x22 = Write Sector, 0x23 = Read Sector
+                // 0x21 = SetEraseSector, 0x22 = SetWriteSector, 0x23 = SetReadSector
                 // Payload: [0x81, op, addr0, addr1, addr2, addr3, xor, 0x00, 0x00]
                 let mut ok = true;
                 if cmd.len() >= 7 {
@@ -426,16 +439,11 @@ impl MemoryCard {
                         };
                     }
                 }
-                if len >= 4 {
-                    out[len - 2] = 0x2B;
-                    out[len - 1] = if ok { term } else { 0x66 };
-                }
+                put_2b_term(&mut out, 9, if ok { term } else { 0x66 });
             }
             0x26 => {
                 // Get Specs: 512 bytes/page, 16 pages/block, 16384 total pages (8 MiB)
-                // Layout: [FF, FF, 2B, flags, ps_lo, ps_hi, ppb_lo, ppb_hi, tp0, tp1, tp2, tp3, xor, term]
-                // Compact 13-byte standard mcman layout (without extra flags byte):
-                // [FF, FF, 2B, 0x00, 0x02, 0x10, 0x00, 0x00, 0x40, 0x00, 0x00, xor, term]
+                // Reply (13 bytes): [00, 00, 2B, ps_lo, ps_hi, ppb_lo, ppb_hi, tp0..tp3, xor, term]
                 let specs: [u8; 8] = [
                     (MEMCARD_PAGE_DATA_SIZE & 0xFF) as u8,
                     ((MEMCARD_PAGE_DATA_SIZE >> 8) & 0xFF) as u8,
@@ -452,73 +460,62 @@ impl MemoryCard {
                     out[3..11].copy_from_slice(&specs);
                     out[11] = chk;
                     out[12] = term;
-                } else if len >= 4 {
-                    out[len - 2] = 0x2B;
-                    out[len - 1] = term;
+                } else {
+                    put_2b_term(&mut out, len, term);
                 }
             }
             0x27 => {
-                // Set Terminator
+                // Set Terminator: [00, 00, 00, 2B, new_term]
                 if cmd.len() >= 3 {
                     self.terminator = cmd[2];
                 }
-                if len >= 5 {
-                    out[3] = 0x2B;
-                    out[4] = self.terminator;
-                } else if len >= 4 {
-                    out[len - 2] = 0x2B;
-                    out[len - 1] = self.terminator;
-                }
+                put_2b_term(&mut out, 5, self.terminator);
             }
             0x28 => {
-                // Get Terminator
+                // Get Terminator: [00, 00, 2B, term, term]
                 if len >= 5 {
                     out[2] = 0x2B;
                     out[3] = self.terminator;
-                    out[4] = 0x55;
-                } else if len >= 4 {
-                    out[len - 2] = 0x2B;
-                    out[len - 1] = self.terminator;
+                    out[4] = self.terminator;
+                } else {
+                    put_2b_term(&mut out, len, self.terminator);
                 }
             }
             0x42 => {
-                // Write Data chunk: [0x81, 0x42, size, data[0..size], xor, 0x00, 0x00]
+                // Write Data chunk: [0x81, 0x42, size, data[0..size], (opt xor/pad)...]
+                // Reply: [00, 00, 00, 2B, 00 * size, xor(data), term]
                 let n = cmd.get(2).copied().unwrap_or(0) as usize;
-                let mut ok = self.mode == McTransferMode::Write && n > 0 && cmd.len() >= 4 + n;
-                if ok {
+                let page = self.active_page as usize;
+                let off = self.transfer_offset;
+                if n > 0
+                    && cmd.len() >= 3 + n
+                    && page < MEMCARD_TOTAL_PAGES
+                    && off + n <= MEMCARD_PAGE_RAW_SIZE
+                    && len >= 6 + n
+                {
                     let payload = &cmd[3..3 + n];
-                    let provided_xor = cmd[3 + n];
-                    if xor_checksum(payload) != provided_xor {
-                        ok = false;
-                    } else {
-                        let page = self.active_page as usize;
-                        let off = self.transfer_offset;
-                        if page < MEMCARD_TOTAL_PAGES && off + n <= MEMCARD_PAGE_RAW_SIZE {
-                            let base = page * MEMCARD_PAGE_RAW_SIZE + off;
-                            let storage = self.ensure_storage();
-                            storage[base..base + n].copy_from_slice(payload);
-                            self.transfer_offset += n;
-                            self.writes += 1;
-                            self.dirty = true;
-                            self.flag &= !0x08;
-                        } else {
-                            ok = false;
-                        }
-                    }
-                }
-                if len >= 4 {
-                    out[len - 2] = 0x2B;
-                    out[len - 1] = if ok { term } else { 0x66 };
+                    let chk = xor_checksum(payload);
+                    let base = page * MEMCARD_PAGE_RAW_SIZE + off;
+                    let storage = self.ensure_storage();
+                    storage[base..base + n].copy_from_slice(payload);
+                    self.transfer_offset += n;
+                    self.writes += 1;
+                    self.dirty = true;
+                    self.flag &= !0x08;
+                    out[3] = 0x2B;
+                    out[4 + n] = chk;
+                    out[5 + n] = term;
+                } else {
+                    put_2b_term(&mut out, len, 0x66);
                 }
             }
             0x43 => {
                 // Read Data chunk: [0x81, 0x43, size, 0x00..., 0x00(xor), 0x00(term)]
-                // Reply: [0xFF, 0xFF, 0xFF, 0x2B, data[0..size], xor, term]
+                // Reply: [00, 00, 00, 2B, data[0..size], xor, term]
                 let n = cmd.get(2).copied().unwrap_or(0) as usize;
                 let page = self.active_page as usize;
                 let off = self.transfer_offset;
-                if self.mode == McTransferMode::Read
-                    && n > 0
+                if n > 0
                     && page < MEMCARD_TOTAL_PAGES
                     && off + n <= MEMCARD_PAGE_RAW_SIZE
                     && len >= 6 + n
@@ -532,56 +529,74 @@ impl MemoryCard {
                     out[5 + n] = term;
                     self.transfer_offset += n;
                     self.reads += 1;
-                } else if len >= 4 {
-                    out[len - 2] = 0x2B;
-                    out[len - 1] = 0x66;
+                } else {
+                    put_2b_term(&mut out, len, 0x66);
                 }
             }
             0x81 => {
-                // Commit / End Read or Write transfer
+                // ReadWriteEnd -> The2bTerminator(4)
                 self.mode = McTransferMode::Idle;
                 self.transfer_offset = 0;
-                if len >= 4 {
-                    out[len - 2] = 0x2B;
-                    out[len - 1] = term;
-                }
+                put_2b_term(&mut out, 4, term);
             }
             0x82 => {
-                // Erase Block Execute (16 pages starting at block-aligned active_page)
+                // EraseBlock Execute (16 pages starting at block-aligned active_page)
                 let mut ok = false;
-                if self.mode == McTransferMode::Erase {
-                    let block_page = (self.active_page as usize) & !(MEMCARD_PAGES_PER_BLOCK - 1);
-                    if block_page + MEMCARD_PAGES_PER_BLOCK <= MEMCARD_TOTAL_PAGES {
-                        let start = block_page * MEMCARD_PAGE_RAW_SIZE;
-                        let end = start + MEMCARD_PAGES_PER_BLOCK * MEMCARD_PAGE_RAW_SIZE;
-                        let storage = self.ensure_storage();
-                        storage[start..end].fill(0xFF);
-                        self.erases += 1;
-                        self.dirty = true;
-                        self.flag &= !0x08;
-                        ok = true;
-                    }
-                    self.mode = McTransferMode::Idle;
+                let block_page = (self.active_page as usize) & !(MEMCARD_PAGES_PER_BLOCK - 1);
+                if block_page + MEMCARD_PAGES_PER_BLOCK <= MEMCARD_TOTAL_PAGES {
+                    let start = block_page * MEMCARD_PAGE_RAW_SIZE;
+                    let end = start + MEMCARD_PAGES_PER_BLOCK * MEMCARD_PAGE_RAW_SIZE;
+                    let storage = self.ensure_storage();
+                    storage[start..end].fill(0xFF);
+                    self.erases += 1;
+                    self.dirty = true;
+                    self.flag &= !0x08;
+                    ok = true;
                 }
-                if len >= 4 {
-                    out[len - 2] = 0x2B;
-                    out[len - 1] = if ok { term } else { 0x66 };
+                self.mode = McTransferMode::Idle;
+                put_2b_term(&mut out, 4, if ok { term } else { 0x66 });
+            }
+            0xBF | 0xF7 => {
+                // UnknownBoot (0xBF) / AuthF7 (0xF7) -> The2bTerminator(5)
+                put_2b_term(&mut out, 5, term);
+            }
+            0xF0 => {
+                // MagicGate AuthXor handshake (required by PS2 MCMAN before card detection)
+                let mode = cmd.get(2).copied().unwrap_or(0);
+                match mode {
+                    0x01 | 0x02 | 0x04 | 0x0F | 0x11 | 0x13 => {
+                        // Long + XOR (14 bytes): [00, 00, 00, 2B, 00*8, xor(8 bytes), term]
+                        let data_end = (3 + 8).min(cmd.len());
+                        let chk = if cmd.len() > 3 {
+                            xor_checksum(&cmd[3..data_end])
+                        } else {
+                            0
+                        };
+                        if len >= 14 {
+                            out[3] = 0x2B;
+                            out[12] = chk;
+                            out[13] = term;
+                        } else {
+                            put_2b_term(&mut out, len, term);
+                        }
+                    }
+                    0x06 | 0x07 | 0x0B => {
+                        // Long + No XOR -> The2bTerminator(14)
+                        put_2b_term(&mut out, 14, term);
+                    }
+                    _ => {
+                        // Short + No XOR (0x00, 0x03, 0x05, 0x08..0x0A, 0x0C..0x0E, 0x10, 0x12, 0x14)
+                        put_2b_term(&mut out, 5, term);
+                    }
                 }
             }
-            0xBF | 0xF3 => {
-                // Auth Reset / MagicGate handshake stub ACK
-                if len >= 4 {
-                    out[len - 2] = 0x2B;
-                    out[len - 1] = term;
-                }
+            0xF3 => {
+                // AuthF3: resets terminator to READY (0x55) -> The2bTerminator(5)
+                self.terminator = 0x55;
+                put_2b_term(&mut out, 5, self.terminator);
             }
             _ => {
-                // Unknown Memory Card subcommand: ACK header with card flag
-                if len >= 4 {
-                    out[1] = 0x5A;
-                    out[2] = 0x5D;
-                    out[3] = self.flag;
-                }
+                put_2b_term(&mut out, len.min(5), term);
             }
         }
 
@@ -754,9 +769,11 @@ impl Sio2 {
             if desc == 0 {
                 break;
             }
-            let port = desc & 0x3;
-            let in_len = ((desc >> 8) & 0x1FF) as usize;
-            let out_len = (((desc >> 18) & 0x1FF) as usize).max(in_len);
+            // Bit 0 selects physical port (0 = Slot 1, 1 = Slot 2).
+            // Bit 1 selects the SEND1/SEND2 timing register pair (2..3 for Memory Cards).
+            let port = desc & 0x1;
+            let in_len = ((desc >> 8) & 0x3FF) as usize;
+            let out_len = (((desc >> 18) & 0x3FF) as usize).max(in_len);
             if in_len == 0 || cursor >= self.fifo_in.len() {
                 break;
             }
@@ -769,7 +786,15 @@ impl Sio2 {
                 self.pad0.process_packet_sized(pkt, out_len)
             } else if port == 0 && pkt.first() == Some(&0x81) && self.memcard0.inserted {
                 acked = true;
-                self.memcard0.process_packet(pkt)
+                if let Some(&mc_op) = pkt.get(1) {
+                    self.recv3 = match mc_op {
+                        0x26 => 0x83,
+                        0x27 | 0x28 => 0x8B,
+                        0x21..=0x23 | 0x81 => 0x8C,
+                        _ => self.recv3,
+                    };
+                }
+                self.memcard0.process_packet_sized(pkt, out_len)
             } else {
                 vec![0xFFu8; out_len]
             };

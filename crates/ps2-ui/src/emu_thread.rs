@@ -329,6 +329,7 @@ impl EmuHandle {
                 let shared = Arc::new(Mutex::new(initial));
                 let _ = init_tx.send(Arc::clone(&shared));
                 core.run_loop(cmd_rx, shared, notify_tx);
+                core.ensure_mtvu_detached();
                 core.flush_memcard(true);
             })
             .expect("failed to spawn ps2-emu-60hz worker thread");
@@ -473,7 +474,7 @@ struct MtgsVkDone {
 struct MtgsVkWorker {
     job_tx: mpsc::SyncSender<MtgsVkJob>,
     done_rx: mpsc::Receiver<MtgsVkDone>,
-    handle: Option<JoinHandle<()>>,
+    handle: Option<JoinHandle<Option<VulkanGsRenderer>>>,
     free_pkt: Option<Box<GsState>>,
     spare_pkt: Option<Box<GsState>>,
     inflight: usize,
@@ -688,6 +689,7 @@ impl MtgsVkWorker {
                         MtgsVkJob::Shutdown => break,
                     }
                 }
+                vk_opt
             })
             .expect("failed to spawn ps2-mtgs-vk worker thread");
         (
@@ -714,6 +716,11 @@ impl MtgsVkWorker {
     fn take_pkt(&mut self) -> Option<Box<GsState>> {
         self.free_pkt.take().or_else(|| self.spare_pkt.take())
     }
+
+    fn into_vk(mut self) -> Option<VulkanGsRenderer> {
+        let _ = self.job_tx.send(MtgsVkJob::Shutdown);
+        self.handle.take().and_then(|h| h.join().ok()).flatten()
+    }
 }
 
 impl Drop for MtgsVkWorker {
@@ -731,6 +738,8 @@ struct EmuWorker {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     native_jit: Option<NativeJit>,
     mtgs_vk: Option<MtgsVkWorker>,
+    mtvu_live: bool,
+    mtvu_done_scratch: Vec<ps2_gs::MtgsFrameDone>,
     vk_stats: Option<VkStatsSnapshot>,
     vulkan_info: VulkanBackendInfo,
     gpu_pref: GpuPreference,
@@ -760,6 +769,7 @@ struct EmuWorker {
     perf_log_enabled: bool,
     memcard_path: Option<PathBuf>,
     memcard_flush_at: Option<Instant>,
+    nvram_path: Option<PathBuf>,
     perf_window_emu_ms: Vec<f32>,
     perf_window_cpu_ms: Vec<f32>,
     perf_window_gfx_ms: Vec<f32>,
@@ -820,6 +830,21 @@ impl EmuWorker {
                 }
                 Err(e) => status_note = format!("ISO mount error ({e})"),
             }
+        }
+        let nvram_path = config.memcard.as_deref().and_then(|mc| {
+            let dir = mc.parent()?;
+            let root = if dir.file_name().and_then(|s| s.to_str()) == Some("memcards") {
+                dir.parent().unwrap_or(dir)
+            } else {
+                dir
+            };
+            Some(root.join("nvram.nvm"))
+        });
+        if let Some(nvm) = nvram_path.as_deref()
+            && nvm.exists()
+            && let Err(e) = machine.cdvd.load_nvram_file(nvm)
+        {
+            status_note = format!("{status_note} · {e}");
         }
         if let Some(mc) = config.memcard.as_deref()
             && mc.exists()
@@ -907,6 +932,8 @@ impl EmuWorker {
             #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
             native_jit,
             mtgs_vk,
+            mtvu_live: false,
+            mtvu_done_scratch: Vec::with_capacity(4),
             vk_stats,
             vulkan_info,
             gpu_pref: config.gpu_pref,
@@ -941,6 +968,7 @@ impl EmuWorker {
             perf_log_enabled,
             memcard_path: config.memcard,
             memcard_flush_at: None,
+            nvram_path,
             perf_window_emu_ms: Vec::with_capacity(120),
             perf_window_cpu_ms: Vec::with_capacity(120),
             perf_window_gfx_ms: Vec::with_capacity(120),
@@ -1136,6 +1164,12 @@ impl EmuWorker {
     /// write many pages per save), or immediately when `now` is set. The file is
     /// written off the emulation thread via a snapshot to avoid a frame hitch.
     fn flush_memcard(&mut self, now: bool) {
+        if self.machine.cdvd.nvram_dirty
+            && let Some(nvm_path) = self.nvram_path.clone()
+            && let Err(e) = self.machine.cdvd.save_nvram_file(&nvm_path)
+        {
+            eprintln!("[nvram] failed to write {}: {e}", nvm_path.display());
+        }
         const SETTLE: Duration = Duration::from_secs(2);
         let Some(path) = self.memcard_path.clone() else {
             return;
@@ -1257,7 +1291,177 @@ impl EmuWorker {
         let _ = notify_tx.try_send(());
     }
 
+    fn ensure_mtvu_attached(&mut self) {
+        if self.mtvu_live
+            || !self.use_vulkan_submit
+            || !self.running
+            || !self.inspect_req.console_mode
+            || self.machine.loaded_bios.is_none()
+        {
+            return;
+        }
+        // Drain any pending MtgsVkWorker jobs before transferring `VulkanGsRenderer` to MTVU+MTGS.
+        while self.mtgs_vk.as_ref().is_some_and(|m| m.inflight > 0) {
+            self.reap_mtgs_done(true);
+        }
+        let Some(worker) = self.mtgs_vk.take() else {
+            return;
+        };
+        let Some(vk) = worker.into_vk() else {
+            return;
+        };
+        self.machine.gs.skip_main_fb_sw_raster = true;
+        if let Err(e) = self
+            .machine
+            .attach_mtvu_mtgs_mode(vk, ps2_gs::MtgsRenderMode::LiveDisplay)
+        {
+            self.status_note = format!("MTVU attach fallback: {e}");
+            return;
+        }
+        self.mtvu_live = true;
+    }
+
+    fn ensure_mtvu_detached(&mut self) {
+        if !self.mtvu_live {
+            return;
+        }
+        self.mtvu_live = false;
+        match self.machine.detach_mtvu_mtgs() {
+            Ok((vk, remaining)) => {
+                self.consume_mtvu_completions(remaining);
+                let (w, snap) = MtgsVkWorker::spawn(vk);
+                self.mtgs_vk = Some(w);
+                self.vk_stats = Some(snap);
+            }
+            Err(e) => {
+                self.status_note = format!("MTVU detach error: {e}");
+            }
+        }
+    }
+
+    fn consume_mtvu_completions(&mut self, items: Vec<ps2_gs::MtgsFrameDone>) {
+        for done in items {
+            if !done.rendered {
+                continue;
+            }
+            if done.gpu_tot_ms > 0.0 {
+                self.last_gfx_ms = done.gpu_tot_ms as f32;
+            }
+            if done.tris > 0 {
+                self.last_frame_tris = done.tris;
+            }
+            if let Some(stats) = &mut self.vk_stats
+                && done.vk_frames_submitted > 0
+            {
+                stats.last_submit_us = done.vk_submit_us;
+                stats.last_prep_us = done.vk_prep_us;
+                stats.last_gpu_us = done.vk_gpu_us;
+                stats.frame_unique_textures = done.vk_uniq_tex;
+                stats.cached_textures = done.vk_cached_tex;
+                stats.texture_uploads = done.vk_tex_uploads;
+                stats.frames_submitted = done.vk_frames_submitted;
+                stats.frame_depth_only_draws = done.vk_depth_only_draws;
+                stats.gpu_triangles_drawn += done.tris as u64;
+            }
+            if let Some(mut bgra_buf) = done.rgba {
+                let out_w = done.width.max(1);
+                let out_h = done.height.max(1);
+                if self.inspect_req.show_perf_hud
+                    && bgra_buf.len() == (out_w as usize) * (out_h as usize) * 4
+                {
+                    let is_nv = self
+                        .vk_stats
+                        .as_ref()
+                        .is_some_and(|v| v.device_name.contains("NVIDIA"));
+                    self.host_mon.sample_if_due(is_nv, false);
+                    let frame_ms = (self.last_cpu_ms + self.last_gfx_ms).max(0.1);
+                    self.host_mon.push_frametime_ms(frame_ms);
+                    let hud_data = HudTelemetry {
+                        gpu_kind: self
+                            .vk_stats
+                            .as_ref()
+                            .map_or_else(|| "VK".to_string(), |v| v.device_kind.clone()),
+                        gpu_name: self
+                            .vk_stats
+                            .as_ref()
+                            .map_or_else(|| "Vulkan".to_string(), |v| v.device_name.clone()),
+                        vram_used_mib: self.host_mon.gpu_vram_used_mib.unwrap_or(0),
+                        vram_total_mib: self.vk_stats.as_ref().map_or(0, |v| v.vram_total_mib),
+                        gpu_util_pct: self.host_mon.gpu_util_pct,
+                        gpu_clock_mhz: self.host_mon.gpu_clock_mhz,
+                        gpu_temp_c: self.host_mon.gpu_temp_c,
+                        fps: self.measured_fps,
+                        frame_ms: if self.measured_fps > 0.1 {
+                            1000.0 / self.measured_fps
+                        } else {
+                            frame_ms
+                        },
+                        cpu_ms: self.last_cpu_ms,
+                        gpu_hw_ms: done.hw_gpu_ms as f32,
+                        vk_prep_ms: done.prep_ms as f32,
+                        cpu_util_pct: self.host_mon.cpu_util_pct,
+                        ram_rss_mib: self.host_mon.ram_rss_mib,
+                        internal_scale: self.upscale_cfg.internal_scale,
+                        internal_w: self.machine.gs.fb_width.max(1)
+                            * self.upscale_cfg.internal_scale,
+                        internal_h: self.machine.gs.fb_height.max(1)
+                            * self.upscale_cfg.internal_scale,
+                        output_w: out_w,
+                        output_h: out_h,
+                        fsr_enabled: self.upscale_cfg.fsr_enabled,
+                        triangles: done.tris,
+                        audio_status: if self.audio_out.muted {
+                            "SPU2 MUTED".to_string()
+                        } else if self.audio_out.frames_dropped > 0 {
+                            format!("SPU2 48kHz drop={}", self.audio_out.frames_dropped)
+                        } else {
+                            "SPU2 48kHz OK".to_string()
+                        },
+                        frametime_history_ms: self.host_mon.history(),
+                    };
+                    draw_hud_overlay(&mut bgra_buf, out_w, out_h, true, &hud_data);
+                }
+                if let Some(img_buf) = RgbaImage::from_raw(out_w, out_h, bgra_buf) {
+                    self.set_frame_image(Arc::new(RenderImage::new(SmallVec::from_buf([
+                        Frame::new(img_buf),
+                    ]))));
+                }
+            }
+        }
+    }
+
+    fn reap_mtvu_done(&mut self) {
+        if !self.mtvu_live {
+            return;
+        }
+        self.mtvu_done_scratch.clear();
+        if let Err(e) = self
+            .machine
+            .gs
+            .mtgs_pump_completions(&mut self.mtvu_done_scratch)
+        {
+            self.status_note = format!("MTVU error: {e}");
+            self.ensure_mtvu_detached();
+            return;
+        }
+        if !self.mtvu_done_scratch.is_empty() {
+            let items = std::mem::take(&mut self.mtvu_done_scratch);
+            self.consume_mtvu_completions(items);
+        }
+    }
+
     fn handle_command(&mut self, cmd: EmuCommand) {
+        let needs_sync = !matches!(
+            cmd,
+            EmuCommand::SetButton { .. }
+                | EmuCommand::SetLeftStick { .. }
+                | EmuCommand::SetRightStick { .. }
+                | EmuCommand::ToggleAudio
+                | EmuCommand::CyclePacing
+        );
+        if needs_sync {
+            self.ensure_mtvu_detached();
+        }
         match cmd {
             EmuCommand::SetRunning(run) => {
                 self.running = run;
@@ -1585,6 +1789,10 @@ impl EmuWorker {
     }
 
     fn reap_mtgs_done(&mut self, block_for_one: bool) {
+        if self.mtvu_live {
+            self.reap_mtvu_done();
+            return;
+        }
         let mut waited = false;
         loop {
             let msg = {
@@ -1795,12 +2003,15 @@ impl EmuWorker {
     }
 
     fn tick_frame(&mut self) {
+        self.ensure_mtvu_attached();
         let t_cpu = Instant::now();
         self.prev_gpr = self.machine.ee.gpr;
-        let prefer_sw_blit = self.machine.gs.presentable_fb_blits() > 0
-            && self.machine.gs.presentable_draw_calls().len() <= 2;
-        self.machine.gs.skip_main_fb_sw_raster =
-            self.use_vulkan_submit && self.mtgs_vk.is_some() && !prefer_sw_blit;
+        if !self.mtvu_live {
+            let prefer_sw_blit = self.machine.gs.presentable_fb_blits() > 0
+                && self.machine.gs.presentable_draw_calls().len() <= 2;
+            self.machine.gs.skip_main_fb_sw_raster =
+                self.use_vulkan_submit && self.mtgs_vk.is_some() && !prefer_sw_blit;
+        }
         self.machine.spu2.audio_stream_enabled = !self.audio_out.muted;
         match self.engine_mode {
             EngineMode::Interpreter => {
@@ -1854,8 +2065,13 @@ impl EmuWorker {
             }
         }
         self.last_cpu_ms = t_cpu.elapsed().as_secs_f32() * 1000.0;
-        // True 2-Core MTGS: dispatch completed frame asynchronously to Core 1 Vulkan worker!
-        self.submit_frame_mtgs(false);
+        if self.mtvu_live {
+            // 3-stage EE → MTVU → MTGS already dispatched the VBlank frame asynchronously!
+            self.reap_mtvu_done();
+        } else {
+            // 2-Core MTGS fallback (debugger/inspector mode): dispatch completed frame to Vulkan worker.
+            self.submit_frame_mtgs(false);
+        }
         if !self.audio_out.muted {
             self.machine
                 .spu2

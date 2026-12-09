@@ -1192,7 +1192,7 @@ impl Vu1NativeJit {
         upper: u32,
         needs_mac: bool,
     ) {
-        if !needs_mac && emit_vu_upper_native(em, pins, upper) {
+        if emit_vu_upper_native(em, pins, upper, needs_mac) {
             return;
         }
         // Synchronize pinned registers before calling into the interpreter.
@@ -1939,7 +1939,44 @@ impl VuRegisterMap {
     }
 }
 
-fn emit_vu_arithmetic(em: &mut X86Emitter, pins: &VuRegisterMap, upper: u32) -> bool {
+/// Updates `ctx.mac_flags` and `ctx.status_flags` natively from `res_xmm` (`[x, y, z, w]`)
+/// for lanes in `mask` (matching `VuUnit::update_mac_flags` bit-for-bit).
+fn emit_update_mac_flags(em: &mut X86Emitter, res_xmm: u8, mask: u8) {
+    // Reorder [x, y, z, w] -> [w, z, y, x] so movmskps bit 3=X, 2=Y, 1=Z, 0=W.
+    em.movaps_rr(2, res_xmm);
+    em.shufps_rri(2, 2, 0x1B);
+    em.movmskps_r32_xmm(Reg64::Rax, 2);
+    em.and_ri32(Reg64::Rax, mask as u32);
+    em.shl_ri32(Reg64::Rax, 4);
+    em.xorps_rr(3, 3);
+    em.cmpeqps_rr(3, 2);
+    em.movmskps_r32_xmm(Reg64::Rcx, 3);
+    em.and_ri32(Reg64::Rcx, mask as u32);
+    em.or_rr32(Reg64::Rax, Reg64::Rcx);
+    em.store32(Reg64::Rbx, OFF_MAC_FLAGS, Reg64::Rax);
+
+    // status_flags = (status_flags & 0x0FC0) | (z ? 0x41 : 0) | (s ? 0x82 : 0)
+    em.load32(Reg64::Rdx, Reg64::Rbx, OFF_STATUS_FLAGS);
+    em.and_ri32(Reg64::Rdx, 0x0FC0);
+    em.mov_rr64(Reg64::Rsi, Reg64::Rdx);
+    em.mov_ri32(Reg64::Rcx, 0x0041);
+    em.or_rr32(Reg64::Rsi, Reg64::Rcx);
+    em.test_ri32(Reg64::Rax, 0x000F);
+    em.cmovnz_rr64(Reg64::Rdx, Reg64::Rsi);
+    em.mov_rr64(Reg64::Rsi, Reg64::Rdx);
+    em.mov_ri32(Reg64::Rcx, 0x0082);
+    em.or_rr32(Reg64::Rsi, Reg64::Rcx);
+    em.test_ri32(Reg64::Rax, 0x00F0);
+    em.cmovnz_rr64(Reg64::Rdx, Reg64::Rsi);
+    em.store32(Reg64::Rbx, OFF_STATUS_FLAGS, Reg64::Rdx);
+}
+
+fn emit_vu_arithmetic(
+    em: &mut X86Emitter,
+    pins: &VuRegisterMap,
+    upper: u32,
+    needs_mac: bool,
+) -> bool {
     enum Operand {
         Lane,
         Scalar(i32),
@@ -1997,7 +2034,17 @@ fn emit_vu_arithmetic(em: &mut X86Emitter, pins: &VuRegisterMap, upper: u32) -> 
     };
     let fd = ((upper >> 6) & 31) as i32;
     let mask = ((upper >> 21) & 15) as u8;
-    if mask == 0 || (!to_acc && fd == 0) {
+    let writes_mac = !matches!(op, Binary(MIN) | Binary(MAX));
+    if mask == 0 {
+        if needs_mac && writes_mac {
+            em.store32_imm(Reg64::Rbx, OFF_MAC_FLAGS, 0);
+            em.load32(Reg64::Rdx, Reg64::Rbx, OFF_STATUS_FLAGS);
+            em.and_ri32(Reg64::Rdx, 0x0FC0);
+            em.store32(Reg64::Rbx, OFF_STATUS_FLAGS, Reg64::Rdx);
+        }
+        return true;
+    }
+    if !to_acc && fd == 0 && !(needs_mac && writes_mac) {
         return true;
     }
     let fs = ((upper >> 11) & 31) as i32;
@@ -2026,7 +2073,7 @@ fn emit_vu_arithmetic(em: &mut X86Emitter, pins: &VuRegisterMap, upper: u32) -> 
     let result = if avx {
         let dst = match (mask, to_acc) {
             (15, true) => 7,
-            (15, false) => pins.vf_to_xmm[fd as usize],
+            (15, false) if fd != 0 => pins.vf_to_xmm[fd as usize],
             _ => 0,
         };
         let mut arithmetic = |opcode, dst| {
@@ -2048,6 +2095,9 @@ fn emit_vu_arithmetic(em: &mut X86Emitter, pins: &VuRegisterMap, upper: u32) -> 
             }
         }
         if dst != 0 {
+            if needs_mac && writes_mac {
+                emit_update_mac_flags(em, dst, mask);
+            }
             return true;
         }
         0
@@ -2072,16 +2122,27 @@ fn emit_vu_arithmetic(em: &mut X86Emitter, pins: &VuRegisterMap, upper: u32) -> 
     };
     if to_acc {
         emit_store_acc_masked(em, result, mask);
-    } else {
+    } else if fd != 0 {
         pins.emit_store(em, fd, result, mask);
+    }
+    if needs_mac && writes_mac {
+        emit_update_mac_flags(em, result, mask);
     }
     true
 }
 
 /// Lowers VU Upper floating-point vector ops. Returns `false` if a slow helper is needed.
-fn emit_vu_upper_native(em: &mut X86Emitter, pins: &VuRegisterMap, upper: u32) -> bool {
-    if emit_vu_arithmetic(em, pins, upper) {
+fn emit_vu_upper_native(
+    em: &mut X86Emitter,
+    pins: &VuRegisterMap,
+    upper: u32,
+    needs_mac: bool,
+) -> bool {
+    if emit_vu_arithmetic(em, pins, upper, needs_mac) {
         return true;
+    }
+    if needs_mac {
+        return false;
     }
     let dest = ((upper >> 21) & 0xF) as u8;
     let ft = ((upper >> 16) & 0x1F) as i32;

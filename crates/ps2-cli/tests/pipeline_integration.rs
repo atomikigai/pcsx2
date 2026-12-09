@@ -1373,7 +1373,8 @@ fn memory_card_sio2_protocol_erase_write_read_xor_irq_and_persistence() {
     let send_pkt = |m: &mut Ps2Machine, pkt: &[u8]| -> Vec<u8> {
         let len = pkt.len();
         m.sio2.write32(0x68, 0x0C); // reset FIFOs
-        m.sio2.write32(0x00, (len as u32) << 8); // SEND3[0]: port 0, length = len
+        // Real PS2 MCMAN sets bit 1 (0x02 = SEND1/SEND2 memcard timing slot) on port 0.
+        m.sio2.write32(0x00, 0x02 | ((len as u32) << 8));
         m.sio2.write32(0x04, 0);
         for &b in pkt {
             m.sio2.write8(0x60, b);
@@ -1439,9 +1440,26 @@ fn memory_card_sio2_protocol_erase_write_read_xor_irq_and_persistence() {
     wdata.push(dxor);
     wdata.extend_from_slice(&[0x00, 0x00]);
     let r_wdata = send_pkt(&mut m, &wdata);
-    assert_eq!(r_wdata[r_wdata.len() - 2..], [0x2B, 0x55]);
+    assert_eq!(r_wdata[0..4], [0x00, 0x00, 0x00, 0x2B]);
+    assert_eq!(r_wdata[4 + payload.len()], dxor);
+    assert_eq!(r_wdata[5 + payload.len()], 0x55);
     assert_eq!(m.sio2.memcard0.writes, 1);
     assert!(m.sio2.memcard0.dirty);
+
+    // 3b. MagicGate Auth handshake (0xF3, 0xF0 Long+XOR / Long / Short, 0xF7)
+    let r_f3 = send_pkt(&mut m, &[0x81, 0xF3, 0x00, 0x00, 0x00]);
+    assert_eq!(r_f3, [0x00, 0x00, 0x00, 0x2B, 0x55]);
+    let auth_payload = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let auth_xor = auth_payload.iter().fold(0u8, |a, &b| a ^ b);
+    let mut f0_long = vec![0x81, 0xF0, 0x01];
+    f0_long.extend_from_slice(&auth_payload);
+    f0_long.extend_from_slice(&[0x00, 0x00, 0x00]);
+    let r_f0 = send_pkt(&mut m, &f0_long);
+    assert_eq!(r_f0[3], 0x2B);
+    assert_eq!(r_f0[12], auth_xor);
+    assert_eq!(r_f0[13], 0x55);
+    let r_f7 = send_pkt(&mut m, &[0x81, 0xF7, 0x00, 0x00, 0x00]);
+    assert_eq!(r_f7, [0x00, 0x00, 0x00, 0x2B, 0x55]);
 
     let r_end = send_pkt(&mut m, &[0x81, 0x81, 0x00, 0x00]);
     assert_eq!(r_end[2..4], [0x2B, 0x55]);
@@ -1495,6 +1513,17 @@ fn memory_card_sio2_protocol_erase_write_read_xor_irq_and_persistence() {
             .iter()
             .all(|&b| b == 0xFF)
     );
+
+    // 7. NVRAM persistence roundtrip
+    let tmp_nvm = std::env::temp_dir().join("ps2_test_nvram.nvm");
+    m.cdvd.nvram[0x310] = 0x42;
+    m.cdvd.nvram_dirty = true;
+    m.cdvd.save_nvram_file(&tmp_nvm).expect("save .nvm");
+    assert!(!m.cdvd.nvram_dirty);
+    let mut m2 = Ps2Machine::new();
+    m2.cdvd.load_nvram_file(&tmp_nvm).expect("reload .nvm");
+    let _ = std::fs::remove_file(&tmp_nvm);
+    assert_eq!(m2.cdvd.nvram[0x310], 0x42);
 }
 
 #[test]

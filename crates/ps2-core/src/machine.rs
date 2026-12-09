@@ -260,6 +260,53 @@ impl Ps2Machine {
         Ok(bytes)
     }
 
+    /// Enables deterministic 3-stage `EE → MTVU (VIF1+VU1) → MTGS (GsState+Vulkan)` pipelining
+    /// in headless mode (CLI benchmarks).
+    pub fn attach_mtvu_mtgs(&mut self, vk: ps2_gs::VulkanGsRenderer) -> Result<(), String> {
+        self.attach_mtvu_mtgs_mode(vk, ps2_gs::MtgsRenderMode::Headless)
+    }
+
+    /// Enables deterministic 3-stage `EE → MTVU (VIF1+VU1) → MTGS (GsState+Vulkan)` pipelining
+    /// with explicit `mode` (`Headless` or `LiveDisplay` for PS2 Studio).
+    pub fn attach_mtvu_mtgs_mode(
+        &mut self,
+        vk: ps2_gs::VulkanGsRenderer,
+        mode: ps2_gs::MtgsRenderMode,
+    ) -> Result<(), String> {
+        let mut shadow_vif1 = self.vif1.clone();
+        shadow_vif1.prepare_for_mtvu_shadow();
+        let worker_vif1 = std::mem::replace(&mut self.vif1, shadow_vif1);
+        let worker_vu1 = std::mem::replace(&mut self.vu1, VuUnit::new_vu1());
+        let ee_gs_shadow = self.gs.new_shadow_from();
+        let worker_gs = Box::new(std::mem::replace(&mut self.gs, ee_gs_shadow));
+        let producer = crate::mtvu::MtvuProducer::spawn_with_mode(
+            worker_vif1,
+            worker_vu1,
+            worker_gs,
+            vk,
+            mode,
+        )?;
+        self.gs.set_sink(Box::new(producer));
+        Ok(())
+    }
+
+    /// Flushes and shuts down `ps2-mtvu` and `ps2-mtgs-vk`, restoring authoritative
+    /// `vif1`, `vu1`, and `gs` back into `self` for bit-exact `PS2S` savestates and stats.
+    pub fn detach_mtvu_mtgs(
+        &mut self,
+    ) -> Result<(ps2_gs::VulkanGsRenderer, Vec<ps2_gs::MtgsFrameDone>), String> {
+        let sink = self.gs.detach_sink()?;
+        let producer = sink
+            .into_any()
+            .downcast::<crate::mtvu::MtvuProducer>()
+            .map_err(|_| "attached sink is not MtvuProducer".to_string())?;
+        let (worker_vif1, worker_vu1, worker_gs, vk, remaining) = producer.shutdown()?;
+        self.vif1 = worker_vif1;
+        self.vu1 = worker_vu1;
+        self.gs = *worker_gs;
+        Ok((vk, remaining))
+    }
+
     /// Captures a deterministic, RLE-compressed, checksummed binary snapshot of the full VM.
     pub fn save_state_bytes(&self) -> Vec<u8> {
         crate::savestate::encode_machine(self)

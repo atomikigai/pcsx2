@@ -42,6 +42,10 @@ enum VifTransfer {
         byte_len: usize,
         bytes_per_vec: usize,
     },
+    /// MTVU EE-side shadow skip: consumes `words_remaining` 32-bit payload words in O(1).
+    ShadowSkip {
+        words_remaining: usize,
+    },
 }
 
 /// VIF0 or VIF1 streaming command processor.
@@ -198,9 +202,253 @@ impl VifUnit {
         }
     }
 
+    /// Writes a 32-bit VIF0/VIF1 MMIO register, forwarding to MTVU when active on VIF1.
+    pub fn write32_with_gs(&mut self, offset: usize, val: u32, gs: Option<&mut GsState>) {
+        self.write32(offset, val);
+        if let Some(gs_ref) = gs
+            && gs_ref.is_mtvu_active()
+        {
+            gs_ref.mtvu_push_vif1_write32(offset, val);
+        }
+    }
+
+    /// Converts an in-progress `Unpack` transfer into `ShadowSkip` when attaching MTVU mid-stream.
+    pub(crate) fn prepare_for_mtvu_shadow(&mut self) {
+        if let VifTransfer::Unpack {
+            qwords_remaining,
+            byte_len,
+            bytes_per_vec,
+            ..
+        } = self.transfer
+        {
+            let rem_bytes = (qwords_remaining * bytes_per_vec).saturating_sub(byte_len);
+            let words_remaining = rem_bytes.div_ceil(4);
+            self.transfer = if words_remaining == 0 {
+                VifTransfer::Idle
+            } else {
+                VifTransfer::ShadowSkip { words_remaining }
+            };
+        }
+    }
+
+    /// O(1)-per-VIFcode EE shadow scanner for MTVU mode. Tracks `MSKPATH3`, `IRQ`, `MARK`,
+    /// `STCYCL`, `BASE`/`OFFSET`/`TOPS`/`TOP`, and `DIRECT` `SIGNAL`/`FINISH`/`LABEL` without
+    /// unpacking data or running VU1.
+    fn shadow_scan_word(&mut self, word: u32, gs: &mut GsState) {
+        match &mut self.transfer {
+            VifTransfer::Idle => {
+                let irq_bit = (word & 0x8000_0000) != 0;
+                let cmd = ((word >> 24) & 0x7F) as u8;
+                let num = ((word >> 16) & 0xFF) as usize;
+                let imm = (word & 0xFFFF) as u16;
+                self.last_code = word;
+                self.packets_processed += 1;
+                match cmd {
+                    0x00 | 0x10 | 0x11 => {}
+                    0x01 => self.cycle = imm as u32,
+                    0x02 => self.offset = imm & 0x3FF,
+                    0x03 => {
+                        self.base = imm & 0x3FF;
+                        self.tops = self.base;
+                    }
+                    0x04 => self.itop = imm & 0x3FF,
+                    0x05 => self.mode = (imm & 3) as u32,
+                    0x06 => {
+                        let mask = (imm & 0x8000) != 0;
+                        self.path3_masked = mask;
+                        if mask {
+                            self.mskpath3_mask_count += 1;
+                        } else {
+                            self.mskpath3_unmask_count += 1;
+                            self.path3_unmask_event = true;
+                        }
+                    }
+                    0x07 => {
+                        self.mark = imm as u32;
+                        self.stat |= 1 << 6;
+                    }
+                    0x13 => self.flusha_count += 1,
+                    0x14 | 0x15 | 0x17 => {
+                        self.mscal_launches += 1;
+                        self.top = self.tops;
+                        if self.offset != 0 {
+                            self.tops = if self.tops == self.base {
+                                self.base.wrapping_add(self.offset) & 0x3FF
+                            } else {
+                                self.base
+                            };
+                        }
+                    }
+                    0x20 => self.transfer = VifTransfer::StMask,
+                    0x30 => self.transfer = VifTransfer::StRow { idx: 0 },
+                    0x31 => self.transfer = VifTransfer::StCol { idx: 0 },
+                    0x4A => {
+                        let insns = if num == 0 { 256 } else { num };
+                        self.transfer = VifTransfer::ShadowSkip {
+                            words_remaining: insns * 2,
+                        };
+                    }
+                    0x50 | 0x51 => {
+                        let qwc = if imm == 0 { 65536 } else { imm as usize };
+                        self.transfer = VifTransfer::Direct {
+                            qwords_remaining: qwc,
+                            word_acc: [0; 4],
+                            word_idx: 0,
+                        };
+                    }
+                    0x60..=0x7F => {
+                        let format = cmd & 0xF;
+                        let count = if num == 0 { 256 } else { num };
+                        let bytes_per_vec = match format {
+                            0x0 => 4,
+                            0x1 => 2,
+                            0x2 => 1,
+                            0x4 => 8,
+                            0x5 => 4,
+                            0x6 => 2,
+                            0x8 => 12,
+                            0x9 => 6,
+                            0xA => 3,
+                            0xC => 16,
+                            0xD => 8,
+                            0xE => 4,
+                            0xF => 2,
+                            _ => 16,
+                        };
+                        let words_remaining = (count * bytes_per_vec).div_ceil(4);
+                        self.transfer = VifTransfer::ShadowSkip { words_remaining };
+                    }
+                    _ => {}
+                }
+                if irq_bit {
+                    if matches!(self.transfer, VifTransfer::Idle) {
+                        self.stat |= 1 << 11;
+                        self.irq_pending = true;
+                    } else {
+                        self.pending_irq_on_idle = true;
+                    }
+                }
+            }
+            VifTransfer::ShadowSkip { words_remaining }
+            | VifTransfer::Mpg {
+                words_remaining, ..
+            } => {
+                *words_remaining = words_remaining.saturating_sub(1);
+                if *words_remaining == 0 {
+                    self.finish_transfer();
+                }
+            }
+            VifTransfer::StMask => {
+                self.mask = word;
+                self.finish_transfer();
+            }
+            VifTransfer::StRow { idx } => {
+                self.row[*idx] = word;
+                *idx += 1;
+                if *idx >= 4 {
+                    self.finish_transfer();
+                }
+            }
+            VifTransfer::StCol { idx } => {
+                self.col[*idx] = word;
+                *idx += 1;
+                if *idx >= 4 {
+                    self.finish_transfer();
+                }
+            }
+            VifTransfer::Direct {
+                qwords_remaining,
+                word_acc,
+                word_idx,
+            } => {
+                word_acc[*word_idx] = word;
+                *word_idx += 1;
+                if *word_idx == 4 {
+                    let mut qw_bytes = [0u8; 16];
+                    qw_bytes[0..4].copy_from_slice(&word_acc[0].to_le_bytes());
+                    qw_bytes[4..8].copy_from_slice(&word_acc[1].to_le_bytes());
+                    qw_bytes[8..12].copy_from_slice(&word_acc[2].to_le_bytes());
+                    qw_bytes[12..16].copy_from_slice(&word_acc[3].to_le_bytes());
+                    gs.shadow_scan_direct_gif(&qw_bytes);
+                    *word_idx = 0;
+                    *qwords_remaining = qwords_remaining.saturating_sub(1);
+                    if *qwords_remaining == 0 {
+                        self.finish_transfer();
+                    }
+                }
+            }
+            VifTransfer::Unpack { .. } => {
+                self.prepare_for_mtvu_shadow();
+                self.shadow_scan_word(word, gs);
+            }
+        }
+    }
+
+    fn shadow_scan_bytes_slice(&mut self, data: &[u8], gs: &mut GsState) -> (usize, bool) {
+        let len = data.len() & !3;
+        let mut pos = 0usize;
+        while pos < len {
+            match &mut self.transfer {
+                VifTransfer::ShadowSkip { words_remaining }
+                | VifTransfer::Mpg {
+                    words_remaining, ..
+                } => {
+                    let avail_words = (len - pos) >> 2;
+                    let take = (*words_remaining).min(avail_words);
+                    pos += take << 2;
+                    *words_remaining -= take;
+                    if *words_remaining == 0 {
+                        self.finish_transfer();
+                    }
+                }
+                VifTransfer::Direct {
+                    qwords_remaining,
+                    word_idx,
+                    ..
+                } if *word_idx == 0 && pos + 16 <= len => {
+                    let count = (*qwords_remaining).min((len - pos) >> 4);
+                    gs.shadow_scan_direct_gif(&data[pos..pos + count * 16]);
+                    pos += count * 16;
+                    *qwords_remaining -= count;
+                    if *qwords_remaining == 0 {
+                        self.finish_transfer();
+                    }
+                }
+                _ => {
+                    let word = u32::from_le_bytes([
+                        data[pos],
+                        data[pos + 1],
+                        data[pos + 2],
+                        data[pos + 3],
+                    ]);
+                    pos += 4;
+                    self.shadow_scan_word(word, gs);
+                    if self.take_path3_unmask_event() {
+                        return (pos, true);
+                    }
+                }
+            }
+        }
+        (pos, false)
+    }
+
     /// Feeds one 128-bit qword (4 × 32-bit VIF words) from EE DMAC into the VIF unit.
     pub fn push_qword(&mut self, qw: u128, vu: &mut VuUnit, mut gs: Option<&mut GsState>) {
         let bytes = qw.to_le_bytes();
+        if let Some(gs_ref) = gs.as_deref_mut()
+            && gs_ref.is_mtvu_active()
+        {
+            let mut off = 0usize;
+            while off < 16 {
+                let (consumed, _) = self.shadow_scan_bytes_slice(&bytes[off..], gs_ref);
+                if consumed == 0 {
+                    break;
+                }
+                gs_ref.mtvu_push_vif1_slice(&bytes[off..off + consumed]);
+                off += consumed;
+            }
+            return;
+        }
         for chunk in bytes.as_chunks::<4>().0 {
             let word = u32::from_le_bytes(*chunk);
             self.push_word(word, vu, gs.as_deref_mut());
@@ -218,6 +466,15 @@ impl VifUnit {
         vu: &mut VuUnit,
         mut gs: Option<&mut GsState>,
     ) -> (usize, bool) {
+        if let Some(gs_ref) = gs.as_deref_mut()
+            && gs_ref.is_mtvu_active()
+        {
+            let (consumed, hit_unmask) = self.shadow_scan_bytes_slice(data, gs_ref);
+            if consumed > 0 {
+                gs_ref.mtvu_push_vif1_slice(&data[..consumed]);
+            }
+            return (consumed, hit_unmask);
+        }
         let len = data.len() & !3;
         let mut pos = 0usize;
         let dmem_qwords = vu.data_mem().len() >> 4;
@@ -310,14 +567,18 @@ impl VifUnit {
                                 while rem > 0 {
                                     let run = rem.min(dmem_qwords - (dq as usize));
                                     let dst_b = (dq as usize) << 4;
-                                    for (d, s) in dmem[dst_b..dst_b + (run << 4)]
-                                        .as_chunks_mut::<16>()
-                                        .0
-                                        .iter_mut()
-                                        .zip(data[pos..pos + run * 12].as_chunks::<12>().0.iter())
-                                    {
-                                        d[0..12].copy_from_slice(s);
-                                        d[12..16].fill(0);
+                                    let dst_slice = &mut dmem[dst_b..dst_b + (run << 4)];
+                                    let src_slice = &data[pos..pos + run * 12];
+                                    if !crate::vif_asm::unpack_v3_32(dst_slice, src_slice, run) {
+                                        for (d, s) in dst_slice
+                                            .as_chunks_mut::<16>()
+                                            .0
+                                            .iter_mut()
+                                            .zip(src_slice.as_chunks::<12>().0.iter())
+                                        {
+                                            d[0..12].copy_from_slice(s);
+                                            d[12..16].fill(0);
+                                        }
                                     }
                                     pos += run * 12;
                                     dq = dq.wrapping_add(run as u16) & dmem_qmask;
@@ -404,37 +665,45 @@ impl VifUnit {
                                     let dst_b = (dq as usize) << 4;
                                     let dst_slice = &mut dmem[dst_b..dst_b + (run << 4)];
                                     let src_slice = &data[pos..pos + (run << 3)];
-                                    if is_usn {
-                                        for (d, s) in dst_slice
-                                            .as_chunks_mut::<16>()
-                                            .0
-                                            .iter_mut()
-                                            .zip(src_slice.as_chunks::<8>().0.iter())
-                                        {
-                                            let w0 = u16::from_le_bytes([s[0], s[1]]) as u32;
-                                            let w1 = u16::from_le_bytes([s[2], s[3]]) as u32;
-                                            let w2 = u16::from_le_bytes([s[4], s[5]]) as u32;
-                                            let w3 = u16::from_le_bytes([s[6], s[7]]) as u32;
-                                            d[0..4].copy_from_slice(&w0.to_le_bytes());
-                                            d[4..8].copy_from_slice(&w1.to_le_bytes());
-                                            d[8..12].copy_from_slice(&w2.to_le_bytes());
-                                            d[12..16].copy_from_slice(&w3.to_le_bytes());
-                                        }
-                                    } else {
-                                        for (d, s) in dst_slice
-                                            .as_chunks_mut::<16>()
-                                            .0
-                                            .iter_mut()
-                                            .zip(src_slice.as_chunks::<8>().0.iter())
-                                        {
-                                            let w0 = i16::from_le_bytes([s[0], s[1]]) as i32 as u32;
-                                            let w1 = i16::from_le_bytes([s[2], s[3]]) as i32 as u32;
-                                            let w2 = i16::from_le_bytes([s[4], s[5]]) as i32 as u32;
-                                            let w3 = i16::from_le_bytes([s[6], s[7]]) as i32 as u32;
-                                            d[0..4].copy_from_slice(&w0.to_le_bytes());
-                                            d[4..8].copy_from_slice(&w1.to_le_bytes());
-                                            d[8..12].copy_from_slice(&w2.to_le_bytes());
-                                            d[12..16].copy_from_slice(&w3.to_le_bytes());
+                                    if !crate::vif_asm::unpack_v4_16(
+                                        dst_slice, src_slice, run, is_usn,
+                                    ) {
+                                        if is_usn {
+                                            for (d, s) in dst_slice
+                                                .as_chunks_mut::<16>()
+                                                .0
+                                                .iter_mut()
+                                                .zip(src_slice.as_chunks::<8>().0.iter())
+                                            {
+                                                let w0 = u16::from_le_bytes([s[0], s[1]]) as u32;
+                                                let w1 = u16::from_le_bytes([s[2], s[3]]) as u32;
+                                                let w2 = u16::from_le_bytes([s[4], s[5]]) as u32;
+                                                let w3 = u16::from_le_bytes([s[6], s[7]]) as u32;
+                                                d[0..4].copy_from_slice(&w0.to_le_bytes());
+                                                d[4..8].copy_from_slice(&w1.to_le_bytes());
+                                                d[8..12].copy_from_slice(&w2.to_le_bytes());
+                                                d[12..16].copy_from_slice(&w3.to_le_bytes());
+                                            }
+                                        } else {
+                                            for (d, s) in dst_slice
+                                                .as_chunks_mut::<16>()
+                                                .0
+                                                .iter_mut()
+                                                .zip(src_slice.as_chunks::<8>().0.iter())
+                                            {
+                                                let w0 =
+                                                    i16::from_le_bytes([s[0], s[1]]) as i32 as u32;
+                                                let w1 =
+                                                    i16::from_le_bytes([s[2], s[3]]) as i32 as u32;
+                                                let w2 =
+                                                    i16::from_le_bytes([s[4], s[5]]) as i32 as u32;
+                                                let w3 =
+                                                    i16::from_le_bytes([s[6], s[7]]) as i32 as u32;
+                                                d[0..4].copy_from_slice(&w0.to_le_bytes());
+                                                d[4..8].copy_from_slice(&w1.to_le_bytes());
+                                                d[8..12].copy_from_slice(&w2.to_le_bytes());
+                                                d[12..16].copy_from_slice(&w3.to_le_bytes());
+                                            }
                                         }
                                     }
                                     pos += run << 3;
@@ -495,37 +764,45 @@ impl VifUnit {
                                     let dst_b = (dq as usize) << 4;
                                     let dst_slice = &mut dmem[dst_b..dst_b + (run << 4)];
                                     let src_slice = &data[pos..pos + (run << 2)];
-                                    if is_usn {
-                                        for (d, s) in dst_slice
-                                            .as_chunks_mut::<16>()
-                                            .0
-                                            .iter_mut()
-                                            .zip(src_slice.as_chunks::<4>().0.iter())
-                                        {
-                                            d[0..4].copy_from_slice(&(s[0] as u32).to_le_bytes());
-                                            d[4..8].copy_from_slice(&(s[1] as u32).to_le_bytes());
-                                            d[8..12].copy_from_slice(&(s[2] as u32).to_le_bytes());
-                                            d[12..16].copy_from_slice(&(s[3] as u32).to_le_bytes());
-                                        }
-                                    } else {
-                                        for (d, s) in dst_slice
-                                            .as_chunks_mut::<16>()
-                                            .0
-                                            .iter_mut()
-                                            .zip(src_slice.as_chunks::<4>().0.iter())
-                                        {
-                                            d[0..4].copy_from_slice(
-                                                &((s[0] as i8) as i32 as u32).to_le_bytes(),
-                                            );
-                                            d[4..8].copy_from_slice(
-                                                &((s[1] as i8) as i32 as u32).to_le_bytes(),
-                                            );
-                                            d[8..12].copy_from_slice(
-                                                &((s[2] as i8) as i32 as u32).to_le_bytes(),
-                                            );
-                                            d[12..16].copy_from_slice(
-                                                &((s[3] as i8) as i32 as u32).to_le_bytes(),
-                                            );
+                                    if !crate::vif_asm::unpack_v4_8(
+                                        dst_slice, src_slice, run, is_usn,
+                                    ) {
+                                        if is_usn {
+                                            for (d, s) in dst_slice
+                                                .as_chunks_mut::<16>()
+                                                .0
+                                                .iter_mut()
+                                                .zip(src_slice.as_chunks::<4>().0.iter())
+                                            {
+                                                d[0..4]
+                                                    .copy_from_slice(&(s[0] as u32).to_le_bytes());
+                                                d[4..8]
+                                                    .copy_from_slice(&(s[1] as u32).to_le_bytes());
+                                                d[8..12]
+                                                    .copy_from_slice(&(s[2] as u32).to_le_bytes());
+                                                d[12..16]
+                                                    .copy_from_slice(&(s[3] as u32).to_le_bytes());
+                                            }
+                                        } else {
+                                            for (d, s) in dst_slice
+                                                .as_chunks_mut::<16>()
+                                                .0
+                                                .iter_mut()
+                                                .zip(src_slice.as_chunks::<4>().0.iter())
+                                            {
+                                                d[0..4].copy_from_slice(
+                                                    &((s[0] as i8) as i32 as u32).to_le_bytes(),
+                                                );
+                                                d[4..8].copy_from_slice(
+                                                    &((s[1] as i8) as i32 as u32).to_le_bytes(),
+                                                );
+                                                d[8..12].copy_from_slice(
+                                                    &((s[2] as i8) as i32 as u32).to_le_bytes(),
+                                                );
+                                                d[12..16].copy_from_slice(
+                                                    &((s[3] as i8) as i32 as u32).to_le_bytes(),
+                                                );
+                                            }
                                         }
                                     }
                                     pos += run << 2;
@@ -592,50 +869,54 @@ impl VifUnit {
                                         let dst_b = (dq as usize) << 4;
                                         let dst_slice = &mut dmem[dst_b..dst_b + (run << 4)];
                                         let src_slice = &data[pos..pos + run * 6];
-                                        if is_usn {
-                                            for (d, s) in dst_slice
-                                                .as_chunks_mut::<16>()
-                                                .0
-                                                .iter_mut()
-                                                .zip(src_slice.as_chunks::<6>().0.iter())
-                                            {
-                                                d[0..4].copy_from_slice(
-                                                    &(u16::from_le_bytes([s[0], s[1]]) as u32)
-                                                        .to_le_bytes(),
-                                                );
-                                                d[4..8].copy_from_slice(
-                                                    &(u16::from_le_bytes([s[2], s[3]]) as u32)
-                                                        .to_le_bytes(),
-                                                );
-                                                d[8..12].copy_from_slice(
-                                                    &(u16::from_le_bytes([s[4], s[5]]) as u32)
-                                                        .to_le_bytes(),
-                                                );
-                                                d[12..16].fill(0);
-                                            }
-                                        } else {
-                                            for (d, s) in dst_slice
-                                                .as_chunks_mut::<16>()
-                                                .0
-                                                .iter_mut()
-                                                .zip(src_slice.as_chunks::<6>().0.iter())
-                                            {
-                                                d[0..4].copy_from_slice(
-                                                    &(i16::from_le_bytes([s[0], s[1]]) as i32
-                                                        as u32)
-                                                        .to_le_bytes(),
-                                                );
-                                                d[4..8].copy_from_slice(
-                                                    &(i16::from_le_bytes([s[2], s[3]]) as i32
-                                                        as u32)
-                                                        .to_le_bytes(),
-                                                );
-                                                d[8..12].copy_from_slice(
-                                                    &(i16::from_le_bytes([s[4], s[5]]) as i32
-                                                        as u32)
-                                                        .to_le_bytes(),
-                                                );
-                                                d[12..16].fill(0);
+                                        if !crate::vif_asm::unpack_v3_16(
+                                            dst_slice, src_slice, run, is_usn,
+                                        ) {
+                                            if is_usn {
+                                                for (d, s) in dst_slice
+                                                    .as_chunks_mut::<16>()
+                                                    .0
+                                                    .iter_mut()
+                                                    .zip(src_slice.as_chunks::<6>().0.iter())
+                                                {
+                                                    d[0..4].copy_from_slice(
+                                                        &(u16::from_le_bytes([s[0], s[1]]) as u32)
+                                                            .to_le_bytes(),
+                                                    );
+                                                    d[4..8].copy_from_slice(
+                                                        &(u16::from_le_bytes([s[2], s[3]]) as u32)
+                                                            .to_le_bytes(),
+                                                    );
+                                                    d[8..12].copy_from_slice(
+                                                        &(u16::from_le_bytes([s[4], s[5]]) as u32)
+                                                            .to_le_bytes(),
+                                                    );
+                                                    d[12..16].fill(0);
+                                                }
+                                            } else {
+                                                for (d, s) in dst_slice
+                                                    .as_chunks_mut::<16>()
+                                                    .0
+                                                    .iter_mut()
+                                                    .zip(src_slice.as_chunks::<6>().0.iter())
+                                                {
+                                                    d[0..4].copy_from_slice(
+                                                        &(i16::from_le_bytes([s[0], s[1]]) as i32
+                                                            as u32)
+                                                            .to_le_bytes(),
+                                                    );
+                                                    d[4..8].copy_from_slice(
+                                                        &(i16::from_le_bytes([s[2], s[3]]) as i32
+                                                            as u32)
+                                                            .to_le_bytes(),
+                                                    );
+                                                    d[8..12].copy_from_slice(
+                                                        &(i16::from_le_bytes([s[4], s[5]]) as i32
+                                                            as u32)
+                                                            .to_le_bytes(),
+                                                    );
+                                                    d[12..16].fill(0);
+                                                }
                                             }
                                         }
                                         pos += run * 6;
@@ -867,7 +1148,14 @@ impl VifUnit {
     }
 
     /// Feeds one 32-bit word into the VIF command/data state machine.
-    pub fn push_word(&mut self, word: u32, vu: &mut VuUnit, gs: Option<&mut GsState>) {
+    pub fn push_word(&mut self, word: u32, vu: &mut VuUnit, mut gs: Option<&mut GsState>) {
+        if let Some(gs_ref) = gs.as_deref_mut()
+            && gs_ref.is_mtvu_active()
+        {
+            self.shadow_scan_word(word, gs_ref);
+            gs_ref.mtvu_push_vif1_word(word);
+            return;
+        }
         match &mut self.transfer {
             VifTransfer::Idle => self.decode_vifcode(word, vu, gs),
             VifTransfer::Mpg {
@@ -922,6 +1210,12 @@ impl VifUnit {
                 }
             }
             VifTransfer::Unpack { .. } => self.feed_unpack_word(word, vu),
+            VifTransfer::ShadowSkip { words_remaining } => {
+                *words_remaining = words_remaining.saturating_sub(1);
+                if *words_remaining == 0 {
+                    self.finish_transfer();
+                }
+            }
         }
     }
 
