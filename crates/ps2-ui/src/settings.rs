@@ -1,4 +1,4 @@
-//! Global frontend settings persisted as a tiny `key=value` file.
+//! Global and per-game frontend settings persisted as a tiny `key=value` file.
 //!
 //! Location: `$XDG_CONFIG_HOME/ps2-studio/settings.ini` (falls back to
 //! `~/.config`). Unknown keys are ignored so older builds can read newer files.
@@ -50,31 +50,32 @@ impl GpuChoice {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Settings {
     pub bios: Option<PathBuf>,
     pub game_dirs: Vec<PathBuf>,
+    pub defaults: GameSettings,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GameSettings {
     pub gpu: GpuChoice,
     /// Internal resolution multiplier, 1..=4.
     pub scale: u32,
     pub smooth_3d_textures: bool,
     pub pacing: PacingMode,
     pub audio: bool,
-    pub fullscreen: bool,
     pub fast_boot: bool,
 }
 
-impl Default for Settings {
+impl Default for GameSettings {
     fn default() -> Self {
         Self {
-            bios: None,
-            game_dirs: Vec::new(),
             gpu: GpuChoice::Auto,
             scale: 3,
             smooth_3d_textures: true,
             pacing: PacingMode::HardwareNative,
             audio: true,
-            fullscreen: true,
             fast_boot: true,
         }
     }
@@ -131,6 +132,12 @@ impl Settings {
         let Some(text) = settings_path().and_then(|p| std::fs::read_to_string(p).ok()) else {
             return s;
         };
+        s.parse(&text, true);
+        s
+    }
+
+    fn parse(&mut self, text: &str, global: bool) {
+        let s = &mut self.defaults;
         for line in text.lines() {
             let line = line.trim();
             if line.starts_with('#') {
@@ -141,8 +148,8 @@ impl Settings {
             };
             let v = v.trim();
             match k.trim() {
-                "bios" if !v.is_empty() => s.bios = Some(PathBuf::from(v)),
-                "game_dir" if !v.is_empty() => s.game_dirs.push(PathBuf::from(v)),
+                "bios" if global && !v.is_empty() => self.bios = Some(PathBuf::from(v)),
+                "game_dir" if global && !v.is_empty() => self.game_dirs.push(PathBuf::from(v)),
                 "gpu" => {
                     s.gpu = match v {
                         "igpu" => GpuChoice::Integrated,
@@ -166,20 +173,15 @@ impl Settings {
                     s.smooth_3d_textures = parse_bool(v).unwrap_or(s.smooth_3d_textures);
                 }
                 "audio" => s.audio = parse_bool(v).unwrap_or(s.audio),
-                "fullscreen" => s.fullscreen = parse_bool(v).unwrap_or(s.fullscreen),
                 "fast_boot" => s.fast_boot = parse_bool(v).unwrap_or(s.fast_boot),
                 _ => {}
             }
         }
-        s
     }
 
     pub fn save(&self) -> std::io::Result<()> {
         let path = settings_path()
             .ok_or_else(|| std::io::Error::other("no HOME/XDG_CONFIG_HOME for settings"))?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
         let mut out = String::from("# PS2 Studio settings\n");
         if let Some(b) = &self.bios {
             out += &format!("bios={}\n", b.display());
@@ -187,12 +189,81 @@ impl Settings {
         for d in &self.game_dirs {
             out += &format!("game_dir={}\n", d.display());
         }
+        self.defaults.write(path, out)
+    }
+}
+
+#[derive(Clone)]
+pub struct GameProfile {
+    pub title: String,
+    pub enabled: bool,
+    pub values: GameSettings,
+    path: PathBuf,
+}
+
+impl GameProfile {
+    pub fn load(game: &crate::library::GameEntry, defaults: GameSettings) -> std::io::Result<Self> {
+        let dir =
+            config_dir().ok_or_else(|| std::io::Error::other("Sin directorio de configuración"))?;
+        let key = match &game.serial {
+            Some(serial)
+                if serial
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-') =>
+            {
+                serial.clone()
+            }
+            _ => {
+                // Stable FNV-1a for homebrew images without a disc serial.
+                let hash = game
+                    .path
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .iter()
+                    .fold(0xcbf29ce484222325_u64, |h, b| {
+                        (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+                    });
+                format!("iso-{hash:016x}")
+            }
+        };
+        let path = dir.join("games").join(format!("{key}.ini"));
+        let mut settings = Settings {
+            defaults,
+            ..Settings::default()
+        };
+        let mut enabled = false;
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                enabled = text.lines().any(|line| line.trim() == "enabled=true");
+                settings.parse(&text, false);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Ok(Self {
+            title: game.title.clone(),
+            values: settings.defaults,
+            enabled,
+            path,
+        })
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        self.values
+            .write(self.path.clone(), format!("enabled={}\n", self.enabled))
+    }
+}
+
+impl GameSettings {
+    fn write(&self, path: PathBuf, mut out: String) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         out += &format!("gpu={}\n", self.gpu.key());
         out += &format!("scale={}\n", self.scale);
         out += &format!("smooth_3d_textures={}\n", self.smooth_3d_textures);
         out += &format!("pacing={}\n", pacing_key(self.pacing));
         out += &format!("audio={}\n", self.audio);
-        out += &format!("fullscreen={}\n", self.fullscreen);
         out += &format!("fast_boot={}\n", self.fast_boot);
         // Write-then-rename so a crash never leaves a half-written file.
         let tmp = path.with_extension("ini.tmp");

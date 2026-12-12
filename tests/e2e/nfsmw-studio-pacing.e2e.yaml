@@ -23,7 +23,6 @@ launch:
     - "${env:PS2_NFSMW_ISO}"
     - --load-state
     - "${env:PS2_NFSMW_RACE_STATE}"
-    - --console
     - --gpu
     - igpu
     - --output-res
@@ -72,20 +71,38 @@ steps:
           print("Race visible in Studio")
         - "${work}/race.png"
       expect_contains: "Race visible in Studio"
-  # The GPUI toolbar shows the filter state visually. Click relative to the window frame.
-  - click @790,53
+  # The debugger and its texture controls only appear after an explicit click.
+  - click @1214,22
+  - hover @25,105
+  - wait 500
+  - screenshot debugger
+  - expect_visual:
+      before: race
+      after: debugger
+      region: [490, 128, 650, 30]
+      expect: changed
+  - click @980,63
   - hover @25,105
   - screenshot smooth-textures
   - expect_visual:
-      before: race
+      before: debugger
       after: smooth-textures
-      region: [1058, 166, 40, 14]
+      region: [1255, 175, 44, 16]
       expect: changed
-  - click @790,53
+  - click @980,63
   - hover @25,105
   - screenshot ps2-textures
   - expect_visual:
-      before: race
+      before: debugger
       after: ps2-textures
-      region: [1058, 166, 40, 14]
+      region: [1255, 175, 44, 16]
+      expect: unchanged
+  - click @1214,22
+  - hover @25,105
+  - wait 500
+  - screenshot playing
+  - expect_visual:
+      before: race
+      after: playing
+      region: [490, 128, 650, 30]
       expect: unchanged

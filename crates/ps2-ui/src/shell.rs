@@ -1,18 +1,20 @@
-//! Root view: game library (PCSX2-style catalogue), global settings and the
+//! Root view: game library (PCSX2-style catalogue), global and game settings and the
 //! running game. The Studio view is created when a game starts and dropped when
 //! the player goes back, so no emulator runs while browsing.
 
 use std::path::PathBuf;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme, Icon, Sizable, StyledExt as _, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme, Disableable, Icon, Sizable, StyledExt as _, h_flex, v_flex,
+};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use gpui_kit_assets::IconName as LucideIcon;
 use ps2_gs::UpscaleConfig;
 
 use crate::emu_thread::{EmuLaunchConfig, PacingMode};
 use crate::library::{self, GameEntry};
-use crate::settings::Settings;
+use crate::settings::{GameProfile, Settings};
 use crate::{ExitToLibrary, Ps2Studio, StudioLaunch};
 
 #[cfg(target_os = "linux")]
@@ -31,6 +33,7 @@ enum Page {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Row {
+    Profile,
     Bios,
     AddFolder,
     Gpu,
@@ -38,7 +41,6 @@ enum Row {
     Smooth,
     Pacing,
     Audio,
-    Fullscreen,
     FastBoot,
     Folder(usize),
 }
@@ -46,6 +48,7 @@ enum Row {
 pub struct Shell {
     focus_handle: FocusHandle,
     settings: Settings,
+    profile: Option<GameProfile>,
     games: Vec<GameEntry>,
     selected: usize,
     columns: usize,
@@ -56,7 +59,6 @@ pub struct Shell {
     grid_scroll: ScrollHandle,
     game: Option<Entity<Ps2Studio>>,
     game_sub: Option<Subscription>,
-    entered_fullscreen: bool,
 }
 
 impl Shell {
@@ -65,6 +67,7 @@ impl Shell {
         let mut shell = Self {
             focus_handle,
             settings: Settings::load(),
+            profile: None,
             games: Vec::new(),
             selected: 0,
             columns: 1,
@@ -75,7 +78,6 @@ impl Shell {
             grid_scroll: ScrollHandle::new(),
             game: None,
             game_sub: None,
-            entered_fullscreen: false,
         };
 
         #[cfg(target_os = "linux")]
@@ -165,6 +167,28 @@ impl Shell {
             .map(|e| format!("No se pudieron guardar los ajustes: {e}"));
     }
 
+    fn open_settings(&mut self, per_game: bool, cx: &mut Context<Self>) {
+        self.profile = if per_game {
+            let Some(game) = self.games.get(self.selected) else {
+                return;
+            };
+            match GameProfile::load(game, self.settings.defaults) {
+                Ok(profile) => Some(profile),
+                Err(e) => {
+                    self.status = Some(format!("No se pudo leer el perfil: {e}"));
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        self.page = Page::Settings;
+        self.status = None;
+        self.settings_row = 0;
+        cx.notify();
+    }
+
     // ---- running a game -----------------------------------------------------
 
     fn launch_selected(&mut self, studio_mode: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -172,13 +196,30 @@ impl Shell {
             return;
         };
         let Some(bios) = self.settings.bios.clone() else {
+            self.profile = None;
             self.status = Some("Elige primero la BIOS de PS2 en Ajustes.".into());
             self.page = Page::Settings;
             self.settings_row = 0;
             cx.notify();
             return;
         };
-        let s = &self.settings;
+        let profile = match GameProfile::load(game, self.settings.defaults) {
+            Ok(profile) => profile,
+            Err(e) => {
+                self.status = Some(format!("No se pudo leer el perfil: {e}"));
+                cx.notify();
+                return;
+            }
+        };
+        let s = if profile.enabled {
+            profile.values
+        } else {
+            self.settings.defaults
+        };
+        eprintln!(
+            "[library] custom={} scale={} audio={}",
+            profile.enabled, s.scale, s.audio
+        );
         let launch = StudioLaunch {
             emu: EmuLaunchConfig {
                 #[cfg(target_os = "linux")]
@@ -199,7 +240,7 @@ impl Shell {
                 },
                 pacing_mode: s.pacing,
             },
-            fullscreen: s.fullscreen && !studio_mode,
+            fullscreen: window.is_fullscreen(),
             audio: s.audio,
             from_library: true,
         };
@@ -213,7 +254,6 @@ impl Shell {
     }
 
     fn start_game(&mut self, launch: StudioLaunch, window: &mut Window, cx: &mut Context<Self>) {
-        let want_fullscreen = launch.fullscreen && launch.from_library;
         let game = cx.new(|cx| Ps2Studio::new(launch, window, cx));
         self.game_sub = Some(cx.subscribe_in(
             &game,
@@ -221,10 +261,6 @@ impl Shell {
             |shell, _, _: &ExitToLibrary, window, cx| shell.exit_game(window, cx),
         ));
         self.game = Some(game);
-        if want_fullscreen && !window.is_fullscreen() {
-            window.toggle_fullscreen();
-            self.entered_fullscreen = true;
-        }
         cx.notify();
     }
 
@@ -234,10 +270,6 @@ impl Shell {
         // Dropping the view drops the EmuHandle, which stops and joins the emulator.
         let stopped = self.game.take().is_some();
         self.game_sub = None;
-        if self.entered_fullscreen {
-            window.toggle_fullscreen();
-            self.entered_fullscreen = false;
-        }
         window.focus(&self.focus_handle, cx);
         if stopped {
             eprintln!("[library] back to library");
@@ -265,13 +297,14 @@ impl Shell {
             (Page::Games, NavEvent::Left) => self.move_selection(-1),
             (Page::Games, NavEvent::Right) => self.move_selection(1),
             (Page::Games, NavEvent::Accept) => return self.launch_selected(false, window, cx),
-            (Page::Games, NavEvent::Settings) => self.page = Page::Settings,
+            (Page::Games, NavEvent::Settings) => self.open_settings(false, cx),
             (Page::Games, NavEvent::Back) => {}
             (Page::Settings, NavEvent::Up) => self.move_row(-1),
             (Page::Settings, NavEvent::Down) => self.move_row(1),
             (Page::Settings, NavEvent::Accept) => self.activate_row(self.settings_row, cx),
             (Page::Settings, NavEvent::Back | NavEvent::Settings) => self.page = Page::Games,
-            (Page::Settings, NavEvent::Left | NavEvent::Right) => {}
+            (Page::Settings, NavEvent::Left) => self.open_settings(false, cx),
+            (Page::Settings, NavEvent::Right) => self.open_settings(true, cx),
         }
         cx.notify();
     }
@@ -294,18 +327,22 @@ impl Shell {
     }
 
     fn rows(&self) -> Vec<Row> {
-        let mut rows = vec![
-            Row::Bios,
-            Row::AddFolder,
+        let mut rows = match &self.profile {
+            Some(profile) if !profile.enabled => return vec![Row::Profile],
+            Some(_) => vec![Row::Profile],
+            None => vec![Row::Bios, Row::AddFolder],
+        };
+        rows.extend([
             Row::Gpu,
             Row::Scale,
             Row::Smooth,
             Row::Pacing,
             Row::Audio,
-            Row::Fullscreen,
             Row::FastBoot,
-        ];
-        rows.extend((0..self.settings.game_dirs.len()).map(Row::Folder));
+        ]);
+        if self.profile.is_none() {
+            rows.extend((0..self.settings.game_dirs.len()).map(Row::Folder));
+        }
         rows
     }
 
@@ -319,8 +356,16 @@ impl Shell {
             return;
         };
         self.settings_row = idx;
-        let s = &mut self.settings;
+        let mut profile = self.profile.clone();
+        let s = profile
+            .as_mut()
+            .map_or(&mut self.settings.defaults, |p| &mut p.values);
         match row {
+            Row::Profile => {
+                if let Some(p) = &mut profile {
+                    p.enabled = !p.enabled;
+                }
+            }
             Row::Bios => return self.pick_path(false, cx),
             Row::AddFolder => return self.pick_path(true, cx),
             Row::Gpu => s.gpu = s.gpu.next(),
@@ -328,11 +373,10 @@ impl Shell {
             Row::Smooth => s.smooth_3d_textures = !s.smooth_3d_textures,
             Row::Pacing => s.pacing = s.pacing.next(),
             Row::Audio => s.audio = !s.audio,
-            Row::Fullscreen => s.fullscreen = !s.fullscreen,
             Row::FastBoot => s.fast_boot = !s.fast_boot,
             Row::Folder(i) => {
-                if i < s.game_dirs.len() {
-                    s.game_dirs.remove(i);
+                if i < self.settings.game_dirs.len() {
+                    self.settings.game_dirs.remove(i);
                 }
                 self.save_settings();
                 self.move_row(0);
@@ -341,7 +385,17 @@ impl Shell {
                 return;
             }
         }
-        self.save_settings();
+        if let Some(profile) = profile {
+            match profile.save() {
+                Ok(()) => {
+                    self.profile = Some(profile);
+                    self.status = None;
+                }
+                Err(e) => self.status = Some(format!("No se pudo guardar el perfil: {e}")),
+            }
+        } else {
+            self.save_settings();
+        }
         cx.notify();
     }
 
@@ -382,6 +436,8 @@ impl Shell {
 
     fn on_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         match (self.page, key) {
+            (Page::Games, "p") | (Page::Settings, "right") => self.open_settings(true, cx),
+            (Page::Games, "g") | (Page::Settings, "left") => self.open_settings(false, cx),
             (Page::Games, "up") => self.move_selection(-(self.columns as isize)),
             (Page::Games, "down") => self.move_selection(self.columns as isize),
             (Page::Games, "left") => self.move_selection(-1),
@@ -454,6 +510,8 @@ impl Shell {
                     .px_1()
                     .text_sm()
                     .font_semibold()
+                    .h(px(40.))
+                    .line_height(px(20.))
                     .line_clamp(2)
                     .child(game.title.clone()),
             )
@@ -529,10 +587,20 @@ impl Shell {
     }
 
     fn setting_value(&self, row: Row) -> String {
-        let s = &self.settings;
+        let s = self
+            .profile
+            .as_ref()
+            .map_or(&self.settings.defaults, |p| &p.values);
         let on_off = |b: bool| if b { "Sí" } else { "No" }.to_string();
         match row {
-            Row::Bios => s
+            Row::Profile => if self.profile.as_ref().is_some_and(|p| p.enabled) {
+                "Personalizada"
+            } else {
+                "Global"
+            }
+            .into(),
+            Row::Bios => self
+                .settings
                 .bios
                 .as_ref()
                 .and_then(|p| p.file_name())
@@ -548,7 +616,6 @@ impl Shell {
                 PacingMode::Uncapped => "Sin límite (turbo)".into(),
             },
             Row::Audio => on_off(s.audio),
-            Row::Fullscreen => on_off(s.fullscreen),
             Row::FastBoot => on_off(s.fast_boot),
             Row::Folder(_) => "Quitar".into(),
         }
@@ -556,6 +623,7 @@ impl Shell {
 
     fn setting_label(&self, row: Row) -> String {
         match row {
+            Row::Profile => "Configuración".into(),
             Row::Bios => "BIOS".into(),
             Row::AddFolder => "Añadir carpeta de juegos".into(),
             Row::Gpu => "GPU".into(),
@@ -563,7 +631,6 @@ impl Shell {
             Row::Smooth => "Suavizar texturas 3D".into(),
             Row::Pacing => "Velocidad / sincronía".into(),
             Row::Audio => "Audio".into(),
-            Row::Fullscreen => "Pantalla completa al jugar".into(),
             Row::FastBoot => "Arranque rápido (sin logo de PS2)".into(),
             Row::Folder(i) => self
                 .settings
@@ -577,6 +644,20 @@ impl Shell {
     fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (primary, secondary, muted) = (theme.primary, theme.secondary, theme.muted_foreground);
+        let (heading, description) = match &self.profile {
+            Some(p) if p.enabled => (
+                p.title.as_str(),
+                "Los cambios solo se aplican a este juego.",
+            ),
+            Some(p) => (
+                p.title.as_str(),
+                "Selecciona Personalizada para ajustar este juego por separado.",
+            ),
+            None => (
+                "Ajustes globales",
+                "Se aplican a los juegos que usan la configuración global.",
+            ),
+        };
         let rows: Vec<AnyElement> = self
             .rows()
             .into_iter()
@@ -597,10 +678,49 @@ impl Shell {
                         gpui_kit::transparent_black()
                     })
                     .when(selected, |r| r.bg(secondary))
+                    .hover(|r| r.bg(secondary))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| this.activate_row(i, cx)))
-                    .child(self.setting_label(row))
-                    .child(div().text_color(muted).child(self.setting_value(row)))
+                    .gap_4()
+                    .items_center()
+                    .text_size(px(14.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(self.setting_label(row)),
+                    )
+                    .when(row == Row::Profile, |r| {
+                        r.child(h_flex().gap_1().children(
+                            ["Global", "Personalizada"].into_iter().enumerate().map(
+                                |(idx, label)| {
+                                    let active = self.profile.as_ref().is_some_and(|p| p.enabled)
+                                        == (idx == 1);
+                                    Button::new(("profile-mode", idx))
+                                        .small()
+                                        .ghost()
+                                        .when(active, |b| b.primary())
+                                        .label(label)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if !active {
+                                                this.activate_row(i, cx);
+                                            }
+                                        }))
+                                },
+                            ),
+                        ))
+                    })
+                    .when(row != Row::Profile, |r| {
+                        r.child(
+                            div()
+                                .max_w(relative(0.55))
+                                .truncate()
+                                .text_color(muted)
+                                .child(self.setting_value(row)),
+                        )
+                    })
                     .into_any_element()
             })
             .collect();
@@ -615,7 +735,22 @@ impl Shell {
                     .mx_auto()
                     .p(px(GRID_PAD))
                     .gap_1()
-                    .child(div().text_xl().font_semibold().pb_3().child("Ajustes"))
+                    .child(
+                        div()
+                            .px(px(18.))
+                            .text_xl()
+                            .font_semibold()
+                            .truncate()
+                            .child(heading.to_owned()),
+                    )
+                    .child(
+                        div()
+                            .px(px(18.))
+                            .text_sm()
+                            .text_color(muted)
+                            .pb_3()
+                            .child(description),
+                    )
                     .children(rows),
             )
             .into_any_element()
@@ -648,51 +783,55 @@ impl Render for Shell {
         let selected_path: Option<PathBuf> = self.games.get(self.selected).map(|g| g.path.clone());
         let hint = match page {
             Page::Games => {
-                "Ⓐ / Enter: jugar   Ⓨ: ajustes   En el juego, Esc o botón Xbox: volver aquí"
+                "Enter · Jugar       P · Ajustes del juego       G · Globales       Esc · Volver"
             }
-            Page::Settings => "Ⓐ / Enter: cambiar   Ⓑ / Esc: volver",
+            Page::Settings => "Enter · Cambiar       ← → · Globales / Juego       Esc · Volver",
         };
 
         v_flex()
             .id("shell-root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key.eq_ignore_ascii_case("f11") {
+                    if !ev.is_held {
+                        window.toggle_fullscreen();
+                    }
+                    return;
+                }
                 this.on_key(ev.keystroke.key.as_str(), window, cx);
             }))
             .size_full()
             .bg(bg)
             .text_color(fg)
             .child(
-                TitleBar::new().child(
-                    h_flex()
-                        .w_full()
-                        .px_3()
-                        .gap_2()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            h_flex()
-                                .gap_3()
-                                .items_baseline()
-                                .child(div().text_lg().font_bold().child("PS2 Studio"))
-                                .child(div().text_sm().text_color(muted).child(
-                                    if page == Page::Games {
-                                        format!("{} juegos", self.games.len())
-                                    } else {
-                                        "Ajustes".to_string()
-                                    },
-                                )),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .when(page == Page::Games, |bar| {
-                                    bar.child(
+                crate::studio_title_bar()
+                    .child(
+                        h_flex()
+                            .pl(px(14.))
+                            .gap(px(10.))
+                            .items_center()
+                            .child(Icon::new(LucideIcon::Gamepad2).size(px(18.)))
+                            .child(div().text_size(px(15.)).font_semibold().child("PS2 Studio"))
+                            .child(div().text_size(px(13.)).text_color(muted).child(
+                                match self.games.len() {
+                                    1 => "1 juego".to_string(),
+                                    n => format!("{n} juegos"),
+                                },
+                            )),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .pr(px(8.))
+                            .items_center()
+                            .when(page == Page::Games, |bar| {
+                                bar.child(
                                     Button::new("btn-rescan")
                                         .small()
                                         .ghost()
                                         .icon(Icon::new(LucideIcon::RefreshCw))
-                                        .label("Reescanear")
+                                        .tooltip("Actualizar biblioteca")
                                         .on_click(cx.listener(|this, _, _, cx| this.rescan(cx))),
                                 )
                                 .child(
@@ -700,37 +839,55 @@ impl Render for Shell {
                                         .small()
                                         .ghost()
                                         .icon(Icon::new(LucideIcon::Bug))
-                                        .label("Abrir en Studio RE")
-                                        .tooltip(
-                                            "Depurador e ingeniería inversa del juego seleccionado",
-                                        )
+                                        .label("Depurar")
+                                        .disabled(self.games.is_empty())
+                                        .tooltip("Abrir el juego en el depurador")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.launch_selected(true, window, cx)
                                         })),
                                 )
-                                })
-                                .child(
-                                    Button::new("btn-settings")
+                            })
+                            .child(
+                                Button::new("btn-game-settings")
+                                    .small()
+                                    .ghost()
+                                    .icon(Icon::new(LucideIcon::SlidersHorizontal))
+                                    .label("Ajustes del juego")
+                                    .disabled(self.games.is_empty())
+                                    .when(page == Page::Settings && self.profile.is_some(), |b| {
+                                        b.primary()
+                                    })
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.open_settings(true, cx)),
+                                    ),
+                            )
+                            .child(
+                                Button::new("btn-global")
+                                    .small()
+                                    .ghost()
+                                    .when(page == Page::Settings && self.profile.is_none(), |b| {
+                                        b.primary()
+                                    })
+                                    .icon(Icon::new(LucideIcon::Settings))
+                                    .label("Globales")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.open_settings(false, cx)),
+                                    ),
+                            )
+                            .when(page == Page::Settings, |bar| {
+                                bar.child(
+                                    Button::new("btn-back")
                                         .small()
-                                        .when(page == Page::Settings, |b| b.primary())
-                                        .when(page == Page::Games, |b| b.ghost())
-                                        .icon(Icon::new(LucideIcon::Settings))
-                                        .label(if page == Page::Settings {
-                                            "Volver"
-                                        } else {
-                                            "Ajustes"
-                                        })
+                                        .ghost()
+                                        .icon(Icon::new(LucideIcon::ArrowLeft))
+                                        .label("Volver")
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.page = if this.page == Page::Settings {
-                                                Page::Games
-                                            } else {
-                                                Page::Settings
-                                            };
+                                            this.page = Page::Games;
                                             cx.notify();
                                         })),
-                                ),
-                        ),
-                ),
+                                )
+                            }),
+                    ),
             )
             .child(body)
             .child(
@@ -744,13 +901,18 @@ impl Render for Shell {
                     .border_color(border)
                     .text_xs()
                     .text_color(muted)
-                    .child(hint)
-                    .child(self.status.clone().unwrap_or_else(|| {
-                        selected_path
-                            .filter(|_| page == Page::Games)
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_default()
-                    })),
+                    .child(div().flex_none().child(hint))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(self.status.clone().unwrap_or_else(|| {
+                                selected_path
+                                    .filter(|_| page == Page::Games)
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_default()
+                            })),
+                    ),
             )
             .into_any_element()
     }

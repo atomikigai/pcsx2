@@ -56,8 +56,6 @@ struct Ps2Studio {
     prev_frame_image: Option<Arc<RenderImage>>,
     status_override: Option<String>,
     console_mode: bool,
-    /// `--fullscreen`: borderless game view without title, tool and status bars.
-    fullscreen: bool,
     show_perf_hud: bool,
     from_library: bool,
 }
@@ -93,7 +91,7 @@ impl StudioLaunch {
         let mut save_state = None;
         let mut memcard = None;
         let mut fast_boot = false;
-        let mut console_mode = false;
+        let mut console_mode = true;
         let mut fullscreen = false;
         let mut show_perf_hud = false;
         let mut gpu_pref = GpuPreference::from_env();
@@ -156,12 +154,11 @@ impl StudioLaunch {
                     fast_boot = true;
                     i += 1;
                 }
-                "--console" => {
-                    console_mode = true;
+                "--console" | "--studio" => {
+                    console_mode = args[i] == "--console";
                     i += 1;
                 }
                 "--fullscreen" => {
-                    console_mode = true;
                     fullscreen = true;
                     i += 1;
                 }
@@ -368,7 +365,6 @@ impl Ps2Studio {
             prev_frame_image: None,
             status_override: None,
             console_mode,
-            fullscreen,
             show_perf_hud,
             from_library,
         };
@@ -653,8 +649,7 @@ impl Ps2Studio {
                                 cx.notify();
                             })),
                     )
-                    .when(!self.console_mode, |bar| {
-                        bar.child(
+                    .child(
                             Button::new("btn-step-1")
                                 .small()
                                 .icon(Icon::new(LucideIcon::StepForward))
@@ -685,7 +680,6 @@ impl Ps2Studio {
                                     cx.notify();
                                 })),
                         )
-                    })
                     .child(
                         Button::new("btn-reset")
                             .small()
@@ -827,22 +821,6 @@ impl Ps2Studio {
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.emu.send(EmuCommand::ToggleAudio);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("btn-view-mode")
-                            .small()
-                            .ghost()
-                            .tooltip("Toggle full-window PS2 Console viewport vs RE Studio (F11)")
-                            .label(if self.console_mode {
-                                "Console"
-                            } else {
-                                "Studio"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.console_mode = !this.console_mode;
-                                this.sync_inspect_request();
                                 cx.notify();
                             })),
                     )
@@ -2376,6 +2354,61 @@ impl Ps2Studio {
     }
 }
 
+impl Ps2Studio {
+    fn session_title_bar(&self, cx: &mut Context<Self>) -> TitleBar {
+        let (icon, tooltip) = if self.console_mode {
+            (LucideIcon::Bug, "Abrir depurador")
+        } else {
+            (LucideIcon::Gamepad2, "Volver al juego")
+        };
+        studio_title_bar().child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_3()
+                .px_3()
+                .items_center()
+                .justify_between()
+                .child(div().font_semibold().text_size(px(15.)).child("PS2 Studio"))
+                .when(!self.console_mode, |bar| {
+                    bar.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .min_w_0()
+                            .truncate()
+                            .child(self.status_line().to_string()),
+                    )
+                })
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .flex_shrink_0()
+                        .child(
+                            Button::new("btn-view-mode")
+                                .small()
+                                .ghost()
+                                .icon(Icon::new(icon))
+                                .tooltip(tooltip)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.console_mode = !this.console_mode;
+                                    this.sync_inspect_request();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("btn-fullscreen")
+                                .small()
+                                .ghost()
+                                .icon(Icon::new(LucideIcon::Maximize))
+                                .tooltip("Alternar pantalla completa (F11)")
+                                .on_click(|_, window, _| window.toggle_fullscreen()),
+                        ),
+                ),
+        )
+    }
+}
+
 impl Render for Ps2Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = cx.theme().background;
@@ -2389,7 +2422,7 @@ impl Render for Ps2Studio {
             // to authentic PlayStation 2 4:3 CRT display aspect ratio for native scanout.
             let vp = window.viewport_size();
             let avail_w = f32::from(vp.width).max(320.0);
-            let chrome_h = if self.fullscreen { 0.0 } else { 112.0 };
+            let chrome_h = if window.is_fullscreen() { 0.0 } else { 44.0 };
             let avail_h = (f32::from(vp.height) - chrome_h).max(240.0);
             let aspect = match self.state.upscale_cfg.output_resolution {
                 Some((ow, oh)) if ow > 0 && oh > 0 => (ow as f32) / (oh as f32),
@@ -2415,42 +2448,19 @@ impl Render for Ps2Studio {
                 .justify_center()
                 .overflow_hidden()
                 .map(|this| {
-                    if let Some(frame) = &self.frame_image
-                        && t.draw_calls > 0
-                    {
+                    if let Some(frame) = &self.frame_image {
                         this.child(
                             img(frame.clone())
                                 .w(px(crt_w))
                                 .h(px(crt_h))
                                 .object_fit(ObjectFit::Fill),
                         )
-                    } else if !t.ee_stdout_lines.is_empty() {
-                        let tail: Vec<String> = t
-                            .ee_stdout_lines
-                            .iter()
-                            .rev()
-                            .take(18)
-                            .rev()
-                            .cloned()
-                            .collect();
-                        this.child(
-                            v_flex()
-                                .p_6()
-                                .gap_1()
-                                .font_family("monospace")
-                                .text_xs()
-                                .text_color(rgb(0x86EFAC))
-                                .child(div().font_semibold().text_color(rgb(0x38BDF8)).child(
-                                    format!("PlayStation 2 Powering On · {}", self.status_line()),
-                                ))
-                                .children(tail.into_iter().map(|l| div().child(l))),
-                        )
                     } else {
                         this.child(
                             div()
                                 .text_sm()
                                 .text_color(muted_fg)
-                                .child("Powering on PlayStation 2..."),
+                                .child("Iniciando PlayStation 2…"),
                         )
                     }
                 })
@@ -2501,7 +2511,7 @@ impl Render for Ps2Studio {
         v_flex()
             .id("ps2-studio-root")
             .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.as_str();
                 if this.from_library && key == "escape" {
                     cx.emit(ExitToLibrary);
@@ -2514,9 +2524,9 @@ impl Render for Ps2Studio {
                     return;
                 }
                 if key.eq_ignore_ascii_case("f11") {
-                    this.console_mode = !this.console_mode;
-                    this.sync_inspect_request();
-                    cx.notify();
+                    if !ev.is_held {
+                        window.toggle_fullscreen();
+                    }
                     return;
                 }
                 if key.eq_ignore_ascii_case("f5") {
@@ -2542,35 +2552,10 @@ impl Render for Ps2Studio {
             .size_full()
             .bg(bg)
             .text_color(fg)
-            .when(!self.fullscreen, |root| root.child(
-                TitleBar::new().child(
-                    h_flex()
-                        .w_full()
-                        .px_3()
-                        .items_center()
-                        .justify_between()
-                        .text_xs()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .font_semibold()
-                                .child(if self.console_mode {
-                                    "PlayStation 2 · PCSX2-RS"
-                                } else {
-                                    "PCSX2-RS · Bare-Metal PS2 Studio"
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_color(muted_fg)
-                                .child(self.status_line().to_string()),
-                        ),
-                ),
-            ))
-            .when(!self.fullscreen, |root| root.child(self.render_toolbar(cx)))
+            .when(!window.is_fullscreen() || !self.console_mode, |root| root.child(self.session_title_bar(cx)))
+            .when(!self.console_mode, |root| root.child(self.render_toolbar(cx)))
             .child(main_body)
-            .when(!self.fullscreen, |root| root.child(
+            .when(!self.console_mode, |root| root.child(
                 StatusBar::new()
                     .left(
                         div()
@@ -2595,11 +2580,6 @@ impl Render for Ps2Studio {
                         t.mc0_erases,
                         u8::from(t.zte),
                     )))
-                    .when(self.console_mode, |bar| {
-                        bar.left(div().text_xs().text_color(muted_fg).child(
-                            "WASD: left stick · Arrows: D-pad · K: Cross",
-                        ))
-                    })
                     .child(div().text_xs().text_color(muted_fg).child(format!(
                         "{} · Pixels: {}",
                         self.state.gpu_label, t.pixels_rasterized
@@ -2614,6 +2594,16 @@ fn exit_after() -> Option<Duration> {
         .and_then(|v| v.parse::<f64>().ok())
         .and_then(|s| Duration::try_from_secs_f64(s).ok())
         .filter(|d| !d.is_zero())
+}
+
+fn studio_title_bar() -> TitleBar {
+    TitleBar::cortana(gpui_kit::component::WindowControlLabels::new(
+        "Minimizar",
+        "Maximizar",
+        "Restaurar",
+        "Cerrar PS2 Studio",
+    ))
+    .on_close_window(|_, _, cx| cx.quit())
 }
 
 fn main() -> Result<(), String> {
@@ -2658,6 +2648,9 @@ fn main() -> Result<(), String> {
         };
         let window_options = WindowOptions {
             window_bounds: Some(window_bounds),
+            window_min_size: Some(size(px(860.), px(520.))),
+            window_decorations: Some(WindowDecorations::Client),
+            app_id: Some("ps2-studio".into()),
             ..TitleBar::window_options()
         };
 
@@ -2665,6 +2658,7 @@ fn main() -> Result<(), String> {
             window.activate_window();
             window.set_window_title("PCSX2-RS · Bare-Metal PS2 Studio");
             Theme::change(ThemeMode::Dark, Some(window), cx);
+            gpui_kit::component::desktop_shell::apply_cortana_theme(cx);
             let launch = (!open_library).then(|| StudioLaunch::from_args(&args));
             cx.new(|cx| shell::Shell::new(launch, window, cx))
         })

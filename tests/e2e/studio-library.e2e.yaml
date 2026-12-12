@@ -7,6 +7,7 @@ covers:
   - "crates/ps2-ui/src/shell.rs"
   - "crates/ps2-ui/src/library.rs"
   - "crates/ps2-ui/src/settings.rs"
+  - "crates/ps2-ui/src/studio_assets.rs"
   - "crates/ps2-ui/src/gamepad.rs"
   - "crates/ps2-ui/src/main.rs"
   - "crates/ps2-ui/src/emu_thread.rs"
@@ -16,7 +17,7 @@ setup:
       - -c
       - |
         mkdir -p "$1/xdg-config/ps2-studio"
-        printf 'bios=%s\ngame_dir=%s\ngpu=igpu\nscale=1\nfullscreen=false\n' \
+        printf 'bios=%s\ngame_dir=%s\ngpu=igpu\nscale=1\nfullscreen=true\n' \
           "$2" "$(dirname "$3")" > "$1/xdg-config/ps2-studio/settings.ini"
       - sh
       - "${work}"
@@ -56,14 +57,38 @@ steps:
           print("Cover visible in library")
         - "${work}/library.png"
       expect_contains: "Cover visible in library"
-  # Enter launches the selected game; the emulator starts presenting frames.
+  # Enable a game profile, change the resolution, then reopen it from disk.
+  - press p
+  - wait 300
   - press Return
+  - press Down
+  - press Down
+  - press Return
+  - wait_for:
+      run: ["grep", "-Fx", "scale=2", "${work}/xdg-config/ps2-studio/games/SLUS-21267.ini"]
+      timeout_ms: 3000
+  - press Escape
+  - press p
+  - wait 300
+  - screenshot custom
+  - press Escape
+  - wait 300
+  # Even with the legacy fullscreen flag, clicking the cover keeps the window.
+  - click @115,175
+  - wait_for:
+      run: ["grep", "-F", "custom=true scale=2 audio=true", "${work}/app.log"]
+      timeout_ms: 5000
   - wait_for:
       run: ["grep", "-c", "starting Need for Speed - Most Wanted (SLUS-21267)", "${work}/app.log"]
       expect_contains: "1"
       timeout_ms: 10000
   - wait 8000
   - screenshot game
+  - expect_visual:
+      before: library
+      after: game
+      region: [1370, 82, 125, 38]
+      expect: unchanged
   - expect_visual:
       before: library
       after: game
@@ -82,3 +107,45 @@ steps:
       after: back
       region: [60, 110, 160, 220]
       expect: unchanged
+  # Switching back keeps the profile but launches with untouched global settings.
+  - press p
+  - wait 300
+  - press Return
+  - wait_for:
+      run: ["grep", "-Fx", "enabled=false", "${work}/xdg-config/ps2-studio/games/SLUS-21267.ini"]
+      timeout_ms: 3000
+  - run:
+      run: ["grep", "-Fx", "scale=2", "${work}/xdg-config/ps2-studio/games/SLUS-21267.ini"]
+      expect_exit: 0
+  - run:
+      run: ["grep", "-Fx", "scale=1", "${work}/xdg-config/ps2-studio/settings.ini"]
+      expect_exit: 0
+  - press Escape
+  - press Return
+  - wait_for:
+      run: ["grep", "-F", "custom=false scale=1 audio=true", "${work}/app.log"]
+      timeout_ms: 5000
+  - wait 600
+  - screenshot global
+  - expect_visual:
+      before: library
+      after: global
+      region: [1370, 82, 125, 38]
+      expect: unchanged
+  # Wayland restores the window at the top left. Check the title there.
+  - click @1242,22
+  - wait 600
+  - screenshot fullscreen
+  - expect_visual:
+      before: global
+      after: fullscreen
+      region: [1370, 82, 125, 38]
+      expect: changed
+  - press F11
+  - wait 600
+  - screenshot windowed
+  - expect_visual:
+      before: fullscreen
+      after: windowed
+      region: [20, 20, 135, 45]
+      expect: changed

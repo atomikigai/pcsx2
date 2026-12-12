@@ -6,7 +6,20 @@ use gpui_kit_assets::{Assets, icon_assets};
 // GPUI supplies the default component icons. These are the additional Studio icons.
 icon_assets!(
     ExtraIcons,
-    [StepForward, SkipForward, RotateCcw, Layers, FileCode, Save]
+    [
+        StepForward,
+        SkipForward,
+        RotateCcw,
+        Layers,
+        FileCode,
+        Save,
+        Gamepad2,
+        Maximize,
+        SlidersHorizontal,
+        Bug,
+        ArrowLeft,
+        FolderOpen
+    ]
 );
 
 pub(crate) struct StudioAssets;

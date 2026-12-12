@@ -284,6 +284,14 @@ fn fast_fmax(a: f32, b: f32) -> f32 {
     if a > b { a } else { b }
 }
 
+// GS depth increases towards the camera. Keep that order in D32_SFLOAT.
+// A single power-of-two scale preserves every 24-bit value, including the
+// distant geometry that collapsed when clamping 1 - z to 0.9999.
+#[inline]
+fn gs_depth(z: u32) -> f32 {
+    z as f32 * (1.0 / 4_294_967_296.0)
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn emit_fast_verts_batch(
@@ -300,9 +308,6 @@ fn emit_fast_verts_batch(
     gouraud: bool,
     fog_enable: bool,
 ) {
-    const INV_Z24: f32 = 1.0 / 16_777_215.0;
-    const INV_Z32: f32 = 1.0 / (u32::MAX as f32);
-
     #[inline(always)]
     fn emit_fv(
         fv: FastVert,
@@ -316,12 +321,7 @@ fn emit_fast_verts_batch(
         fog_enable: bool,
     ) -> GpuVertex {
         let z = if z_active {
-            let norm = if fv.z <= 0x00FF_FFFF {
-                (fv.z as f32) * INV_Z24
-            } else {
-                (fv.z as f32) * INV_Z32
-            };
-            fast_fmin(fast_fmax(1.0 - norm, 0.0001), 0.9999)
+            gs_depth(fv.z)
         } else {
             painter_z
         };
@@ -1174,12 +1174,12 @@ impl VulkanGsRenderer {
             vk::PipelineDepthStencilStateCreateInfo::default()
                 .depth_test_enable(true)
                 .depth_write_enable(true)
-                .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL),
+                .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL),
             // 1: DepthRO (3D translucent / ZMSK=1)
             vk::PipelineDepthStencilStateCreateInfo::default()
                 .depth_test_enable(true)
                 .depth_write_enable(false)
-                .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL),
+                .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL),
             // 2: NoDepth (2D HUD / painter's order / ZTST=ALWAYS)
             vk::PipelineDepthStencilStateCreateInfo::default()
                 .depth_test_enable(false)
@@ -1431,8 +1431,8 @@ impl VulkanGsRenderer {
         let no_color = vk::PipelineColorBlendStateCreateInfo::default().attachments(&no_color_att);
         let depth_only_states = [
             vk::CompareOp::ALWAYS,
-            vk::CompareOp::LESS_OR_EQUAL,
-            vk::CompareOp::LESS,
+            vk::CompareOp::GREATER_OR_EQUAL,
+            vk::CompareOp::GREATER,
         ]
         .map(|compare| {
             vk::PipelineDepthStencilStateCreateInfo::default()
@@ -2671,6 +2671,7 @@ impl VulkanGsRenderer {
         // candidates, AND records the compact `<= 64`-edge `(consumer_fb, src_tbp0, tex_psm, w, h)`
         // dependency graph so transitive liveness + coalescing run in O(edges) instead of 13 scans!
         struct RttCand {
+            clear_gen: Option<u64>,
             fb_base: usize,
             fb_psm: u8,
             fb_width: u32,
@@ -2809,6 +2810,8 @@ impl VulkanGsRenderer {
             } else if rtt_cands.len() < 32 {
                 let ci = rtt_cands.len();
                 rtt_cands.push(RttCand {
+                    clear_gen: (!dc.textured && dc.prim == PrimKind::Sprite)
+                        .then_some(dc.vram_gen),
                     fb_base: fb,
                     fb_psm: dc.fb_psm,
                     fb_width: dc.fb_width.clamp(64, MAX_TEX_DIM),
@@ -2823,6 +2826,10 @@ impl VulkanGsRenderer {
             }
         }
 
+        for dc in raw_calls.iter().filter(|dc|dc.fb_base_bytes==0x328000||dc.tex0.tbp0_bytes==0x328000) {
+            eprintln!("TRACE fb={:x} w={} psm={} tex={} w={} psm={} gen={} snap={} {:?}",dc.fb_base_bytes,dc.fb_width,dc.fb_psm,dc.textured,dc.tex0.tbw_px,dc.tex0.psm,dc.vram_gen,dc.tex_snap_id,dc.test_1);
+        }
+        rtt_cands.retain(|c|c.valid_draws!=1 || c.clear_gen.is_none());
         let (target_fb, main_depth) = if disp_cnt > fb_cnt && disp_cnt > 0 {
             (disp_base, disp_depth)
         } else if fb_cnt > 0 {
@@ -3101,6 +3108,14 @@ impl VulkanGsRenderer {
                 }
                 if let Some((r_idx, r_psm, _, _)) = find_rtt(dc.tex0.tbp0_bytes)
                     && psm_class_matches(r_psm, dc.tex0.psm)
+                    // A video upload can reuse a smaller scratch target after
+                    // its initial clear. Sampling that clear hides the movie.
+                    && !rtt_cands.iter().any(|c| {
+                        c.fb_base == dc.tex0.tbp0_bytes
+                            && c.valid_draws == 1
+                            && c.fb_width != dc.tex0.tbw_px
+                            && c.clear_gen.is_some_and(|generation| generation < dc.vram_gen)
+                    })
                 {
                     let b = TexBinding::Rtt(r_idx);
                     call_slots[i] = b;
@@ -3366,8 +3381,6 @@ impl VulkanGsRenderer {
 
         let call_len = call_indices.map_or(draw_calls.len(), |ci| ci.len());
         let inv_total = 0.9 / (call_len.max(1) as f32);
-        const INV_Z24: f32 = 1.0 / 16_777_215.0;
-        const INV_Z32: f32 = 1.0 / (u32::MAX as f32);
 
         // O(1) state-sequence cache across consecutive triangles sharing identical GS state!
         #[derive(Clone, Copy)]
@@ -3434,12 +3447,7 @@ impl VulkanGsRenderer {
                     for v in [v0, v1, v2] {
                         let c = flat_color.unwrap_or(v.rgba);
                         let z = if ft.z_active {
-                            let norm = if v.z <= 0x00FF_FFFF {
-                                (v.z as f32) * INV_Z24
-                            } else {
-                                (v.z as f32) * INV_Z32
-                            };
-                            fast_fmin(fast_fmax(1.0 - norm, 0.0001), 0.9999)
+                            gs_depth(v.z)
                         } else {
                             painter_z
                         };
@@ -3576,12 +3584,7 @@ impl VulkanGsRenderer {
                 let x1 = ((lx1 as f32 * sx).ceil() as i32).clamp(x0, pw);
                 let y1 = ((ly1 as f32 * sy).ceil() as i32).clamp(y0, ph);
                 if x1 > x0 && y1 > y0 {
-                    let norm = if v1.z <= 0x00FF_FFFF {
-                        (v1.z as f32) / 16_777_215.0
-                    } else {
-                        (v1.z as f32) / (u32::MAX as f32)
-                    };
-                    let clear_z = (1.0 - norm).clamp(0.0, 1.0);
+                    let clear_z = gs_depth(v1.z);
                     if let Some(cur) = chunks.last_mut() {
                         batch_ops.push(BatchOp::ClearDepth {
                             rect: vk::Rect2D {
@@ -3644,12 +3647,7 @@ impl VulkanGsRenderer {
             let z_active = depth_only || (dc.test_1.zte && dc.test_1.ztst >= 2);
             let map_z = |vz: u32| -> f32 {
                 if z_active {
-                    let norm = if vz <= 0x00FF_FFFF {
-                        (vz as f32) * INV_Z24
-                    } else {
-                        (vz as f32) * INV_Z32
-                    };
-                    (1.0 - norm).clamp(0.0001, 0.9999)
+                    gs_depth(vz)
                 } else {
                     painter_z
                 }
@@ -4115,7 +4113,7 @@ impl VulkanGsRenderer {
             },
             vk::ClearValue {
                 depth_stencil: vk::ClearDepthStencilValue {
-                    depth: 1.0,
+                    depth: 0.0,
                     stencil: 0,
                 },
             },

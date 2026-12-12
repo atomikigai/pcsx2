@@ -2,6 +2,32 @@
 
 use ps2_gs::{GsState, addr_psmct32};
 
+#[test]
+fn vulkan_preserves_distant_geometry_and_depth_order_across_24_bits() {
+    use ps2_gs::{VulkanGsRenderer, probe_vulkan, software::reg};
+
+    if !probe_vulkan().available {
+        return;
+    }
+    let mut vk = VulkanGsRenderer::new(320, 224).unwrap();
+    for near in [400u64, 0x0100_0000] {
+        let mut gs = GsState::new();
+        gs.write_internal_reg(reg::ZBUF_1, 70);
+        gs.write_internal_reg(reg::TEST_1, (1 << 16) | (2 << 17));
+        gs.write_internal_reg(reg::PRIM, 3);
+        for (z, color) in [(near, 0x8000_00ff), (near - 1, 0x80ff_0000)] {
+            gs.write_internal_reg(reg::RGBAQ, color);
+            for (x, y) in [(0, 0), (128, 0), (0, 128)] {
+                gs.write_internal_reg(reg::XYZ2, (x << 4) | (y << 20) | (z << 32));
+            }
+        }
+        let mut rgba = Vec::new();
+        vk.render_scene(&gs, Some(&mut rgba)).unwrap();
+        let offset = (32 * 320 + 32) * 4;
+        assert_eq!(&rgba[offset..offset + 3], &[255, 0, 0], "Z={near}");
+    }
+}
+
 fn vertex(gs: &mut GsState, x: u32, y: u32, rgba: [u8; 4]) {
     gs.write_internal_reg(0x01, u32::from_le_bytes(rgba).into());
     gs.write_internal_reg(0x05, (u64::from(x) << 4) | (u64::from(y) << 20));
