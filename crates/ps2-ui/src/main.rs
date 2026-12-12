@@ -3,6 +3,8 @@
 #![deny(unsafe_code)]
 
 mod audio;
+#[cfg(target_os = "linux")]
+mod direct;
 mod emu_thread;
 #[cfg(target_os = "linux")]
 mod gamepad;
@@ -191,6 +193,8 @@ impl StudioLaunch {
 
         Self {
             emu: EmuLaunchConfig {
+                #[cfg(target_os = "linux")]
+                direct_window: None,
                 primary,
                 iso_mount,
                 load_state,
@@ -213,13 +217,41 @@ impl StudioLaunch {
 impl Ps2Studio {
     fn new(launch: StudioLaunch, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let StudioLaunch {
-            emu: config,
+            emu: mut config,
             fullscreen,
             audio,
             from_library,
         } = launch;
         let console_mode = config.console_mode;
         let show_perf_hud = config.show_perf_hud;
+        // Resolve the supersampled image on the GPU before crossing the
+        // readback and GPUI upload boundaries. Keep explicit outputs intact.
+        let cfg = &mut config.upscale_cfg;
+        if fullscreen
+            && console_mode
+            && cfg.output_resolution.is_none()
+            && !cfg.fsr_enabled
+            && cfg.internal_scale > 1
+            && let Some(display) = window.display(cx).or_else(|| cx.primary_display())
+        {
+            let size = display.bounds().size;
+            let scale = window.scale_factor();
+            let width = (f32::from(size.width) * scale).round() as u32;
+            let height = (f32::from(size.height) * scale).round() as u32;
+            // The default console view is 4:3. Don't upscale small targets.
+            let unit = (width / 4).min(height / 3);
+            if (64..=128 * cfg.internal_scale).contains(&unit) {
+                cfg.output_resolution = Some((4 * unit, 3 * unit));
+                if std::env::var_os("PS2_STUDIO_PERF_LOG").is_some() {
+                    eprintln!(
+                        "[ps2-display-size] {}x{} scale={}x",
+                        4 * unit,
+                        3 * unit,
+                        cfg.internal_scale
+                    );
+                }
+            }
+        }
         let emu = EmuHandle::spawn(config);
         if !audio {
             emu.send(EmuCommand::ToggleAudio);
@@ -484,6 +516,10 @@ impl Ps2Studio {
     }
 
     fn set_pad_key(&mut self, key: &str, pressed: bool) {
+        Self::send_pad_key(&self.emu, &mut self.stick_buttons, key, pressed);
+    }
+
+    fn send_pad_key(emu: &EmuHandle, stick: &mut u16, key: &str, pressed: bool) {
         let direction = match key {
             "w" => pad_button::UP,
             "s" => pad_button::DOWN,
@@ -491,25 +527,22 @@ impl Ps2Studio {
             "d" => pad_button::RIGHT,
             _ => {
                 if let Some(mask) = Self::map_key_to_pad(key) {
-                    self.emu.send(EmuCommand::SetButton { mask, pressed });
+                    emu.send(EmuCommand::SetButton { mask, pressed });
                 }
                 return;
             }
         };
         if pressed {
-            self.stick_buttons |= direction;
+            *stick |= direction;
         } else {
-            self.stick_buttons &= !direction;
+            *stick &= !direction;
         }
-        let axis = |negative, positive| match (
-            self.stick_buttons & negative != 0,
-            self.stick_buttons & positive != 0,
-        ) {
+        let axis = |negative, positive| match (*stick & negative != 0, *stick & positive != 0) {
             (true, false) => 0,
             (false, true) => 255,
             _ => 128,
         };
-        self.emu.send(EmuCommand::SetLeftStick {
+        emu.send(EmuCommand::SetLeftStick {
             x: axis(pad_button::LEFT, pad_button::RIGHT),
             y: axis(pad_button::UP, pad_button::DOWN),
         });
@@ -2351,7 +2384,6 @@ impl Render for Ps2Studio {
         let active_tab_idx = self.active_tab as usize;
         let t = &self.state.telemetry;
 
-        let toolbar = self.render_toolbar(cx);
         let main_body = if self.console_mode {
             // Respect explicit widescreen output resolution (e.g. 1920x1080 = 16:9), or fall back
             // to authentic PlayStation 2 4:3 CRT display aspect ratio for native scanout.
@@ -2536,7 +2568,7 @@ impl Render for Ps2Studio {
                         ),
                 ),
             ))
-            .when(!self.fullscreen, |root| root.child(toolbar))
+            .when(!self.fullscreen, |root| root.child(self.render_toolbar(cx)))
             .child(main_body)
             .when(!self.fullscreen, |root| root.child(
                 StatusBar::new()
@@ -2576,7 +2608,21 @@ impl Render for Ps2Studio {
     }
 }
 
-fn main() {
+fn exit_after() -> Option<Duration> {
+    std::env::var("PS2_STUDIO_EXIT_AFTER_SECS")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .and_then(|s| Duration::try_from_secs_f64(s).ok())
+        .filter(|d| !d.is_zero())
+}
+
+fn main() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if std::env::args().any(|a| a == "--direct") {
+        return direct::run(StudioLaunch::from_args(
+            &std::env::args().skip(1).collect::<Vec<_>>(),
+        ));
+    }
     let app = gpui_kit::application().with_assets(StudioAssets);
 
     app.run(move |cx| {
@@ -2591,15 +2637,14 @@ fn main() {
         cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
 
         // Benchmarks and profilers need Studio to end by itself after a fixed window.
-        if let Some(secs) = std::env::var("PS2_STUDIO_EXIT_AFTER_SECS")
-            .ok()
-            .and_then(|v| v.parse::<f64>().ok())
-            .filter(|s| *s > 0.0)
-        {
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs_f64(secs));
-                std::process::exit(0);
-            });
+        if let Some(duration) = exit_after() {
+            // Use the normal shutdown path. Exiting from a timer thread can
+            // unload Vulkan layers while the UI is still presenting frames.
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(duration).await;
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
         }
 
         let args: Vec<String> = std::env::args().skip(1).collect();
@@ -2625,4 +2670,5 @@ fn main() {
         })
         .expect("failed to open PCSX2-RS Studio window");
     });
+    Ok(())
 }

@@ -4888,6 +4888,46 @@ impl GsState {
         true
     }
 
+    /// A complete 8×8 PSMCT32 block is contiguous even when the page wraps
+    /// around VRAM. Only the clipped borders need per-pixel addressing.
+    fn fill_color_rect(
+        &mut self,
+        base: usize,
+        pages: usize,
+        xs: std::ops::Range<usize>,
+        ys: std::ops::Range<usize>,
+        color: [u8; 4],
+    ) {
+        let left = xs.start.next_multiple_of(8).min(xs.end);
+        let right = (xs.end & !7).max(left);
+        let mut y = ys.start;
+        while y < ys.end {
+            let row = Psmct32Row::new(base, pages, y);
+            if y & 7 == 0 && y + 8 <= ys.end && left < right {
+                for x in (left..right).step_by(8) {
+                    let off = row.block_base(x);
+                    self.vram[off..off + 256].as_chunks_mut::<4>().0.fill(color);
+                }
+                if left != xs.start || right != xs.end {
+                    for yy in y..y + 8 {
+                        let edge = Psmct32Row::new(base, pages, yy);
+                        for x in (xs.start..left).chain(right..xs.end) {
+                            let off = edge.offset(x);
+                            self.vram[off..off + 4].copy_from_slice(&color);
+                        }
+                    }
+                }
+                y += 8;
+            } else {
+                for x in xs.clone() {
+                    let off = row.offset(x);
+                    self.vram[off..off + 4].copy_from_slice(&color);
+                }
+                y += 1;
+            }
+        }
+    }
+
     /// Fast horizontal span sprite rasterizer with hoisted row swizzling & incremental UV stepping.
     fn raster_sprite(&mut self, v0: Vertex, v1: Vertex) -> u32 {
         let scissor = self.active_scissor();
@@ -4928,7 +4968,16 @@ impl GsState {
             if write_c || fb_mask == 0xFFFF_FFFF {
                 let span = (x_max - x_min) as u32;
                 let total = span * ((y_max - y_min) as u32);
-                if !write_z && !write_c {
+                if !write_z {
+                    if write_c {
+                        self.fill_color_rect(
+                            fbp_blk,
+                            fbw_pages,
+                            x_min as usize..x_max as usize,
+                            y_min as usize..y_max as usize,
+                            color,
+                        );
+                    }
                     return total;
                 }
                 let z_bytes = v1.z.to_le_bytes();
@@ -4940,29 +4989,27 @@ impl GsState {
                     let z_shadow_row = yu * (fb_w as usize);
                     for x in x_min..x_max {
                         let xu = x as usize;
-                        if write_z {
-                            if z_in_vram {
-                                match zbuf.psm {
-                                    0x02 => {
-                                        let zoff = addr_psmct16_blk(zbp_blk, fbw_pages, xu, yu);
-                                        self.vram[zoff..zoff + 2].copy_from_slice(&z16_bytes);
-                                    }
-                                    0x0A => {
-                                        let zoff = addr_psmct16s_blk(zbp_blk, fbw_pages, xu, yu);
-                                        self.vram[zoff..zoff + 2].copy_from_slice(&z16_bytes);
-                                    }
-                                    0x01 => {
-                                        let zoff = z_row.offset(xu);
-                                        self.vram[zoff..zoff + 3].copy_from_slice(&z_bytes[0..3]);
-                                    }
-                                    _ => {
-                                        let zoff = z_row.offset(xu);
-                                        self.vram[zoff..zoff + 4].copy_from_slice(&z_bytes);
-                                    }
+                        if z_in_vram {
+                            match zbuf.psm {
+                                0x02 => {
+                                    let zoff = addr_psmct16_blk(zbp_blk, fbw_pages, xu, yu);
+                                    self.vram[zoff..zoff + 2].copy_from_slice(&z16_bytes);
                                 }
-                            } else {
-                                self.zbuf_shadow[z_shadow_row + xu] = v1.z;
+                                0x0A => {
+                                    let zoff = addr_psmct16s_blk(zbp_blk, fbw_pages, xu, yu);
+                                    self.vram[zoff..zoff + 2].copy_from_slice(&z16_bytes);
+                                }
+                                0x01 => {
+                                    let zoff = z_row.offset(xu);
+                                    self.vram[zoff..zoff + 3].copy_from_slice(&z_bytes[0..3]);
+                                }
+                                _ => {
+                                    let zoff = z_row.offset(xu);
+                                    self.vram[zoff..zoff + 4].copy_from_slice(&z_bytes);
+                                }
                             }
+                        } else {
+                            self.zbuf_shadow[z_shadow_row + xu] = v1.z;
                         }
                         if write_c {
                             let off = fb_row.offset(xu);
@@ -5217,6 +5264,8 @@ impl GsState {
             return 0;
         }
 
+        // The last submitted vertex supplies flat color regardless of winding.
+        let flat_color = v2.rgba;
         let (v1, v2, area) = if area < 0 {
             (v2, v1, -area)
         } else {
@@ -5326,14 +5375,11 @@ impl GsState {
                     let f1 = (w1 as f32) * inv_area;
                     let f2 = (w2 as f32) * inv_area;
                     let mut color = if gouraud {
-                        [
-                            (f0 * c0[0] + f1 * c1[0] + f2 * c2[0]).clamp(0.0, 255.0) as u8,
-                            (f0 * c0[1] + f1 * c1[1] + f2 * c2[1]).clamp(0.0, 255.0) as u8,
-                            (f0 * c0[2] + f1 * c1[2] + f2 * c2[2]).clamp(0.0, 255.0) as u8,
-                            (f0 * c0[3] + f1 * c1[3] + f2 * c2[3]).clamp(0.0, 255.0) as u8,
-                        ]
+                        crate::asm_kernels::pack_gouraud(std::array::from_fn(|i| {
+                            f0 * c0[i] + f1 * c1[i] + f2 * c2[i]
+                        }))
                     } else {
-                        v2.rgba
+                        flat_color
                     };
                     if use_slow_pixel {
                         if textured {
@@ -5371,8 +5417,8 @@ impl GsState {
                         }
                     } else {
                         let idx = fb_row.offset(xu);
-                        self.vram[idx..idx + 4]
-                            .copy_from_slice(&[color[0], color[1], color[2], 0xFF]);
+                        // Subsequent blending and render-to-texture passes read GS alpha.
+                        self.vram[idx..idx + 4].copy_from_slice(&color);
                         count += 1;
                     }
                 }

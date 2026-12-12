@@ -1,0 +1,22 @@
+schema_version: 2
+id: ps2-state
+adapter: cli
+timeout_ms: 60000
+covers:
+  - "crates/ps2-core/src/savestate.rs"
+  - "crates/ps2-core/src/spu2/playback_state.rs"
+  - "crates/ps2-gs/src/software.rs"
+  - "crates/ps2-gs/src/asm_kernels.rs"
+steps:
+  - run:
+      run: ["${repo}/target/release/ps2-cli", run, --frames, "120", --dump-ppm, "${work}/direct.ppm"]
+      expect_contains: "gs_draws=360"
+  - run:
+      run: ["${repo}/target/release/ps2-cli", run, --frames, "60", --save-state, "${work}/half.ps2s"]
+      expect_contains: "Saved PS2S state"
+  - run:
+      run: ["${repo}/target/release/ps2-cli", run, --frames, "60", --load-state, "${work}/half.ps2s", --dump-ppm, "${work}/resumed.ppm"]
+      expect_contains: "Restored save state"
+  - run:
+      run: [cmp, "${work}/direct.ppm", "${work}/resumed.ppm"]
+      expect_exit: 0

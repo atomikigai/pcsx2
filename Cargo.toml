@@ -82,6 +82,6 @@ inherits = "release"
 debug = "line-tables-only"
 strip = false
 
-# PS2 Studio: optional unthrottled (no-vsync) Wayland presentation via GPUI_PRESENT_UNTHROTTLED=1.
+# PS2 Studio paces Wayland by guest frames. GPUI_PRESENT_UNTHROTTLED=0 restores compositor pacing.
 [patch.crates-io]
 gpui-fast-linux = { path = "3rdparty-rs/gpui-fast-linux" }

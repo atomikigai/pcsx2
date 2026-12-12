@@ -121,6 +121,8 @@ impl PacingMode {
 
 #[derive(Debug, Clone)]
 pub struct EmuLaunchConfig {
+    #[cfg(target_os = "linux")]
+    pub direct_window: Option<Arc<winit::window::Window>>,
     pub primary: Option<String>,
     pub iso_mount: Option<String>,
     pub load_state: Option<String>,
@@ -889,13 +891,28 @@ impl EmuWorker {
             .unwrap_or(machine.ee.pc & !3);
 
         let prev_gpr = machine.ee.gpr;
-        let mut vulkan_renderer = VulkanGsRenderer::new_with_gpu(
-            machine.gs.fb_width,
-            machine.gs.fb_height,
-            ColorTargetFormat::Bgra8888,
-            config.gpu_pref.clone(),
-        )
-        .ok();
+        let create_renderer = || {
+            #[cfg(target_os = "linux")]
+            if let Some(window) = config.direct_window {
+                let target =
+                    ps2_gs::vulkan_renderer::WaylandTarget::new(window, |w| w.inner_size().into());
+                return VulkanGsRenderer::new_wayland(
+                    machine.gs.fb_width,
+                    machine.gs.fb_height,
+                    config.gpu_pref.clone(),
+                    target,
+                );
+            }
+            VulkanGsRenderer::new_with_gpu(
+                machine.gs.fb_width,
+                machine.gs.fb_height,
+                ColorTargetFormat::Bgra8888,
+                config.gpu_pref.clone(),
+            )
+        };
+        let mut vulkan_renderer = create_renderer()
+            .inspect_err(|e| eprintln!("Vulkan GS: {e}"))
+            .ok();
         if let Some(vk) = &mut vulkan_renderer {
             vk.set_upscale_config(config.upscale_cfg);
         }
@@ -1311,10 +1328,12 @@ impl EmuWorker {
             return;
         };
         self.machine.gs.skip_main_fb_sw_raster = true;
-        if let Err(e) = self
-            .machine
-            .attach_mtvu_mtgs_mode(vk, ps2_gs::MtgsRenderMode::LiveDisplay)
-        {
+        let mode = if self.pacing_mode == PacingMode::Uncapped {
+            ps2_gs::MtgsRenderMode::LiveUncapped
+        } else {
+            ps2_gs::MtgsRenderMode::LiveDisplay
+        };
+        if let Err(e) = self.machine.attach_mtvu_mtgs_mode(vk, mode) {
             self.status_note = format!("MTVU attach fallback: {e}");
             return;
         }
@@ -2076,13 +2095,11 @@ impl EmuWorker {
             self.machine
                 .spu2
                 .drain_audio_stream(&mut self.audio_scratch);
-            if !self.audio_scratch.is_empty() {
-                self.audio_out.push_stereo(&self.audio_scratch);
-            } else if self.machine.spu2.active_voice_count() > 0 {
-                let fallback_samples = self.machine.video_standard().audio_samples_per_frame();
-                let pcm = self.machine.spu2.mix_samples(fallback_samples);
-                self.audio_out.push_stereo(pcm);
-            }
+            // Only the IOP clock advances the SPU2, even during short frames.
+            self.audio_out.push_stereo(
+                &self.audio_scratch,
+                self.pacing_mode == PacingMode::Uncapped,
+            );
         }
         self.frames_in_window += 1;
         let dt = self.last_fps_sample.elapsed().as_secs_f32();

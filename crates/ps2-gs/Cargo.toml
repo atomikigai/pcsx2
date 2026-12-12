@@ -8,5 +8,8 @@ publish.workspace = true
 [dependencies]
 ash.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+raw-window-handle = "0.6"
+
 [lints]
 workspace = true

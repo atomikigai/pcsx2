@@ -1,5 +1,6 @@
 [package]
 name = "ps2-cli"
+default-run = "ps2-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,12 +10,17 @@ publish.workspace = true
 name = "ps2-cli"
 path = "src/main.rs"
 
+[[bin]]
+name = "ps2-mangohud"
+path = "../../scripts/perf/mangohud.rs"
+
 [dependencies]
 clap.workspace = true
 ps2-core.workspace = true
 ps2-gs.workspace = true
 ps2-jit.workspace = true
 ps2-re.workspace = true
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [lints]
 workspace = true

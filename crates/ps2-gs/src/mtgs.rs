@@ -22,13 +22,12 @@ use crate::vulkan_renderer::VulkanGsRenderer;
 
 /// Mid-frame flush threshold (bytes) so the GS/Vulkan thread processes packets in
 /// parallel while the producer is still running the same frame.
-const BATCH_FLUSH_THRESHOLD: usize = 256 * 1024;
+const BATCH_FLUSH_THRESHOLD: usize = 2048 * 1024;
 /// Initial capacity of each recycled command batch buffer.
-const BATCH_INIT_CAP: usize = 512 * 1024;
+const BATCH_INIT_CAP: usize = 4096 * 1024;
 /// Number of pre-allocated recycled batch buffers in flight.
-const BATCH_POOL_SIZE: usize = 16;
-/// Maximum number of queued frames ahead of the GS/Vulkan thread before EE applies
-/// backpressure (matches PCSX2 2-frame pipeline depth).
+const BATCH_POOL_SIZE: usize = 4;
+/// Queue depth for the two-stage pipeline and for paced interactive play.
 pub const MAX_FRAMES_IN_FLIGHT: usize = 2;
 
 const OP_GIF_SLICE: u8 = 1;
@@ -50,6 +49,8 @@ pub enum MtgsRenderMode {
     #[default]
     Headless,
     LiveDisplay,
+    /// Live output with an extra CPU-side slot in the three-stage pipeline.
+    LiveUncapped,
 }
 
 /// Telemetry returned by the `ps2-mtgs-vk` thread after each rendered VBlank frame.
@@ -513,13 +514,17 @@ fn replay_batch(
                             }));
                         }
                     }
-                    MtgsRenderMode::LiveDisplay => {
+                    MtgsRenderMode::LiveDisplay | MtgsRenderMode::LiveUncapped => {
                         let prefer_sw_blit =
                             gs.presentable_fb_blits() > 0 && gs.presentable_draw_calls().len() <= 2;
                         if !prefer_sw_blit && !gs.presentable_draw_calls().is_empty() {
                             if cur_gen != *last_rendered_gen {
                                 let t_g = Instant::now();
-                                let tris = vk.render_scene_pipelined(gs, live_bgra_buf)?;
+                                let tris = if vk.presents_directly() {
+                                    vk.render_scene(gs, None)?
+                                } else {
+                                    vk.render_scene_pipelined(gs, live_bgra_buf)?
+                                };
                                 let gpu_tot_ms = t_g.elapsed().as_secs_f64() * 1000.0;
                                 *last_rendered_gen = cur_gen;
 
@@ -581,10 +586,17 @@ fn replay_batch(
                             let out_h = gs.fb_height.max(1);
                             gs.scanout_bgra(live_bgra_buf);
                             let expected = (out_w as usize) * (out_h as usize) * 4;
-                            let frame = (live_bgra_buf.len() == expected)
-                                .then(|| std::mem::take(live_bgra_buf));
+                            let rendered = live_bgra_buf.len() == expected;
+                            let frame = if rendered && vk.presents_directly() {
+                                vk.resize(out_w, out_h)?;
+                                vk.submit_frame(live_bgra_buf, None)?;
+                                live_bgra_buf.clear();
+                                None
+                            } else {
+                                rendered.then(|| std::mem::take(live_bgra_buf))
+                            };
                             let _ = done_tx.send(Ok(MtgsFrameDone {
-                                rendered: frame.is_some(),
+                                rendered,
                                 prep_ms: 0.0,
                                 hw_gpu_ms: 0.0,
                                 gpu_tot_ms: 0.0,

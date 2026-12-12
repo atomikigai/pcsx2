@@ -89,6 +89,7 @@ struct JitRuntimeCtx {
     lo1_ptr: *mut u64,
     cop0_ptr: *const u32,
     sa_ptr: *const u32,
+    entry_body: usize,
 }
 
 #[repr(C)]
@@ -144,7 +145,6 @@ pub struct NativeJitStats {
 #[derive(Debug, Clone, Copy)]
 struct NativeBlockEntry {
     start_pc: u32,
-    code_offset: usize,
     body_offset: usize,
     end_pc: u32,
     code_hash: u64,
@@ -321,6 +321,7 @@ fn emit_slow_call(em: &mut X86Emitter, pc: u32) {
 /// Tier-2 Bare-Metal x86_64 Dynarec with native loops, register caching, and fastmem.
 pub struct NativeJit {
     code_cache: ExecCodeCache,
+    return_offset: usize,
     l1_lut: Box<[Option<NativeBlockEntry>; L1_CACHE_SLOTS]>,
     l1_dispatch: Box<[DispatchSlot; L1_DISPATCH_SLOTS]>,
     blocks: PcHashMap<NativeBlockEntry>,
@@ -342,6 +343,7 @@ impl NativeJit {
         let cap = code_cache_bytes.max(128 * 1024);
         Ok(Self {
             code_cache: ExecCodeCache::new_split(cap, cap / 2)?,
+            return_offset: 0,
             l1_lut: vec![None; L1_CACHE_SLOTS]
                 .into_boxed_slice()
                 .try_into()
@@ -646,13 +648,14 @@ impl NativeJit {
             lo1_ptr: std::ptr::from_mut(&mut machine.ee.lo1),
             cop0_ptr: machine.ee.cop0.as_ptr(),
             sa_ptr: std::ptr::from_ref(&machine.ee.sa),
+            entry_body: self.code_cache.exec_addr(entry.body_offset),
         };
 
-        // SAFETY: `entry.code_offset` was emitted into `self.code_cache` for this epoch and
-        // `ctx` holds valid pointers to `machine` for the synchronous duration of the call.
+        // SAFETY: The current epoch starts with the shared System V entry at zero.
+        // Both that entry and ctx.entry_body are live until this synchronous call returns.
         unsafe {
             self.code_cache
-                .call_block(entry.code_offset, std::ptr::from_mut(&mut ctx).cast::<u8>());
+                .call_block(0, std::ptr::from_mut(&mut ctx).cast::<u8>());
         }
 
         let block_total_insns = ctx.executed_insns as u64;
@@ -674,6 +677,49 @@ impl NativeJit {
         ctx.executed_insns
     }
 
+    // An entire chain needs one host stack frame. Keep both ends of it out of
+    // the instruction stream between guest blocks, including after a cache reset.
+    fn emit_chain_entry(&mut self) {
+        let mut em = X86Emitter::with_capacity(80);
+        // Prologue: 5 callee-saved pushes -> 48 bytes -> 16-byte stack aligned for System V calls!
+        em.push(Reg64::Rbx);
+        em.push(Reg64::R12);
+        em.push(Reg64::R13);
+        em.push(Reg64::R14);
+        em.push(Reg64::R15);
+
+        em.mov_rr64(Reg64::Rbx, Reg64::Rdi);
+        em.load64(Reg64::R12, Reg64::Rbx, 0); // gpr_ptr
+        em.load64(Reg64::R13, Reg64::Rbx, 8); // ram_ptr (fastmem base)
+        em.load32(Reg64::R14, Reg64::Rbx, 32); // fastmem_limit pinned in R14d!
+        em.load32(Reg64::R15, Reg64::Rbx, 44); // instruction budget pinned in R15d!
+        em.load64(
+            Reg64::Rax,
+            Reg64::Rbx,
+            std::mem::offset_of!(JitRuntimeCtx, entry_body) as i32,
+        );
+        em.jmp_r64(Reg64::Rax);
+
+        self.return_offset = em.pos();
+        // Epilogue: executed_insns = initial_budget - R15d
+        em.load32(Reg64::Rax, Reg64::Rbx, 44);
+        em.sub_rr32(Reg64::Rax, Reg64::R15);
+        em.store32(Reg64::Rbx, 40, Reg64::Rax);
+        em.pop(Reg64::R15);
+        em.pop(Reg64::R14);
+        em.pop(Reg64::R13);
+        em.pop(Reg64::R12);
+        em.pop(Reg64::Rbx);
+        em.ret();
+        let offset = self
+            .code_cache
+            .write_block(em.bytes())
+            .expect("empty code cache fits entry");
+        debug_assert_eq!(offset, 0);
+        self.code_cache
+            .register_perf_symbol(offset, em.pos(), "ee_jit::chain_entry");
+    }
+
     fn compile_native_block(&mut self, machine: &Ps2Machine, start_pc: u32) -> NativeBlockEntry {
         let ir = compile_block(&machine.mem, start_pc, self.max_block_insns);
         // Ensure both hot and cold regions have ample room BEFORE emitting so all hot<->cold
@@ -689,6 +735,9 @@ impl NativeJit {
             self.l1_lut.fill(None);
             self.code_cache.reset();
         }
+        if self.code_cache.next_aligned_offset() == 0 {
+            self.emit_chain_entry();
+        }
         let predicted_base = self.code_cache.next_aligned_offset();
         let cold_base = self.code_cache.next_aligned_cold_offset();
         let mut em = X86Emitter::with_capacity(ir.ops.len() * 16 + 128);
@@ -702,22 +751,6 @@ impl NativeJit {
             }),
         };
         let mut reg_cache = RegCache::default();
-
-        // Prologue: 5 callee-saved pushes -> 48 bytes -> 16-byte stack aligned for System V calls!
-        em.push(Reg64::Rbx);
-        em.push(Reg64::R12);
-        em.push(Reg64::R13);
-        em.push(Reg64::R14);
-        em.push(Reg64::R15);
-
-        em.mov_rr64(Reg64::Rbx, Reg64::Rdi);
-        em.load64(Reg64::R12, Reg64::Rbx, 0); // gpr_ptr
-        em.load64(Reg64::R13, Reg64::Rbx, 8); // ram_ptr (fastmem base)
-        em.load32(Reg64::R14, Reg64::Rbx, 32); // fastmem_limit pinned in R14d!
-        em.load32(Reg64::R15, Reg64::Rbx, 44); // instruction budget pinned in R15d!
-
-        // Loop / Cross-block chain entry anchor (post-prologue!)
-        let loop_body_pos = em.pos();
 
         let mut native_ops = 0u64;
         let mut fallback_ops = 0u64;
@@ -756,7 +789,7 @@ impl NativeJit {
             if target_pc == start_pc {
                 stats.self_chained_loops += 1;
                 em.cmp_ri32(Reg64::R15, 0);
-                em.jcc_to(Jcc::G, loop_body_pos);
+                em.jcc_to(Jcc::G, 0);
             } else if let Some(target_entry) = blocks.get(&target_pc)
                 && target_entry.chainable
             {
@@ -858,8 +891,24 @@ impl NativeJit {
                 likely,
             } => {
                 uses_native_next_pc = true;
-                // Load branch operands into scratch regs BEFORE flushing so `flush_all` never
-                // disturbs EFLAGS and we can branch directly to linked taken/fallthrough blocks!
+                // A pure, independent integer delay slot can run before the
+                // compare. Both paths then chain without storing/reloading PC.
+                let delay_op = match delay_op {
+                    Some(ds) if !likely && independent_delay_slot(ds, rs, rt) => {
+                        emit_ir_op(
+                            &mut em,
+                            &mut cold,
+                            &mut reg_cache,
+                            ds,
+                            &mut native_ops,
+                            &mut fallback_ops,
+                        );
+                        None
+                    }
+                    other => other,
+                };
+                // flush_all emits only stores. The cached operands remain live
+                // in the host registers through the compare.
                 let jcc = match cond {
                     BranchCond::FpuFalse | BranchCond::FpuTrue => {
                         em.load64(Reg64::R10, Reg64::Rbx, 80); // fcr31_ptr
@@ -875,20 +924,18 @@ impl NativeJit {
                         }
                     }
                     _ => {
-                        let rs_h = reg_cache.read_gpr(&mut em, rs);
-                        em.mov_rr64(Reg64::Rax, rs_h);
-                        if matches!(cond, BranchCond::Eq | BranchCond::Ne) {
-                            let rt_h = reg_cache.read_gpr(&mut em, rt);
-                            em.mov_rr64(Reg64::Rcx, rt_h);
-                            if likely || delay_op.is_none() {
-                                reg_cache.flush_all(&mut em);
-                            }
-                            em.cmp_rr64(Reg64::Rax, Reg64::Rcx);
+                        let equality = matches!(cond, BranchCond::Eq | BranchCond::Ne);
+                        let lhs = if equality && rs == 0 { rt } else { rs };
+                        let left = reg_cache.read_gpr(&mut em, lhs);
+                        let right = (equality && rs != 0 && rt != 0)
+                            .then(|| reg_cache.read_gpr(&mut em, rt));
+                        if likely || delay_op.is_none() {
+                            reg_cache.flush_all(&mut em);
+                        }
+                        if let Some(right) = right {
+                            em.cmp_rr64(left, right);
                         } else {
-                            if likely || delay_op.is_none() {
-                                reg_cache.flush_all(&mut em);
-                            }
-                            em.test_rr64(Reg64::Rax, Reg64::Rax);
+                            em.test_rr64(left, left);
                         }
                         match cond {
                             BranchCond::Eq => Jcc::E,
@@ -901,8 +948,9 @@ impl NativeJit {
                         }
                     }
                 };
-                if likely {
-                    // Branch-Likely (`BEQL`/`BNEL`/`BC1TL`/etc.): execute delay slot ONLY if taken!
+                if likely || delay_op.is_none() {
+                    // A remaining slot here belongs to a likely branch and
+                    // executes only on the taken path.
                     let taken_jump = em.jcc_rel32(jcc);
                     emit_direct_link(
                         &mut em,
@@ -925,29 +973,6 @@ impl NativeJit {
                         );
                         reg_cache.flush_all(&mut em);
                     }
-                    emit_direct_link(
-                        &mut em,
-                        taken_pc,
-                        &self.blocks,
-                        &mut self.stats,
-                        &mut new_pending_links,
-                    );
-                    em.store32_imm(Reg64::Rbx, 36, taken_pc);
-                    em.patch_here(after_cond);
-                    native_ops += 1;
-                } else if delay_op.is_none() {
-                    // Common NOP delay slot: zero `[rbx+36]` traffic on direct-linked fast paths!
-                    let taken_jump = em.jcc_rel32(jcc);
-                    emit_direct_link(
-                        &mut em,
-                        fallthrough_pc,
-                        &self.blocks,
-                        &mut self.stats,
-                        &mut new_pending_links,
-                    );
-                    em.store32_imm(Reg64::Rbx, 36, fallthrough_pc);
-                    let after_cond = em.jmp_rel32();
-                    em.patch_here(taken_jump);
                     emit_direct_link(
                         &mut em,
                         taken_pc,
@@ -1029,16 +1054,7 @@ impl NativeJit {
             em.patch_here(lut_miss);
         }
 
-        // Epilogue: executed_insns = initial_budget - R15d
-        em.load32(Reg64::Rax, Reg64::Rbx, 44);
-        em.sub_rr32(Reg64::Rax, Reg64::R15);
-        em.store32(Reg64::Rbx, 40, Reg64::Rax);
-        em.pop(Reg64::R15);
-        em.pop(Reg64::R14);
-        em.pop(Reg64::R13);
-        em.pop(Reg64::R12);
-        em.pop(Reg64::Rbx);
-        em.ret();
+        em.jmp_abs_cache_offset(predicted_base, self.return_offset);
 
         let code = em.bytes();
         let code_offset = self
@@ -1071,7 +1087,7 @@ impl NativeJit {
         self.stats.fallback_ops_emitted += fallback_ops;
         self.stats.reg_cache_hits += reg_cache.hits;
 
-        let body_offset = code_offset + loop_body_pos;
+        let body_offset = code_offset;
         for (tgt_pc, patch_off) in new_pending_links {
             self.pending_links
                 .entry(tgt_pc)
@@ -1089,7 +1105,6 @@ impl NativeJit {
         let code_hash = Self::hash_guest_words(machine, start_pc, word_count);
         NativeBlockEntry {
             start_pc,
-            code_offset,
             body_offset,
             end_pc: ir.end_pc,
             code_hash,
@@ -1111,26 +1126,101 @@ struct ColdStubs {
     spr_bases: u32,
 }
 
-/// Inline scratchpad test for accesses whose base register pointed into scratchpad (`Rax` = guest address). On a hit it falls
-/// through with `Rax` = scratchpad base and `Rcx` = offset; the returned patches go to the
-/// generic RAM/cold path with `Rax` intact. Same bounds as the cold stub's scratchpad branch.
-fn emit_spr_stack_check(
-    em: &mut X86Emitter,
-    cold: &ColdStubs,
-    base: u8,
-) -> Option<[crate::x86_emitter::PatchRel32; 2]> {
-    if (cold.spr_bases >> (base & 31)) & 1 == 0 {
-        return None;
+// LEA truncates to the low 32 bits, matching guest address wraparound without
+// a separate register copy and add. A zero displacement needs only the copy.
+fn emit_address(em: &mut X86Emitter, base: Reg64, offset: i32) {
+    if offset == 0 {
+        em.mov_rr32(Reg64::Rax, base);
+    } else {
+        em.lea32(Reg64::Rax, base, offset);
     }
-    em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-    em.sub_ri32(Reg64::Rcx, 0x7000_0000);
-    em.cmp_ri32(Reg64::Rcx, 0x3FF0);
-    let out_of_range = em.jae_rel32();
-    // Fastmem off (`R14` = 0) keeps every access on the slow helper, as in the cold stub.
-    em.test_rr64(Reg64::R14, Reg64::R14);
-    let fastmem_off = em.jcc_rel32(Jcc::E);
-    em.load64(Reg64::Rax, Reg64::Rbx, 88);
-    Some([out_of_range, fastmem_off])
+}
+
+/// Emit one guarded access to RAM or scratchpad. EAX contains the guest
+/// address (zero extended). The common path only checks the predicted region.
+/// Both RAM alias ranges and a wrong prediction rejoin the same load/store.
+/// On a miss, fall through in the cold stream to the caller's interpreter stub.
+fn emit_fastmem(
+    em: &mut X86Emitter,
+    cold: &mut ColdStubs,
+    base: u8,
+    access: impl Fn(&mut X86Emitter, Reg64, Reg64),
+) -> usize {
+    let scratch = cold.spr_bases & (1 << base) != 0;
+    let miss = cold.cold_base + cold.em.pos();
+    if scratch {
+        em.lea32(Reg64::Rcx, Reg64::Rax, -0x7000_0000);
+        em.cmp_ri32(Reg64::Rcx, 0x3ff0);
+        em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, miss);
+        em.test_rr64(Reg64::R14, Reg64::R14);
+        em.jcc_abs_cache_offset(Jcc::E, cold.hot_base, miss);
+        em.load64(Reg64::Rax, Reg64::Rbx, 88);
+    } else {
+        em.cmp_rr32(Reg64::Rax, Reg64::R14);
+        em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, miss);
+    }
+    let hit = cold.hot_base + em.pos();
+    if scratch {
+        access(em, Reg64::Rax, Reg64::Rcx);
+    } else {
+        access(em, Reg64::R13, Reg64::Rax);
+    }
+    let resume = cold.hot_base + em.pos();
+
+    let stub = &mut cold.em;
+    // R14 is zero when the TLB is not an identity mapping. Never bypass
+    // the interpreter then, even for a predicted scratchpad access.
+    stub.test_rr64(Reg64::R14, Reg64::R14);
+    let disabled = stub.jcc_rel32(Jcc::E);
+    stub.mov_rr32(Reg64::Rcx, Reg64::Rax);
+    stub.and_ri32(Reg64::Rcx, 0x5fff_ffff);
+    stub.cmp_rr32(Reg64::Rcx, Reg64::R14);
+    let alias = stub.jcc_rel32(Jcc::B);
+    stub.lea32(Reg64::Rcx, Reg64::Rax, -0x3000_0000);
+    stub.cmp_rr32(Reg64::Rcx, Reg64::R14);
+    let outside_ram = stub.jae_rel32();
+    stub.patch_here(alias);
+    if scratch {
+        stub.mov_rr64(Reg64::Rax, Reg64::R13);
+    } else {
+        stub.mov_rr32(Reg64::Rax, Reg64::Rcx);
+    }
+    stub.jmp_abs_cache_offset(cold.cold_base, hit);
+    stub.patch_here(outside_ram);
+    if !scratch {
+        stub.sub_ri32(Reg64::Rax, 0x7000_0000);
+        stub.cmp_ri32(Reg64::Rax, 0x3ff0);
+        let outside_spr = stub.jae_rel32();
+        stub.load64(Reg64::Rcx, Reg64::Rbx, 88);
+        access(stub, Reg64::Rcx, Reg64::Rax);
+        stub.jmp_abs_cache_offset(cold.cold_base, resume);
+        stub.patch_here(outside_spr);
+    }
+    stub.patch_here(disabled);
+    resume
+}
+
+/// Restrict scheduling to operations with a single GPR result and no
+/// exception, memory access or change to the floating-point condition.
+fn independent_delay_slot(op: IrOp, rs: u8, rt: u8) -> bool {
+    let dst = match op {
+        IrOp::Const32 { dst, .. }
+        | IrOp::AddI32 { dst, .. }
+        | IrOp::Add32 { dst, .. }
+        | IrOp::Sub32 { dst, .. }
+        | IrOp::Add64 { dst, .. }
+        | IrOp::Sub64 { dst, .. }
+        | IrOp::And64 { dst, .. }
+        | IrOp::Or64 { dst, .. }
+        | IrOp::Xor64 { dst, .. }
+        | IrOp::AndI64 { dst, .. }
+        | IrOp::OrI64 { dst, .. }
+        | IrOp::XorI64 { dst, .. }
+        | IrOp::Shl32 { dst, .. }
+        | IrOp::Shr32 { dst, .. } => dst,
+        _ => return false,
+    };
+    dst != rs && dst != rt
 }
 
 fn emit_ir_op(
@@ -1149,11 +1239,9 @@ fn emit_ir_op(
         }
         IrOp::AddI32 { dst, src, imm } => {
             let s = rc.read_gpr(em, src);
-            em.mov_rr64(Reg64::Rax, s);
-            em.add_ri32(Reg64::Rax, imm);
-            em.movsxd_rr(Reg64::Rax, Reg64::Rax);
             let d = rc.write_gpr(em, dst);
-            em.mov_rr64(d, Reg64::Rax);
+            em.lea32(d, s, imm);
+            em.movsxd_rr(d, d);
             *native_ops += 1;
         }
         IrOp::Add32 { dst, lhs, rhs } => {
@@ -1161,9 +1249,8 @@ fn emit_ir_op(
             em.mov_rr64(Reg64::Rax, l);
             let r = rc.read_gpr(em, rhs);
             em.add_rr32(Reg64::Rax, r);
-            em.movsxd_rr(Reg64::Rax, Reg64::Rax);
             let d = rc.write_gpr(em, dst);
-            em.mov_rr64(d, Reg64::Rax);
+            em.movsxd_rr(d, Reg64::Rax);
             *native_ops += 1;
         }
         IrOp::Sub32 { dst, lhs, rhs } => {
@@ -1171,9 +1258,8 @@ fn emit_ir_op(
             em.mov_rr64(Reg64::Rax, l);
             let r = rc.read_gpr(em, rhs);
             em.sub_rr32(Reg64::Rax, r);
-            em.movsxd_rr(Reg64::Rax, Reg64::Rax);
             let d = rc.write_gpr(em, dst);
-            em.mov_rr64(d, Reg64::Rax);
+            em.movsxd_rr(d, Reg64::Rax);
             *native_ops += 1;
         }
         IrOp::Add64 { dst, lhs, rhs } => {
@@ -1498,46 +1584,10 @@ fn emit_ir_op(
             offset,
         } => {
             let b = rc.read_gpr(em, base);
-            em.mov_rr32(Reg64::Rax, b);
-            if offset != 0 {
-                em.add_ri32(Reg64::Rax, offset as i32);
-            }
-            let spr_done = emit_spr_stack_check(em, cold, base).map(|misses| {
-                em.load32_sx_indexed(Reg64::Rdx, Reg64::Rax, Reg64::Rcx);
-                let done = em.jmp_rel32();
-                for m in misses {
-                    em.patch_here(m);
-                }
-                done
+            emit_address(em, b, offset as i32);
+            let resume = emit_fastmem(em, cold, base, |em, ptr, index| {
+                em.load32_sx_indexed(Reg64::Rdx, ptr, index);
             });
-            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
-            em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            let cold_entry = cold.cold_base + cold.em.pos();
-            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
-            let ram_hit = cold.hot_base + em.pos();
-            em.load32_sx_indexed(Reg64::Rdx, Reg64::R13, Reg64::Rcx);
-            let resume = cold.hot_base + em.pos();
-            if let Some(done) = spr_done {
-                em.patch_here(done);
-            }
-            // Out-of-line cold stub (upper 16 MiB)
-            cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
-            cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            cold.em
-                .jcc_abs_cache_offset(Jcc::B, cold.cold_base, ram_hit);
-            cold.em.test_rr64(Reg64::R14, Reg64::R14);
-            let spr_miss0 = cold.em.jcc_rel32(Jcc::E);
-            cold.em.sub_ri32(Reg64::Rax, 0x7000_0000);
-            cold.em.cmp_ri32(Reg64::Rax, 0x3FF0);
-            let spr_miss1 = cold.em.jae_rel32();
-            cold.em.load64(Reg64::Rcx, Reg64::Rbx, 88);
-            cold.em
-                .load32_sx_indexed(Reg64::Rdx, Reg64::Rcx, Reg64::Rax);
-            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
-            cold.em.patch_here(spr_miss0);
-            cold.em.patch_here(spr_miss1);
             rc.emit_cold_spill(&mut cold.em);
             emit_slow_call(&mut cold.em, pc);
             cold.em.load64(Reg64::Rdx, Reg64::R12, (dst as i32) * 16);
@@ -1554,45 +1604,11 @@ fn emit_ir_op(
             offset,
         } => {
             let b = rc.read_gpr(em, base);
-            em.mov_rr32(Reg64::Rax, b);
-            if offset != 0 {
-                em.add_ri32(Reg64::Rax, offset as i32);
-            }
+            emit_address(em, b, offset as i32);
             let s = rc.read_gpr(em, src);
-            let spr_done = emit_spr_stack_check(em, cold, base).map(|misses| {
-                em.store32_indexed(Reg64::Rax, Reg64::Rcx, s);
-                let done = em.jmp_rel32();
-                for m in misses {
-                    em.patch_here(m);
-                }
-                done
+            let resume = emit_fastmem(em, cold, base, |em, ptr, index| {
+                em.store32_indexed(ptr, index, s);
             });
-            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
-            em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            let cold_entry = cold.cold_base + cold.em.pos();
-            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
-            let ram_hit = cold.hot_base + em.pos();
-            em.store32_indexed(Reg64::R13, Reg64::Rcx, s);
-            let resume = cold.hot_base + em.pos();
-            if let Some(done) = spr_done {
-                em.patch_here(done);
-            }
-            cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
-            cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            cold.em
-                .jcc_abs_cache_offset(Jcc::B, cold.cold_base, ram_hit);
-            cold.em.test_rr64(Reg64::R14, Reg64::R14);
-            let spr_miss0 = cold.em.jcc_rel32(Jcc::E);
-            cold.em.sub_ri32(Reg64::Rax, 0x7000_0000);
-            cold.em.cmp_ri32(Reg64::Rax, 0x3FF0);
-            let spr_miss1 = cold.em.jae_rel32();
-            cold.em.load64(Reg64::Rcx, Reg64::Rbx, 88);
-            cold.em.store32_indexed(Reg64::Rcx, Reg64::Rax, s);
-            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
-            cold.em.patch_here(spr_miss0);
-            cold.em.patch_here(spr_miss1);
             rc.emit_cold_spill(&mut cold.em);
             emit_slow_call(&mut cold.em, pc);
             rc.emit_cold_reload(&mut cold.em);
@@ -1606,44 +1622,10 @@ fn emit_ir_op(
             offset,
         } => {
             let b = rc.read_gpr(em, base);
-            em.mov_rr32(Reg64::Rax, b);
-            if offset != 0 {
-                em.add_ri32(Reg64::Rax, offset as i32);
-            }
-            let spr_done = emit_spr_stack_check(em, cold, base).map(|misses| {
-                em.load64_indexed(Reg64::Rdx, Reg64::Rax, Reg64::Rcx);
-                let done = em.jmp_rel32();
-                for m in misses {
-                    em.patch_here(m);
-                }
-                done
+            emit_address(em, b, offset as i32);
+            let resume = emit_fastmem(em, cold, base, |em, ptr, index| {
+                em.load64_indexed(Reg64::Rdx, ptr, index);
             });
-            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
-            em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            let cold_entry = cold.cold_base + cold.em.pos();
-            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
-            let ram_hit = cold.hot_base + em.pos();
-            em.load64_indexed(Reg64::Rdx, Reg64::R13, Reg64::Rcx);
-            let resume = cold.hot_base + em.pos();
-            if let Some(done) = spr_done {
-                em.patch_here(done);
-            }
-            cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
-            cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            cold.em
-                .jcc_abs_cache_offset(Jcc::B, cold.cold_base, ram_hit);
-            cold.em.test_rr64(Reg64::R14, Reg64::R14);
-            let spr_miss0 = cold.em.jcc_rel32(Jcc::E);
-            cold.em.sub_ri32(Reg64::Rax, 0x7000_0000);
-            cold.em.cmp_ri32(Reg64::Rax, 0x3FF0);
-            let spr_miss1 = cold.em.jae_rel32();
-            cold.em.load64(Reg64::Rcx, Reg64::Rbx, 88);
-            cold.em.load64_indexed(Reg64::Rdx, Reg64::Rcx, Reg64::Rax);
-            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
-            cold.em.patch_here(spr_miss0);
-            cold.em.patch_here(spr_miss1);
             rc.emit_cold_spill(&mut cold.em);
             emit_slow_call(&mut cold.em, pc);
             cold.em.load64(Reg64::Rdx, Reg64::R12, (dst as i32) * 16);
@@ -1660,45 +1642,11 @@ fn emit_ir_op(
             offset,
         } => {
             let b = rc.read_gpr(em, base);
-            em.mov_rr32(Reg64::Rax, b);
-            if offset != 0 {
-                em.add_ri32(Reg64::Rax, offset as i32);
-            }
+            emit_address(em, b, offset as i32);
             let s = rc.read_gpr(em, src);
-            let spr_done = emit_spr_stack_check(em, cold, base).map(|misses| {
-                em.store64_indexed(Reg64::Rax, Reg64::Rcx, s);
-                let done = em.jmp_rel32();
-                for m in misses {
-                    em.patch_here(m);
-                }
-                done
+            let resume = emit_fastmem(em, cold, base, |em, ptr, index| {
+                em.store64_indexed(ptr, index, s);
             });
-            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
-            em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            let cold_entry = cold.cold_base + cold.em.pos();
-            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
-            let ram_hit = cold.hot_base + em.pos();
-            em.store64_indexed(Reg64::R13, Reg64::Rcx, s);
-            let resume = cold.hot_base + em.pos();
-            if let Some(done) = spr_done {
-                em.patch_here(done);
-            }
-            cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
-            cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            cold.em
-                .jcc_abs_cache_offset(Jcc::B, cold.cold_base, ram_hit);
-            cold.em.test_rr64(Reg64::R14, Reg64::R14);
-            let spr_miss0 = cold.em.jcc_rel32(Jcc::E);
-            cold.em.sub_ri32(Reg64::Rax, 0x7000_0000);
-            cold.em.cmp_ri32(Reg64::Rax, 0x3FF0);
-            let spr_miss1 = cold.em.jae_rel32();
-            cold.em.load64(Reg64::Rcx, Reg64::Rbx, 88);
-            cold.em.store64_indexed(Reg64::Rcx, Reg64::Rax, s);
-            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
-            cold.em.patch_here(spr_miss0);
-            cold.em.patch_here(spr_miss1);
             rc.emit_cold_spill(&mut cold.em);
             emit_slow_call(&mut cold.em, pc);
             rc.emit_cold_reload(&mut cold.em);
@@ -1717,43 +1665,10 @@ fn emit_ir_op(
                 em.add_ri32(Reg64::Rax, offset as i32);
             }
             em.and_ri32(Reg64::Rax, !0xF);
-            let spr_done = emit_spr_stack_check(em, cold, base).map(|misses| {
-                em.movdqu_load_indexed(0, Reg64::Rax, Reg64::Rcx);
+            let resume = emit_fastmem(em, cold, base, |em, ptr, index| {
+                em.movdqu_load_indexed(0, ptr, index);
                 em.movdqu_store(Reg64::R12, (dst as i32) * 16, 0);
-                let done = em.jmp_rel32();
-                for m in misses {
-                    em.patch_here(m);
-                }
-                done
             });
-            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
-            em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            let cold_entry = cold.cold_base + cold.em.pos();
-            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
-            let ram_hit = cold.hot_base + em.pos();
-            em.movdqu_load_indexed(0, Reg64::R13, Reg64::Rcx);
-            em.movdqu_store(Reg64::R12, (dst as i32) * 16, 0);
-            let resume = cold.hot_base + em.pos();
-            if let Some(done) = spr_done {
-                em.patch_here(done);
-            }
-            cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
-            cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            cold.em
-                .jcc_abs_cache_offset(Jcc::B, cold.cold_base, ram_hit);
-            cold.em.test_rr64(Reg64::R14, Reg64::R14);
-            let spr_miss0 = cold.em.jcc_rel32(Jcc::E);
-            cold.em.sub_ri32(Reg64::Rax, 0x7000_0000);
-            cold.em.cmp_ri32(Reg64::Rax, 0x3FF0);
-            let spr_miss1 = cold.em.jae_rel32();
-            cold.em.load64(Reg64::Rcx, Reg64::Rbx, 88);
-            cold.em.movdqu_load_indexed(0, Reg64::Rcx, Reg64::Rax);
-            cold.em.movdqu_store(Reg64::R12, (dst as i32) * 16, 0);
-            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
-            cold.em.patch_here(spr_miss0);
-            cold.em.patch_here(spr_miss1);
             emit_slow_call(&mut cold.em, pc);
             cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
             *native_ops += 1;
@@ -1770,43 +1685,10 @@ fn emit_ir_op(
                 em.add_ri32(Reg64::Rax, offset as i32);
             }
             em.and_ri32(Reg64::Rax, !0xF);
-            let spr_done = emit_spr_stack_check(em, cold, base).map(|misses| {
+            let resume = emit_fastmem(em, cold, base, |em, ptr, index| {
                 em.movdqu_load(0, Reg64::R12, (src as i32) * 16);
-                em.movdqu_store_indexed(Reg64::Rax, Reg64::Rcx, 0);
-                let done = em.jmp_rel32();
-                for m in misses {
-                    em.patch_here(m);
-                }
-                done
+                em.movdqu_store_indexed(ptr, index, 0);
             });
-            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
-            em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            let cold_entry = cold.cold_base + cold.em.pos();
-            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
-            let ram_hit = cold.hot_base + em.pos();
-            em.movdqu_load(0, Reg64::R12, (src as i32) * 16);
-            em.movdqu_store_indexed(Reg64::R13, Reg64::Rcx, 0);
-            let resume = cold.hot_base + em.pos();
-            if let Some(done) = spr_done {
-                em.patch_here(done);
-            }
-            cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
-            cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            cold.em
-                .jcc_abs_cache_offset(Jcc::B, cold.cold_base, ram_hit);
-            cold.em.test_rr64(Reg64::R14, Reg64::R14);
-            let spr_miss0 = cold.em.jcc_rel32(Jcc::E);
-            cold.em.sub_ri32(Reg64::Rax, 0x7000_0000);
-            cold.em.cmp_ri32(Reg64::Rax, 0x3FF0);
-            let spr_miss1 = cold.em.jae_rel32();
-            cold.em.load64(Reg64::Rcx, Reg64::Rbx, 88);
-            cold.em.movdqu_load(0, Reg64::R12, (src as i32) * 16);
-            cold.em.movdqu_store_indexed(Reg64::Rcx, Reg64::Rax, 0);
-            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
-            cold.em.patch_here(spr_miss0);
-            cold.em.patch_here(spr_miss1);
             emit_slow_call(&mut cold.em, pc);
             cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
             *native_ops += 1;
@@ -1912,50 +1794,12 @@ fn emit_ir_op(
             offset,
         } => {
             let b = rc.read_gpr(em, base);
-            em.mov_rr32(Reg64::Rax, b);
-            if offset != 0 {
-                em.add_ri32(Reg64::Rax, offset as i32);
-            }
-            let spr_done = emit_spr_stack_check(em, cold, base).map(|misses| {
-                em.load32_indexed(Reg64::Rdx, Reg64::Rax, Reg64::Rcx);
+            emit_address(em, b, offset as i32);
+            let resume = emit_fastmem(em, cold, base, |em, ptr, index| {
+                em.load32_indexed(Reg64::Rdx, ptr, index);
                 em.load64(Reg64::R10, Reg64::Rbx, 48);
                 em.store32(Reg64::R10, (ft as i32) * 4, Reg64::Rdx);
-                let done = em.jmp_rel32();
-                for m in misses {
-                    em.patch_here(m);
-                }
-                done
             });
-            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
-            em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            let cold_entry = cold.cold_base + cold.em.pos();
-            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
-            let ram_hit = cold.hot_base + em.pos();
-            em.load32_indexed(Reg64::Rdx, Reg64::R13, Reg64::Rcx);
-            em.load64(Reg64::R10, Reg64::Rbx, 48);
-            em.store32(Reg64::R10, (ft as i32) * 4, Reg64::Rdx);
-            let resume = cold.hot_base + em.pos();
-            if let Some(done) = spr_done {
-                em.patch_here(done);
-            }
-            cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
-            cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            cold.em
-                .jcc_abs_cache_offset(Jcc::B, cold.cold_base, ram_hit);
-            cold.em.test_rr64(Reg64::R14, Reg64::R14);
-            let spr_miss0 = cold.em.jcc_rel32(Jcc::E);
-            cold.em.sub_ri32(Reg64::Rax, 0x7000_0000);
-            cold.em.cmp_ri32(Reg64::Rax, 0x3FF0);
-            let spr_miss1 = cold.em.jae_rel32();
-            cold.em.load64(Reg64::Rcx, Reg64::Rbx, 88);
-            cold.em.load32_indexed(Reg64::Rdx, Reg64::Rcx, Reg64::Rax);
-            cold.em.load64(Reg64::R10, Reg64::Rbx, 48);
-            cold.em.store32(Reg64::R10, (ft as i32) * 4, Reg64::Rdx);
-            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
-            cold.em.patch_here(spr_miss0);
-            cold.em.patch_here(spr_miss1);
             rc.emit_cold_spill(&mut cold.em);
             emit_slow_call(&mut cold.em, pc);
             rc.emit_cold_reload(&mut cold.em);
@@ -1969,50 +1813,12 @@ fn emit_ir_op(
             offset,
         } => {
             let b = rc.read_gpr(em, base);
-            em.mov_rr32(Reg64::Rax, b);
-            if offset != 0 {
-                em.add_ri32(Reg64::Rax, offset as i32);
-            }
-            let spr_done = emit_spr_stack_check(em, cold, base).map(|misses| {
+            emit_address(em, b, offset as i32);
+            let resume = emit_fastmem(em, cold, base, |em, ptr, index| {
                 em.load64(Reg64::R10, Reg64::Rbx, 48);
                 em.load32(Reg64::Rdx, Reg64::R10, (ft as i32) * 4);
-                em.store32_indexed(Reg64::Rax, Reg64::Rcx, Reg64::Rdx);
-                let done = em.jmp_rel32();
-                for m in misses {
-                    em.patch_here(m);
-                }
-                done
+                em.store32_indexed(ptr, index, Reg64::Rdx);
             });
-            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
-            em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            let cold_entry = cold.cold_base + cold.em.pos();
-            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
-            let ram_hit = cold.hot_base + em.pos();
-            em.load64(Reg64::R10, Reg64::Rbx, 48);
-            em.load32(Reg64::Rdx, Reg64::R10, (ft as i32) * 4);
-            em.store32_indexed(Reg64::R13, Reg64::Rcx, Reg64::Rdx);
-            let resume = cold.hot_base + em.pos();
-            if let Some(done) = spr_done {
-                em.patch_here(done);
-            }
-            cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
-            cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            cold.em
-                .jcc_abs_cache_offset(Jcc::B, cold.cold_base, ram_hit);
-            cold.em.test_rr64(Reg64::R14, Reg64::R14);
-            let spr_miss0 = cold.em.jcc_rel32(Jcc::E);
-            cold.em.sub_ri32(Reg64::Rax, 0x7000_0000);
-            cold.em.cmp_ri32(Reg64::Rax, 0x3FF0);
-            let spr_miss1 = cold.em.jae_rel32();
-            cold.em.load64(Reg64::Rcx, Reg64::Rbx, 88);
-            cold.em.load64(Reg64::R10, Reg64::Rbx, 48);
-            cold.em.load32(Reg64::Rdx, Reg64::R10, (ft as i32) * 4);
-            cold.em.store32_indexed(Reg64::Rcx, Reg64::Rax, Reg64::Rdx);
-            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
-            cold.em.patch_here(spr_miss0);
-            cold.em.patch_here(spr_miss1);
             rc.emit_cold_spill(&mut cold.em);
             emit_slow_call(&mut cold.em, pc);
             rc.emit_cold_reload(&mut cold.em);
@@ -2164,49 +1970,14 @@ fn emit_ir_op(
             offset,
         } => {
             let b = rc.read_gpr(em, base);
-            em.mov_rr32(Reg64::Rax, b);
-            if offset != 0 {
-                em.add_ri32(Reg64::Rax, offset as i32);
-            }
-            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
-            em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            let cold_entry = cold.cold_base + cold.em.pos();
-            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
-            let ram_hit = cold.hot_base + em.pos();
-            match op {
-                IrOp::Lb { .. } => em.load8_sx_indexed(Reg64::Rdx, Reg64::R13, Reg64::Rcx),
-                IrOp::Lbu { .. } => em.load8_zx_indexed(Reg64::Rdx, Reg64::R13, Reg64::Rcx),
-                IrOp::Lh { .. } => em.load16_sx_indexed(Reg64::Rdx, Reg64::R13, Reg64::Rcx),
-                IrOp::Lhu { .. } => em.load16_zx_indexed(Reg64::Rdx, Reg64::R13, Reg64::Rcx),
+            emit_address(em, b, offset as i32);
+            let resume = emit_fastmem(em, cold, base, |em, ptr, index| match op {
+                IrOp::Lb { .. } => em.load8_sx_indexed(Reg64::Rdx, ptr, index),
+                IrOp::Lbu { .. } => em.load8_zx_indexed(Reg64::Rdx, ptr, index),
+                IrOp::Lh { .. } => em.load16_sx_indexed(Reg64::Rdx, ptr, index),
+                IrOp::Lhu { .. } => em.load16_zx_indexed(Reg64::Rdx, ptr, index),
                 _ => unreachable!(),
-            }
-            let resume = cold.hot_base + em.pos();
-            cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
-            cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            cold.em
-                .jcc_abs_cache_offset(Jcc::B, cold.cold_base, ram_hit);
-            cold.em.test_rr64(Reg64::R14, Reg64::R14);
-            let spr_miss0 = cold.em.jcc_rel32(Jcc::E);
-            cold.em.sub_ri32(Reg64::Rax, 0x7000_0000);
-            cold.em.cmp_ri32(Reg64::Rax, 0x3FF0);
-            let spr_miss1 = cold.em.jae_rel32();
-            cold.em.load64(Reg64::Rcx, Reg64::Rbx, 88);
-            match op {
-                IrOp::Lb { .. } => cold.em.load8_sx_indexed(Reg64::Rdx, Reg64::Rcx, Reg64::Rax),
-                IrOp::Lbu { .. } => cold.em.load8_zx_indexed(Reg64::Rdx, Reg64::Rcx, Reg64::Rax),
-                IrOp::Lh { .. } => cold
-                    .em
-                    .load16_sx_indexed(Reg64::Rdx, Reg64::Rcx, Reg64::Rax),
-                IrOp::Lhu { .. } => cold
-                    .em
-                    .load16_zx_indexed(Reg64::Rdx, Reg64::Rcx, Reg64::Rax),
-                _ => unreachable!(),
-            }
-            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
-            cold.em.patch_here(spr_miss0);
-            cold.em.patch_here(spr_miss1);
+            });
             rc.emit_cold_spill(&mut cold.em);
             emit_slow_call(&mut cold.em, pc);
             cold.em.load64(Reg64::Rdx, Reg64::R12, (dst as i32) * 16);
@@ -2229,43 +2000,14 @@ fn emit_ir_op(
             offset,
         } => {
             let b = rc.read_gpr(em, base);
-            em.mov_rr32(Reg64::Rax, b);
-            if offset != 0 {
-                em.add_ri32(Reg64::Rax, offset as i32);
-            }
+            emit_address(em, b, offset as i32);
             let s = rc.read_gpr(em, src);
             em.mov_rr32(Reg64::R10, s);
-            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
-            em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            let cold_entry = cold.cold_base + cold.em.pos();
-            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
-            let ram_hit = cold.hot_base + em.pos();
-            match op {
-                IrOp::Sb { .. } => em.store8_indexed(Reg64::R13, Reg64::Rcx, Reg64::R10),
-                IrOp::Sh { .. } => em.store16_indexed(Reg64::R13, Reg64::Rcx, Reg64::R10),
+            let resume = emit_fastmem(em, cold, base, |em, ptr, index| match op {
+                IrOp::Sb { .. } => em.store8_indexed(ptr, index, Reg64::R10),
+                IrOp::Sh { .. } => em.store16_indexed(ptr, index, Reg64::R10),
                 _ => unreachable!(),
-            }
-            let resume = cold.hot_base + em.pos();
-            cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
-            cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            cold.em
-                .jcc_abs_cache_offset(Jcc::B, cold.cold_base, ram_hit);
-            cold.em.test_rr64(Reg64::R14, Reg64::R14);
-            let spr_miss0 = cold.em.jcc_rel32(Jcc::E);
-            cold.em.sub_ri32(Reg64::Rax, 0x7000_0000);
-            cold.em.cmp_ri32(Reg64::Rax, 0x3FF0);
-            let spr_miss1 = cold.em.jae_rel32();
-            cold.em.load64(Reg64::Rcx, Reg64::Rbx, 88);
-            match op {
-                IrOp::Sb { .. } => cold.em.store8_indexed(Reg64::Rcx, Reg64::Rax, Reg64::R10),
-                IrOp::Sh { .. } => cold.em.store16_indexed(Reg64::Rcx, Reg64::Rax, Reg64::R10),
-                _ => unreachable!(),
-            }
-            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
-            cold.em.patch_here(spr_miss0);
-            cold.em.patch_here(spr_miss1);
+            });
             rc.emit_cold_spill(&mut cold.em);
             emit_slow_call(&mut cold.em, pc);
             rc.emit_cold_reload(&mut cold.em);
@@ -2462,33 +2204,10 @@ fn emit_ir_op(
             offset,
         } => {
             let b = rc.read_gpr(em, base);
-            em.mov_rr32(Reg64::Rax, b);
-            if offset != 0 {
-                em.add_ri32(Reg64::Rax, offset as i32);
-            }
-            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
-            em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            let cold_entry = cold.cold_base + cold.em.pos();
-            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
-            let ram_hit = cold.hot_base + em.pos();
-            em.load32_indexed(Reg64::Rdx, Reg64::R13, Reg64::Rcx);
-            let resume = cold.hot_base + em.pos();
-            cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
-            cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            cold.em
-                .jcc_abs_cache_offset(Jcc::B, cold.cold_base, ram_hit);
-            cold.em.test_rr64(Reg64::R14, Reg64::R14);
-            let spr_miss0 = cold.em.jcc_rel32(Jcc::E);
-            cold.em.sub_ri32(Reg64::Rax, 0x7000_0000);
-            cold.em.cmp_ri32(Reg64::Rax, 0x3FF0);
-            let spr_miss1 = cold.em.jae_rel32();
-            cold.em.load64(Reg64::Rcx, Reg64::Rbx, 88);
-            cold.em.load32_indexed(Reg64::Rdx, Reg64::Rcx, Reg64::Rax);
-            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
-            cold.em.patch_here(spr_miss0);
-            cold.em.patch_here(spr_miss1);
+            emit_address(em, b, offset as i32);
+            let resume = emit_fastmem(em, cold, base, |em, ptr, index| {
+                em.load32_indexed(Reg64::Rdx, ptr, index);
+            });
             rc.emit_cold_spill(&mut cold.em);
             emit_slow_call(&mut cold.em, pc);
             cold.em.load64(Reg64::Rdx, Reg64::R12, (dst as i32) * 16);
@@ -2505,42 +2224,15 @@ fn emit_ir_op(
             offset,
         } => {
             let b = rc.read_gpr(em, base);
-            em.mov_rr32(Reg64::Rax, b);
-            if offset != 0 {
-                em.add_ri32(Reg64::Rax, offset as i32);
-            }
+            emit_address(em, b, offset as i32);
             em.and_ri32(Reg64::Rax, !0xF);
-            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
-            em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            let cold_entry = cold.cold_base + cold.em.pos();
-            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
-            let ram_hit = cold.hot_base + em.pos();
-            if ft != 0 {
-                em.movups_load_indexed(0, Reg64::R13, Reg64::Rcx);
-                em.load64(Reg64::R10, Reg64::Rbx, 104); // vu0_vf_ptr
-                em.movups_store(Reg64::R10, (ft as i32) * 16, 0);
-            }
-            let resume = cold.hot_base + em.pos();
-            cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
-            cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            cold.em
-                .jcc_abs_cache_offset(Jcc::B, cold.cold_base, ram_hit);
-            cold.em.test_rr64(Reg64::R14, Reg64::R14);
-            let spr_miss0 = cold.em.jcc_rel32(Jcc::E);
-            cold.em.sub_ri32(Reg64::Rax, 0x7000_0000);
-            cold.em.cmp_ri32(Reg64::Rax, 0x3FF0);
-            let spr_miss1 = cold.em.jae_rel32();
-            if ft != 0 {
-                cold.em.load64(Reg64::Rcx, Reg64::Rbx, 88);
-                cold.em.movups_load_indexed(0, Reg64::Rcx, Reg64::Rax);
-                cold.em.load64(Reg64::R10, Reg64::Rbx, 104);
-                cold.em.movups_store(Reg64::R10, (ft as i32) * 16, 0);
-            }
-            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
-            cold.em.patch_here(spr_miss0);
-            cold.em.patch_here(spr_miss1);
+            let resume = emit_fastmem(em, cold, base, |em, ptr, index| {
+                if ft != 0 {
+                    em.movups_load_indexed(0, ptr, index);
+                    em.load64(Reg64::R10, Reg64::Rbx, 104); // vu0_vf_ptr
+                    em.movups_store(Reg64::R10, (ft as i32) * 16, 0);
+                }
+            });
             rc.emit_cold_spill(&mut cold.em);
             emit_slow_call(&mut cold.em, pc);
             rc.emit_cold_reload(&mut cold.em);
@@ -2554,38 +2246,13 @@ fn emit_ir_op(
             offset,
         } => {
             let b = rc.read_gpr(em, base);
-            em.mov_rr32(Reg64::Rax, b);
-            if offset != 0 {
-                em.add_ri32(Reg64::Rax, offset as i32);
-            }
+            emit_address(em, b, offset as i32);
             em.and_ri32(Reg64::Rax, !0xF);
-            em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            em.and_ri32(Reg64::Rcx, 0x5FFF_FFFF);
-            em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            let cold_entry = cold.cold_base + cold.em.pos();
-            em.jcc_abs_cache_offset(Jcc::Ae, cold.hot_base, cold_entry);
-            let ram_hit = cold.hot_base + em.pos();
-            em.load64(Reg64::R10, Reg64::Rbx, 104); // vu0_vf_ptr
-            em.movups_load(0, Reg64::R10, (ft as i32) * 16);
-            em.movups_store_indexed(Reg64::R13, Reg64::Rcx, 0);
-            let resume = cold.hot_base + em.pos();
-            cold.em.mov_rr32(Reg64::Rcx, Reg64::Rax);
-            cold.em.sub_ri32(Reg64::Rcx, 0x3000_0000);
-            cold.em.cmp_rr32(Reg64::Rcx, Reg64::R14);
-            cold.em
-                .jcc_abs_cache_offset(Jcc::B, cold.cold_base, ram_hit);
-            cold.em.test_rr64(Reg64::R14, Reg64::R14);
-            let spr_miss0 = cold.em.jcc_rel32(Jcc::E);
-            cold.em.sub_ri32(Reg64::Rax, 0x7000_0000);
-            cold.em.cmp_ri32(Reg64::Rax, 0x3FF0);
-            let spr_miss1 = cold.em.jae_rel32();
-            cold.em.load64(Reg64::Rcx, Reg64::Rbx, 88);
-            cold.em.load64(Reg64::R10, Reg64::Rbx, 104);
-            cold.em.movups_load(0, Reg64::R10, (ft as i32) * 16);
-            cold.em.movups_store_indexed(Reg64::Rcx, Reg64::Rax, 0);
-            cold.em.jmp_abs_cache_offset(cold.cold_base, resume);
-            cold.em.patch_here(spr_miss0);
-            cold.em.patch_here(spr_miss1);
+            let resume = emit_fastmem(em, cold, base, |em, ptr, index| {
+                em.load64(Reg64::R10, Reg64::Rbx, 104); // vu0_vf_ptr
+                em.movups_load(0, Reg64::R10, (ft as i32) * 16);
+                em.movups_store_indexed(ptr, index, 0);
+            });
             rc.emit_cold_spill(&mut cold.em);
             emit_slow_call(&mut cold.em, pc);
             rc.emit_cold_reload(&mut cold.em);
@@ -2731,10 +2398,7 @@ fn emit_ir_op(
             offset,
         } => {
             let b = rc.read_gpr(em, base);
-            em.mov_rr32(Reg64::Rax, b);
-            if offset != 0 {
-                em.add_ri32(Reg64::Rax, offset as i32);
-            }
+            emit_address(em, b, offset as i32);
             let cur = rc.read_gpr(em, dst);
             em.mov_rr32(Reg64::R10, Reg64::Rax);
             em.and_ri32(Reg64::R10, 0x5FFF_FFF8);
@@ -2771,10 +2435,7 @@ fn emit_ir_op(
             offset,
         } => {
             let b = rc.read_gpr(em, base);
-            em.mov_rr32(Reg64::Rax, b);
-            if offset != 0 {
-                em.add_ri32(Reg64::Rax, offset as i32);
-            }
+            emit_address(em, b, offset as i32);
             let cur = rc.read_gpr(em, dst);
             em.mov_rr32(Reg64::R10, Reg64::Rax);
             em.and_ri32(Reg64::R10, 0x5FFF_FFF8);
@@ -2810,10 +2471,7 @@ fn emit_ir_op(
             offset,
         } => {
             let b = rc.read_gpr(em, base);
-            em.mov_rr32(Reg64::Rax, b);
-            if offset != 0 {
-                em.add_ri32(Reg64::Rax, offset as i32);
-            }
+            emit_address(em, b, offset as i32);
             let s = rc.read_gpr(em, src);
             em.mov_rr32(Reg64::R10, Reg64::Rax);
             em.and_ri32(Reg64::R10, 0x5FFF_FFF8);
@@ -2849,10 +2507,7 @@ fn emit_ir_op(
             offset,
         } => {
             let b = rc.read_gpr(em, base);
-            em.mov_rr32(Reg64::Rax, b);
-            if offset != 0 {
-                em.add_ri32(Reg64::Rax, offset as i32);
-            }
+            emit_address(em, b, offset as i32);
             let s = rc.read_gpr(em, src);
             em.mov_rr32(Reg64::R10, Reg64::Rax);
             em.and_ri32(Reg64::R10, 0x5FFF_FFF8);

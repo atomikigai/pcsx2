@@ -5,6 +5,10 @@
 
 use std::collections::VecDeque;
 
+mod playback_state;
+
+const IOP_CYCLES_PER_SAMPLE: u32 = 768;
+
 /// SPU2 Sound RAM capacity: 2 MiB (1,048,576 × 16-bit halfwords).
 pub const SPU2_RAM_SIZE: usize = 2 * 1024 * 1024;
 pub const SPU2_SAMPLE_RATE_HZ: u32 = 48_000;
@@ -144,13 +148,9 @@ const fn decode_spu2_volume(raw: u16) -> i32 {
     }
 }
 
-/// Steps one PS2 SPU2 hardware volume sweep channel (`raw` has bit 15 set) by `n` 48 kHz samples.
+/// Step a hardware volume sweep once, at the sample boundary.
 #[inline]
-fn step_volume_sweep(raw: u16, cur: &mut i32, counter: &mut u32, n: u32) {
-    if (raw & 0x8000) == 0 {
-        *cur = (((raw << 1) as i16) as i32) >> 1;
-        return;
-    }
+fn step_volume_sweep(raw: u16, cur: &mut i32, counter: &mut u32) {
     let exp = (raw & 0x4000) != 0;
     let dec = (raw & 0x2000) != 0;
     let rate = (raw & 0x7F) as u32;
@@ -158,29 +158,25 @@ fn step_volume_sweep(raw: u16, cur: &mut i32, counter: &mut u32, n: u32) {
     if step == 0 {
         return;
     }
-    for _ in 0..n {
-        *counter = counter.wrapping_add(1);
-        if (*counter & mask) == 0 {
-            if dec {
-                let delta = if exp {
-                    ((step * (*cur).abs()) >> 15).min(-1)
-                } else {
-                    step
-                };
-                if *cur > 0 {
-                    *cur = (*cur + delta).max(0);
-                } else if *cur < 0 {
-                    *cur = (*cur - delta).min(0);
-                }
-            } else {
-                let neg_phase = (raw & 0x1000) != 0;
-                if neg_phase {
-                    *cur = (*cur - step).max(-0x3FFF);
-                } else {
-                    *cur = (*cur + step).min(0x3FFF);
-                }
-            }
+    *counter = counter.wrapping_add(1);
+    if (*counter & mask) != 0 {
+        return;
+    }
+    if dec {
+        let delta = if exp {
+            ((step * (*cur).abs()) >> 15).min(-1)
+        } else {
+            step
+        };
+        if *cur > 0 {
+            *cur = (*cur + delta).max(0);
+        } else if *cur < 0 {
+            *cur = (*cur - delta).min(0);
         }
+    } else if (raw & 0x1000) != 0 {
+        *cur = (*cur - step).max(-0x3FFF);
+    } else {
+        *cur = (*cur + step).min(0x3FFF);
     }
 }
 
@@ -464,50 +460,42 @@ impl Spu2Voice {
             return;
         }
         let n = acc_l.len();
-        step_volume_sweep(
-            self.vol_l as u16,
-            &mut self.cur_vol_l,
-            &mut self.vol_cnt_l,
-            n as u32,
-        );
-        step_volume_sweep(
-            self.vol_r as u16,
-            &mut self.cur_vol_r,
-            &mut self.vol_cnt_r,
-            n as u32,
-        );
-        let vl = if mix_l { self.cur_vol_l } else { 0 };
-        let vr = if mix_r { self.cur_vol_r } else { 0 };
-        let step = (self.pitch as u32).min(0x3FFF);
-
-        // Fast silence-skip when both L/R volumes are 0: advance phase & ADSR without mixing!
-        if vl == 0 && vr == 0 {
-            self.advance_samples(ram, n as u32, endx_hit);
-            for _ in 0..n {
-                if !self.active {
-                    break;
-                }
-                self.tick_adsr();
-            }
-            return;
+        if self.vol_l >= 0 {
+            self.cur_vol_l = decode_spu2_volume(self.vol_l as u16);
         }
+        if self.vol_r >= 0 {
+            self.cur_vol_r = decode_spu2_volume(self.vol_r as u16);
+        }
+        let step = (self.pitch as u32).min(0x3FFF);
 
         for i in 0..n {
             if !self.active {
                 break;
             }
-            let idx = ((self.phase >> 12) as usize).min(27);
-            let frac = (self.phase & 0xFFF) as i32;
-            let s0 = if idx == 0 {
-                self.prev_tail as i32
-            } else {
-                self.decoded[idx - 1] as i32
-            };
-            let s1 = self.decoded[idx] as i32;
-            let interp = s0 + (((s1 - s0) * frac) >> 12);
-            let sample = (interp * self.env_level) >> 15;
-            acc_l[i] += (sample * vl) >> 14;
-            acc_r[i] += (sample * vr) >> 14;
+            if self.vol_l < 0 {
+                step_volume_sweep(self.vol_l as u16, &mut self.cur_vol_l, &mut self.vol_cnt_l);
+            }
+            if self.vol_r < 0 {
+                step_volume_sweep(self.vol_r as u16, &mut self.cur_vol_r, &mut self.vol_cnt_r);
+            }
+            let vl = if mix_l { self.cur_vol_l } else { 0 };
+            let vr = if mix_r { self.cur_vol_r } else { 0 };
+            // Muting only skips accumulation. The predictor, loop flags and
+            // envelope must still advance for the next audible sample.
+            if vl != 0 || vr != 0 {
+                let idx = ((self.phase >> 12) as usize).min(27);
+                let frac = (self.phase & 0xFFF) as i32;
+                let s0 = if idx == 0 {
+                    self.prev_tail as i32
+                } else {
+                    self.decoded[idx - 1] as i32
+                };
+                let s1 = self.decoded[idx] as i32;
+                let interp = s0 + (((s1 - s0) * frac) >> 12);
+                let sample = (interp * self.env_level) >> 15;
+                acc_l[i] += (sample * vl) >> 14;
+                acc_r[i] += (sample * vr) >> 14;
+            }
 
             self.tick_adsr();
             if !self.active {
@@ -544,34 +532,6 @@ impl Spu2Voice {
                         self.loop_addr = self.cur_addr;
                     }
                 }
-            }
-        }
-    }
-
-    /// Advances voice playback phase by `sample_count` 48 kHz ticks without full PCM mixing.
-    /// Keeps `cur_addr` (`NAX`), `loop_addr` (`LSAX`), and `endx` hardware-accurate at negligible CPU cost.
-    fn advance_samples(&mut self, ram: &[u8], sample_count: u32, endx_hit: &mut bool) {
-        if !self.active || self.pitch == 0 {
-            return;
-        }
-        let step = (self.pitch as u32).min(0x3FFF);
-        self.phase = self.phase.wrapping_add(step.saturating_mul(sample_count));
-        while (self.phase >> 12) >= 28 {
-            self.phase -= 28 << 12;
-            let flags = ram[((self.cur_addr as usize) + 1) & (SPU2_RAM_SIZE - 1)];
-            self.block_flags = flags;
-            if (flags & 0x04) != 0 {
-                self.loop_addr = self.cur_addr;
-            }
-            if (flags & 0x01) != 0 {
-                *endx_hit = true;
-                self.cur_addr = self.loop_addr & ((SPU2_RAM_SIZE as u32) - 16);
-                if (flags & 0x02) == 0 {
-                    self.active = false;
-                    break;
-                }
-            } else {
-                self.cur_addr = (self.cur_addr + 16) & ((SPU2_RAM_SIZE as u32) - 16);
             }
         }
     }
@@ -624,8 +584,7 @@ pub struct Spu2 {
     mix_buf: Vec<(i16, i16)>,
     /// Live 48 kHz PCM output queue populated sample-accurately during `step_cycles` when enabled.
     stream_buf: Vec<(i16, i16)>,
-    /// Enables real-time sample-accurate PCM mixing inside `step_cycles` (enabled by `ps2-ui`;
-    /// disabled in headless CLI/benchmarks for zero audio overhead).
+    /// Enables PCM output. Muting leaves DMA and emulated voice timing running.
     pub audio_stream_enabled: bool,
     pub sample_cycle_accum: u32,
     pub samples_generated: u64,
@@ -684,8 +643,7 @@ impl Spu2 {
     /// and latches per-frame L/R peak levels for real-time metering.
     pub fn drain_audio_stream(&mut self, out: &mut Vec<(i16, i16)>) {
         out.clear();
-        out.extend_from_slice(&self.stream_buf);
-        self.stream_buf.clear();
+        std::mem::swap(out, &mut self.stream_buf);
         self.last_peak_l = self.frame_peak_l;
         self.last_peak_r = self.frame_peak_r;
         self.last_peak_level = self.frame_peak_l.max(self.frame_peak_r);
@@ -703,24 +661,24 @@ impl Spu2 {
         }
     }
 
-    /// Block-batched 48 kHz stereo mixer: renders `count` samples (`<= 256`) across both SPU2
-    /// cores with voice-outer loop (~20× faster than sample-by-sample) and pushes into `out`.
-    fn mix_block_into_vec(
+    /// The IOP often crosses just one sample boundary. Specialize that case
+    /// so it doesn't initialize 4 KiB of scratch space per sample.
+    fn mix_block_into_vec<const BLOCK: usize>(
         &mut self,
         count: usize,
         out: &mut Vec<(i16, i16)>,
         cap: usize,
     ) -> (u16, u16) {
-        let mut sum_l = [0i32; 256];
-        let mut sum_r = [0i32; 256];
-        let mut core_l = [0i32; 256];
-        let mut core_r = [0i32; 256];
+        let mut sum_l = [0i32; BLOCK];
+        let mut sum_r = [0i32; BLOCK];
+        let mut core_l = [0i32; BLOCK];
+        let mut core_r = [0i32; BLOCK];
         let mut peak_l = 0u16;
         let mut peak_r = 0u16;
 
         let mut remaining = count;
         while remaining > 0 {
-            let chunk = remaining.min(256);
+            let chunk = remaining.min(BLOCK);
             sum_l[..chunk].fill(0);
             sum_r[..chunk].fill(0);
 
@@ -732,8 +690,8 @@ impl Spu2 {
                 //   bit  9 (0x0200) / bit  8 (0x0100): Voice Wet Left / Right
                 //   bit  7 (0x0080) / bit  6 (0x0040): Sound Data (ADMA) Dry Left / Right
                 //   bit  3 (0x0008) / bit  2 (0x0004): External (Core0->Core1) Dry Left / Right
-                let voices_dry_l = (core.mmix & 0x0A00) != 0;
-                let voices_dry_r = (core.mmix & 0x0500) != 0;
+                let voices_dry_l = cap != 0 && (core.mmix & 0x0A00) != 0;
+                let voices_dry_r = cap != 0 && (core.mmix & 0x0500) != 0;
                 for (v_idx, voice) in core.voices.iter_mut().enumerate() {
                     if !voice.active {
                         continue;
@@ -755,6 +713,10 @@ impl Spu2 {
                         core.endx |= bit;
                     }
                 }
+                if cap == 0 {
+                    core.adma_fifo.drain(..chunk.min(core.adma_fifo.len()));
+                    continue;
+                }
                 if !core.adma_fifo.is_empty() {
                     let adma_l_en = (core.mmix & 0x00A0) != 0;
                     let adma_r_en = (core.mmix & 0x0050) != 0;
@@ -772,8 +734,10 @@ impl Spu2 {
                 let ml = decode_spu2_volume(core.master_vol_l as u16);
                 let mr = decode_spu2_volume(core.master_vol_r as u16);
                 for i in 0..chunk {
-                    sum_l[i] += (core_l[i] * ml) >> 14;
-                    sum_r[i] += (core_r[i] * mr) >> 14;
+                    // Saturate the core mix before master gain. A full-scale
+                    // chord can otherwise overflow i32 and invert polarity.
+                    sum_l[i] += (core_l[i].clamp(-32768, 32767) * ml) >> 14;
+                    sum_r[i] += (core_r[i].clamp(-32768, 32767) * mr) >> 14;
                 }
             }
 
@@ -797,7 +761,6 @@ impl Spu2 {
     /// into `stream_buf` using the block-batched voice mixer.
     #[inline]
     pub fn step_cycles(&mut self, iop_cycles: u32) {
-        const IOP_CYCLES_PER_SAMPLE: u32 = 768;
         const MAX_STREAM_SAMPLES: usize = 4800; // 100 ms cap
         self.sample_cycle_accum = self.sample_cycle_accum.saturating_add(iop_cycles);
         if self.sample_cycle_accum < IOP_CYCLES_PER_SAMPLE {
@@ -805,26 +768,26 @@ impl Spu2 {
         }
         let samples = self.sample_cycle_accum / IOP_CYCLES_PER_SAMPLE;
         self.sample_cycle_accum %= IOP_CYCLES_PER_SAMPLE;
+        let mut stream_buf = std::mem::take(&mut self.stream_buf);
+        let cap = if self.audio_stream_enabled {
+            MAX_STREAM_SAMPLES
+        } else {
+            stream_buf.clear();
+            0
+        };
+        let (peak_l, peak_r) = if samples == 1 {
+            self.mix_block_into_vec::<1>(1, &mut stream_buf, cap)
+        } else {
+            self.mix_block_into_vec::<256>(samples as usize, &mut stream_buf, cap)
+        };
+        self.stream_buf = stream_buf;
         if self.audio_stream_enabled {
-            let mut stream_buf = std::mem::take(&mut self.stream_buf);
-            let (peak_l, peak_r) =
-                self.mix_block_into_vec(samples as usize, &mut stream_buf, MAX_STREAM_SAMPLES);
-            self.stream_buf = stream_buf;
             self.frame_peak_l = self.frame_peak_l.max(peak_l);
             self.frame_peak_r = self.frame_peak_r.max(peak_r);
             self.last_peak_level = self.last_peak_level.max(peak_l).max(peak_r);
         } else {
-            for core in self.cores.iter_mut() {
-                for (v_idx, voice) in core.voices.iter_mut().enumerate() {
-                    if voice.active {
-                        let mut endx_hit = false;
-                        voice.advance_samples(&self.ram, samples, &mut endx_hit);
-                        if endx_hit {
-                            core.endx |= 1u32 << v_idx;
-                        }
-                    }
-                }
-            }
+            self.frame_peak_l = 0;
+            self.frame_peak_r = 0;
         }
         self.samples_generated = self.samples_generated.wrapping_add(samples as u64);
     }
@@ -842,7 +805,7 @@ impl Spu2 {
     /// Enqueues a raw 1024-byte PS2 SPU2 Auto-DMA chunk (512 B Left `i16` + 512 B Right `i16`).
     pub fn push_adma_chunk(&mut self, core_idx: usize, chunk_1024: &[u8]) {
         self.adma_chunks_received = self.adma_chunks_received.wrapping_add(1);
-        if !self.audio_stream_enabled || chunk_1024.len() < 1024 {
+        if chunk_1024.len() < 1024 {
             return;
         }
         let fifo = &mut self.cores[core_idx & 1].adma_fifo;
@@ -1166,7 +1129,8 @@ impl Spu2 {
         let mut mix_buf = std::mem::take(&mut self.mix_buf);
         mix_buf.clear();
         mix_buf.reserve(sample_count);
-        let (peak_l, peak_r) = self.mix_block_into_vec(sample_count, &mut mix_buf, sample_count);
+        let (peak_l, peak_r) =
+            self.mix_block_into_vec::<256>(sample_count, &mut mix_buf, sample_count);
         self.mix_buf = mix_buf;
 
         self.samples_generated += sample_count as u64;

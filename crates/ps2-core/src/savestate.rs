@@ -1,4 +1,4 @@
-//! Deterministic zero-dependency binary Save State codec (`PS2S` format v1).
+//! Deterministic binary Save State codec (`PS2S` v2, also reads v1).
 //!
 //! Serializes full PlayStation 2 VM state (EE, IOP, VU0/1, DMAC, HW/Timers/INTC/SIF,
 //! SPU2, SIO2/DualShock2/MemoryCard, CDVD/RTC, GS VRAM + registers, 32 MiB EE RAM,
@@ -14,7 +14,7 @@ use crate::sio2::{MEMCARD_RAW_SIZE, McTransferMode};
 use crate::tlb::{TLB_ENTRY_COUNT, TlbEntry};
 
 pub const SAVESTATE_MAGIC: [u8; 4] = *b"PS2S";
-pub const SAVESTATE_VERSION: u32 = 1;
+pub const SAVESTATE_VERSION: u32 = 2;
 const HEADER_LEN: usize = 16; // magic(4) + version(4) + fnv64(8)
 
 #[inline]
@@ -28,7 +28,7 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 }
 
 /// Binary encoder with fast 3-tag RLE (`0x00` zero run, `0x02` `0xFF` run, `0x01` literal).
-struct Writer {
+pub(crate) struct Writer {
     buf: Vec<u8>,
 }
 
@@ -39,23 +39,23 @@ impl Writer {
         }
     }
 
-    fn u8(&mut self, v: u8) {
+    pub(crate) fn u8(&mut self, v: u8) {
         self.buf.push(v);
     }
 
-    fn bool(&mut self, v: bool) {
+    pub(crate) fn bool(&mut self, v: bool) {
         self.buf.push(u8::from(v));
     }
 
-    fn u16(&mut self, v: u16) {
+    pub(crate) fn u16(&mut self, v: u16) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
-    fn i16(&mut self, v: i16) {
+    pub(crate) fn i16(&mut self, v: i16) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
-    fn u32(&mut self, v: u32) {
+    pub(crate) fn u32(&mut self, v: u32) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -130,7 +130,7 @@ impl Writer {
     }
 }
 
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
 }
@@ -149,25 +149,25 @@ impl<'a> Reader<'a> {
         Ok(s)
     }
 
-    fn u8(&mut self) -> CoreResult<u8> {
+    pub(crate) fn u8(&mut self) -> CoreResult<u8> {
         Ok(self.take(1)?[0])
     }
 
-    fn bool(&mut self) -> CoreResult<bool> {
+    pub(crate) fn bool(&mut self) -> CoreResult<bool> {
         Ok(self.u8()? != 0)
     }
 
-    fn u16(&mut self) -> CoreResult<u16> {
+    pub(crate) fn u16(&mut self) -> CoreResult<u16> {
         let s = self.take(2)?;
         Ok(u16::from_le_bytes([s[0], s[1]]))
     }
 
-    fn i16(&mut self) -> CoreResult<i16> {
+    pub(crate) fn i16(&mut self) -> CoreResult<i16> {
         let s = self.take(2)?;
         Ok(i16::from_le_bytes([s[0], s[1]]))
     }
 
-    fn u32(&mut self) -> CoreResult<u32> {
+    pub(crate) fn u32(&mut self) -> CoreResult<u32> {
         let s = self.take(4)?;
         Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     }
@@ -482,6 +482,8 @@ pub fn encode_machine(machine: &Ps2Machine) -> Vec<u8> {
         }
     }
 
+    machine.spu2.write_playback(&mut w);
+
     // 9. SIO2 (DualShock 2 + Memory Card)
     w.u16(machine.sio2.pad0.buttons);
     w.u8(machine.sio2.pad0.rx);
@@ -572,7 +574,7 @@ pub fn decode_machine(machine: &mut Ps2Machine, bytes: &[u8]) -> CoreResult<()> 
         return Err(CoreError::InvalidSaveState("bad PS2S magic header"));
     }
     let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    if version != SAVESTATE_VERSION {
+    if !(1..=SAVESTATE_VERSION).contains(&version) {
         return Err(CoreError::InvalidSaveState(
             "unsupported save state version",
         ));
@@ -782,6 +784,9 @@ pub fn decode_machine(machine: &mut Ps2Machine, bytes: &[u8]) -> CoreResult<()> 
     machine.gs.stats.vram_uploads = r.u64()?;
 
     // 8. SPU2
+    // Legacy states omit pending DMA, mixer history and partial sample time.
+    // None of those may leak from the game running before this load.
+    machine.spu2.reset();
     r.bytes_rle_into(machine.spu2.ram_mut())?;
     for core in &mut machine.spu2.cores {
         core.master_vol_l = r.i16()?;
@@ -801,7 +806,11 @@ pub fn decode_machine(machine: &mut Ps2Machine, bytes: &[u8]) -> CoreResult<()> 
             v.active = r.bool()?;
         }
     }
-    machine.spu2.restore_active_voices_after_load();
+    if version == 1 {
+        machine.spu2.restore_active_voices_after_load();
+    } else {
+        machine.spu2.read_playback(&mut r)?;
+    }
 
     // 9. SIO2
     machine.sio2.pad0.buttons = r.u16()?;

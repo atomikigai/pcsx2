@@ -1,13 +1,40 @@
 //! Bare-metal x86-64 AVX2 assembly kernels for GS VRAM swizzle upload,
 //! paletted texture decode (`vpgatherdd`), and 2-vertex packed GIF unpacking.
 //!
-//! All functions follow the System V AMD64 ABI, are gated behind runtime AVX2
-//! feature detection, and have bit-exact safe Rust fallbacks in callers.
+//! AVX2 kernels use the System V AMD64 ABI with runtime feature detection.
+//! Gouraud color packing uses baseline SSE2 on x86-64 and safe Rust elsewhere.
 
 #![allow(unsafe_code)]
 
 #[cfg(target_arch = "x86_64")]
 use core::arch::global_asm;
+
+/// Convert four interpolated GS channels together. Each channel is a convex
+/// combination of bytes, so truncation to i32 is defined even at rounded edges.
+#[inline(always)]
+pub(crate) fn pack_gouraud(rgba: [f32; 4]) -> [u8; 4] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::__m128;
+        let packed: u32;
+        // SAFETY: SSE2 is baseline on x86-64. Both types have 128 bits, all
+        // patterns valid. Only the declared registers are read or modified.
+        unsafe {
+            core::arch::asm!(
+                "cvttps2dq {v}, {v}",
+                "packssdw {v}, {v}",
+                "packuswb {v}, {v}",
+                "movd {out:e}, {v}",
+                v = inout(xmm_reg) core::mem::transmute::<[f32; 4], __m128>(rgba) => _,
+                out = lateout(reg) packed,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        packed.to_le_bytes()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    rgba.map(|c| c as u8)
+}
 
 #[cfg(target_arch = "x86_64")]
 global_asm!(

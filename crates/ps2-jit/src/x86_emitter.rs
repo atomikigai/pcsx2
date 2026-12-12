@@ -186,9 +186,20 @@ impl X86Emitter {
 
     /// `mov dst, imm64`
     pub fn mov_ri64(&mut self, dst: Reg64, imm: u64) {
+        // Neither short encoding clobbers EFLAGS, including for a zero value.
+        if let Ok(low) = u32::try_from(imm) {
+            self.mov_ri32(dst, low);
+            return;
+        }
         self.rex(true, 0, 0, dst.hi());
-        self.emit(0xB8 + dst.lo());
-        self.emit_u64(imm);
+        if let Ok(signed) = i32::try_from(imm as i64) {
+            self.emit(0xC7);
+            self.modrm(3, 0, dst.lo());
+            self.emit_i32(signed);
+        } else {
+            self.emit(0xB8 + dst.lo());
+            self.emit_u64(imm);
+        }
     }
 
     /// `mov dst32, imm32` (zero-extends to 64 bits)
@@ -399,6 +410,13 @@ impl X86Emitter {
 
     /// `jcc target_pos` (conditional backward or known-offset jump inside current block)
     pub fn jcc_to(&mut self, cc: Jcc, target_pos: usize) {
+        // Only resolved back edges can shrink. Forward links keep a rel32
+        // patch slot until their final destination is known.
+        if let Ok(disp) = i8::try_from(target_pos as isize - (self.pos() + 2) as isize) {
+            self.emit(cc as u8 - 0x10);
+            self.emit(disp as u8);
+            return;
+        }
         self.emit(0x0F);
         self.emit(cc as u8);
         let next_rip = (self.buf.len() + 4) as isize;

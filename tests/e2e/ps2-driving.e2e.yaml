@@ -1,0 +1,73 @@
+schema_version: 2
+id: ps2-driving
+adapter: cli
+timeout_ms: 120000
+covers:
+  - "crates/ps2-jit/src/native.rs"
+  - "crates/ps2-jit/src/x86_emitter.rs"
+  - "crates/ps2-core/src/mtvu.rs"
+  - "crates/ps2-gs/src/mtgs.rs"
+  - "crates/ps2-core/src/spu2.rs"
+  - "crates/ps2-cli/src/main.rs"
+  - "crates/ps2-gs/src/vulkan_renderer.rs"
+steps:
+  - run:
+      run:
+        - "${repo}/target/release/ps2-cli"
+        - boot-probe
+        - "${env:PS2_BIOS_PAL}"
+        - --iso
+        - "${env:PS2_NFSMW_ISO}"
+        - --load-state
+        - "${env:PS2_NFSMW_RACE_STATE}"
+        - --cycles
+        - "0"
+        - --bench-frames
+        - "360"
+        - --scale
+        - "3"
+        - --smooth-3d-textures
+        - --output-res
+        - 1440x1080
+        - --frame-hashes
+        - "${work}/race.xxh3"
+        - --press-seq
+        - "100000000:cross:1600000000"
+        - --save-state
+        - "${work}/driving.ps2s"
+        - --dump-wav
+        - "${work}/race.wav"
+        - --dump-vulkan-ppm
+        - "${work}/race.ppm"
+      expect_contains: "360 VBlanks, 360 unique GPU frames"
+  - run:
+      # Read back every frame again from the same save with the same input.
+      run: ["${repo}/target/release/ps2-cli", boot-probe, "${env:PS2_BIOS_PAL}", --iso, "${env:PS2_NFSMW_ISO}", --load-state, "${env:PS2_NFSMW_RACE_STATE}", --cycles, "0", --bench-frames, "360", --scale, "3", --smooth-3d-textures, --output-res, 1440x1080, --press-seq, "100000000:cross:1600000000", --frame-hashes, "${work}/replay.xxh3", --dump-wav, "${work}/replay.wav", --save-state, "${work}/replay.ps2s"]
+      expect_contains: "Verified 360 RGBA readbacks"
+  - run:
+      run: [cmp, "${work}/race.xxh3", "${work}/replay.xxh3"]
+      expect_exit: 0
+  - run:
+      run: [cmp, "${work}/race.wav", "${work}/replay.wav"]
+      expect_exit: 0
+  - run:
+      run: [cmp, "${work}/driving.ps2s", "${work}/replay.ps2s"]
+      expect_exit: 0
+  - run:
+      # A repeatable black frame would also produce an identical hash.
+      run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/race.ppm',blackframe=amount=95:threshold=32", -show_entries, "frame_tags:stream=width,height", -of, compact]
+      expect_contains: "stream|width=1440|height=1080"
+      expect_not_contains: "lavfi.blackframe.pblack"
+  - run:
+      # Read frame tags on stdout. ffmpeg logs silence to stderr.
+      run: [ffprobe, -v, error, -f, lavfi, -i, "amovie='${work}/race.wav',silencedetect=noise=-65dB:d=0.3:mono=1", -show_entries, "frame_tags:stream=sample_rate,channels", -of, compact]
+      expect_exit: 0
+      expect_contains: "stream|sample_rate=48000|channels=2"
+      expect_not_contains: "silence_start"
+  - run:
+      run: ["${repo}/target/release/ps2-cli", boot-probe, "${env:PS2_BIOS_PAL}", --iso, "${env:PS2_NFSMW_ISO}", --load-state, "${work}/driving.ps2s", --cycles, "0", --bench-frames, "60", --dump-wav, "${work}/resumed.wav"]
+      expect_contains: "60 VBlanks, 60 unique GPU frames"
+  - run:
+      # A save made before the benchmark repeats the first second of the race.
+      run: [cmp, -i, "44", -n, "192000", "${work}/race.wav", "${work}/resumed.wav"]
+      expect_exit: 1

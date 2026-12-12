@@ -9,11 +9,38 @@ use std::io::Write;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+/// Fast-forward generates more PCM than the 48 kHz sink can play. Smooth
+/// scheduler jitter over eight packets and carry sub-sample rounding forward.
+#[derive(Default)]
+struct FastForwardClock {
+    last: Option<Instant>,
+    period: f64,
+    fraction: f64,
+}
+
+impl FastForwardClock {
+    fn output_len(&mut self, input: usize) -> usize {
+        let now = Instant::now();
+        let Some(prev) = self.last.replace(now) else {
+            self.period = input as f64;
+            return input;
+        };
+        let elapsed = now.duration_since(prev).as_secs_f64() * 48_000.0;
+        // A pause or a slow frame cannot bank extra audio for later playback.
+        self.period = (self.period + (elapsed - self.period) / 8.0).min(input as f64);
+        let exact = self.period.max(1.0) + self.fraction;
+        self.fraction = exact.fract();
+        exact as usize
+    }
+}
 
 /// Non-blocking host audio sink consuming 48 kHz stereo `i16` PCM frames from `Spu2`.
 pub struct HostAudioOut {
     tx: Option<SyncSender<Vec<u8>>>,
     worker: Option<JoinHandle<()>>,
+    clock: FastForwardClock,
     pub muted: bool,
     pub backend_name: &'static str,
     pub frames_sent: u64,
@@ -34,6 +61,7 @@ impl HostAudioOut {
             return Self {
                 tx: None,
                 worker: None,
+                clock: FastForwardClock::default(),
                 muted: true,
                 backend_name: "Headless (Silent)",
                 frames_sent: 0,
@@ -61,6 +89,7 @@ impl HostAudioOut {
         Self {
             tx: Some(tx),
             worker,
+            clock: FastForwardClock::default(),
             muted: false,
             backend_name,
             frames_sent: 0,
@@ -69,17 +98,45 @@ impl HostAudioOut {
     }
 
     /// Pushes one frame of stereo 48 kHz `(i16, i16)` samples without blocking the UI/emulator.
-    pub fn push_stereo(&mut self, samples: &[(i16, i16)]) {
+    pub fn push_stereo(&mut self, samples: &[(i16, i16)], uncapped: bool) {
         if self.muted || samples.is_empty() {
             return;
         }
         let Some(tx) = &self.tx else {
             return;
         };
-        let mut bytes = Vec::with_capacity(samples.len() * 4);
-        for &(l, r) in samples {
+        let len = if uncapped {
+            self.clock.output_len(samples.len())
+        } else {
+            self.clock = FastForwardClock::default();
+            samples.len()
+        };
+        let mut bytes = Vec::with_capacity(len * 4);
+        let mut write = |(l, r): (i16, i16)| {
             bytes.extend_from_slice(&l.to_le_bytes());
             bytes.extend_from_slice(&r.to_le_bytes());
+        };
+        if len == samples.len() {
+            samples.iter().copied().for_each(write);
+        } else {
+            // Box filter with fractional endpoints. Include every input sample
+            // instead of discarding whole blocks when the output queue fills.
+            let mut weight = 0;
+            let mut left = 0i64;
+            let mut right = 0i64;
+            for &(l, r) in samples {
+                let take = len.min(samples.len() - weight);
+                left += i64::from(l) * take as i64;
+                right += i64::from(r) * take as i64;
+                weight += take;
+                if weight == samples.len() {
+                    let total = weight as i64;
+                    write(((left / total) as i16, (right / total) as i16));
+                    weight = len - take;
+                    left = i64::from(l) * weight as i64;
+                    right = i64::from(r) * weight as i64;
+                }
+            }
         }
         match tx.try_send(bytes) {
             Ok(()) => self.frames_sent += 1,

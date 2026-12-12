@@ -759,11 +759,12 @@ mod presentation_state_tests {
     }
 }
 
-/// PS2 Studio patch: `GPUI_PRESENT_UNTHROTTLED=1` draws as soon as a frame is requested
-/// (Mailbox present) instead of waiting for the compositor frame callback, i.e. no vsync.
+/// PS2 Studio paces frames on the guest video clock. Waiting for a second
+/// clock can stall presentation on Wayland. Set GPUI_PRESENT_UNTHROTTLED=0
+/// to opt back into compositor callbacks.
 fn present_unthrottled() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var_os("GPUI_PRESENT_UNTHROTTLED").is_some_and(|v| v != "0"))
+    *FLAG.get_or_init(|| std::env::var_os("GPUI_PRESENT_UNTHROTTLED").is_none_or(|v| v != "0"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

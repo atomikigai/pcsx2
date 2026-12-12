@@ -181,6 +181,8 @@ impl Shell {
         let s = &self.settings;
         let launch = StudioLaunch {
             emu: EmuLaunchConfig {
+                #[cfg(target_os = "linux")]
+                direct_window: None,
                 primary: Some(bios.display().to_string()),
                 iso_mount: Some(game.path.display().to_string()),
                 load_state: None,

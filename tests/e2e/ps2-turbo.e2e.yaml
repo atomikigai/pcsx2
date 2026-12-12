@@ -1,0 +1,56 @@
+schema_version: 2
+id: ps2-turbo
+adapter: desktop
+timeout_ms: 120000
+covers:
+  - "scripts/perf/mangohud.rs"
+  - "crates/ps2-jit/src/native.rs"
+  - "crates/ps2-jit/src/x86_emitter.rs"
+  - "crates/ps2-gs/src/vulkan_renderer.rs"
+  - "crates/ps2-ui/src/direct.rs"
+display:
+  backend: wayland_only
+  width: 1280
+  height: 720
+launch:
+  exits: true
+  # The starting grid save has Cross held throughout this drive.
+  command: ["${repo}/target/release/ps2-studio", --direct, --bios, "${env:PS2_BIOS_PAL}", --iso, "${env:PS2_NFSMW_ISO}", --load-state, "${env:PS2_NFSMW_DRIVE_STATE}", --scale, "3", --smooth-3d-textures, --target-fps, max]
+  env:
+    MANGOHUD: "1"
+    MANGOHUD_CONFIG: "fps,frametime,frame_timing,cpu_stats,autostart_log=2,log_duration=6,log_interval=0,output_folder=${work}"
+    PS2_STUDIO_NO_GAMEPAD: "1"
+    PS2_STUDIO_PERF_LOG: "1"
+    PS2_STUDIO_EXIT_AFTER_SECS: "13"
+steps:
+  - wait_for:
+      run: [grep, -F, "[ps2-direct] Wayland Vulkan 1280x720", "${work}/app.log"]
+      timeout_ms: 7000
+  - wait 2200
+  - screenshot grid
+  - wait 7200
+  - screenshot road
+  - expect_visual:
+      before: grid
+      after: road
+      region: [420, 300, 440, 330]
+      expect: changed
+  - expect_visual:
+      before: grid
+      after: road
+      region: [888, 485, 180, 175]
+      expect: changed
+  - wait 4800
+  - run:
+      run: [grep, -F, "_summary.csv", "${work}/app.log"]
+      expect_exit: 0
+  - run:
+      run: [find, "${work}", -maxdepth, "1", -name, "*.csv", -exec, "${repo}/target/release/ps2-mangohud", "{}", "+"]
+      expect_exit: 0
+      expect_contains: "system_cpu_pct="
+  - run:
+      run: [grep, -E, "vk_frames=[1-9][0-9]{2,} ", "${work}/app.log"]
+      expect_exit: 0
+  - run:
+      run: [grep, -E, "MTVU error|panicked|VK_ERROR_|Validation Error", "${work}/app.log"]
+      expect_exit: 1

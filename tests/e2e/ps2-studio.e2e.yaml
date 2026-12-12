@@ -1,0 +1,39 @@
+schema_version: 2
+id: ps2-studio
+adapter: desktop
+timeout_ms: 120000
+covers:
+  - "crates/ps2-ui/src/**"
+display:
+  backend: wayland_only
+  width: 1280
+  height: 720
+launch:
+  command: ["${repo}/target/release/ps2-studio", --bios, "${env:PS2_BIOS_PAL}", --iso, "${env:PS2_NFSMW_ISO}", --load-state, "${env:PS2_NFSMW_RACE_STATE}", --fullscreen, --scale, "3", --smooth-3d-textures]
+  env:
+    MANGOHUD: "1"
+    MANGOHUD_CONFIG: "fps,frametime,frame_timing,cpu_stats,gpu_stats"
+    PS2_STUDIO_NO_GAMEPAD: "1"
+    PS2_STUDIO_PERF_LOG: "1"
+steps:
+  - wait_for:
+      run: [grep, -F, "[ps2-display]", "${work}/app.log"]
+      timeout_ms: 16000
+  - screenshot start
+  - run:
+      run: [grep, -F, "[ps2-display-size] 960x720 scale=3x", "${work}/app.log"]
+      expect_exit: 0
+  - press k
+  - wait 3000
+  - screenshot driving
+  - expect_visual:
+      before: start
+      after: driving
+      region: [420, 240, 480, 340]
+      expect: changed
+  - run:
+      run: [grep, -E, "vk_frames=[1-9][0-9]* .*audio_drop=0 ", "${work}/app.log"]
+      expect_exit: 0
+  - run:
+      run: [grep, -E, "audio_drop=[1-9]", "${work}/app.log"]
+      expect_exit: 1

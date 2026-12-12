@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::ffi::CStr;
+use std::mem::MaybeUninit;
 #[cfg(unix)]
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::ptr;
@@ -16,6 +17,11 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use ash::vk;
+
+#[cfg(target_os = "linux")]
+mod present;
+#[cfg(target_os = "linux")]
+pub use present::WaylandTarget;
 
 use crate::software::{DrawCallRecord, FastVert, GsState, MAX_TEX_DIM, PrimKind, Vertex};
 
@@ -29,8 +35,11 @@ const FSR_QUAD_VERT_SPV: &[u8] = include_bytes!("../shaders/fsr_quad.vert.spv");
 const FSR_EASU_FRAG_SPV: &[u8] = include_bytes!("../shaders/fsr_easu.frag.spv");
 const FSR_RCAS_FRAG_SPV: &[u8] = include_bytes!("../shaders/fsr_rcas.frag.spv");
 const MAX_GPU_VERTICES: usize = 524_288;
-/// Maximum simultaneous GPU texture slots (slot 0 = default/manual; slots 1..1024 = LRU VRAM cache).
+/// Slot zero is reserved for manual uploads. The rest cache GS textures.
 const MAX_TEX_SLOTS: usize = 2048;
+// Retain at most 16 MiB of evicted images. Their contents are never cache hits.
+const SPARE_IMAGES: usize = 64;
+const MAX_SPARE_BYTES: u64 = 256 * 1024;
 /// Maximum simultaneous native GPU offscreen render targets (reflections, bloom, motion blur).
 const MAX_RTT_SLOTS: usize = 16;
 // Four U/V address combinations for each pair of minification/magnification filters.
@@ -245,6 +254,26 @@ impl GpuVertex {
     }
 }
 
+/// Only the prefix written during this frame may be read for feedback bounds.
+struct FrameVertices<'a> {
+    slots: &'a mut [MaybeUninit<GpuVertex>],
+    len: usize,
+}
+
+impl FrameVertices<'_> {
+    #[inline]
+    fn push(&mut self, vertex: GpuVertex) {
+        self.slots[self.len].write(vertex);
+        self.len += 1;
+    }
+
+    fn since(&self, start: usize) -> &[GpuVertex] {
+        // SAFETY: push and emit_fast_verts_batch advance len only after writing
+        // every field. The host owns the frame slot until submission.
+        unsafe { self.slots[start..self.len].assume_init_ref() }
+    }
+}
+
 #[inline(always)]
 fn fast_fmin(a: f32, b: f32) -> f32 {
     if a < b { a } else { b }
@@ -258,7 +287,7 @@ fn fast_fmax(a: f32, b: f32) -> f32 {
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn emit_fast_verts_batch(
-    vbuf_local: &mut Vec<GpuVertex>,
+    vbuf_local: &mut FrameVertices<'_>,
     fvs: &[FastVert],
     prim: PrimKind,
     inv_w2: f32,
@@ -309,128 +338,68 @@ fn emit_fast_verts_batch(
         }
     }
 
-    let max_verts = MAX_GPU_VERTICES - 3;
-    match prim {
-        PrimKind::TriStrip => {
-            let avail = max_verts.saturating_sub(vbuf_local.len());
-            vbuf_local.reserve(((fvs.len() - 2) * 3).min(avail));
-            let mut v0 = fvs[0];
-            let mut v1 = fvs[1];
-            let mut g0 = emit_fv(
-                v0, inv_w2, inv_h2, uv_sx, uv_sy, z_active, painter_z, tex_mode, fog_enable,
-            );
-            let mut g1 = emit_fv(
-                v1, inv_w2, inv_h2, uv_sx, uv_sy, z_active, painter_z, tex_mode, fog_enable,
-            );
-            for &v2 in &fvs[2..] {
-                let g2 = emit_fv(
-                    v2, inv_w2, inv_h2, uv_sx, uv_sy, z_active, painter_z, tex_mode, fog_enable,
-                );
-                if v2.kick != 0 {
-                    let span_x = fast_fmax(fast_fmax(v0.fx, v1.fx), v2.fx)
-                        - fast_fmin(fast_fmin(v0.fx, v1.fx), v2.fx);
-                    let span_y = fast_fmax(fast_fmax(v0.fy, v1.fy), v2.fy)
-                        - fast_fmin(fast_fmin(v0.fy, v1.fy), v2.fy);
-                    if span_x <= 2048.0 && span_y <= 2048.0 && vbuf_local.len() + 3 <= max_verts {
-                        if gouraud {
-                            vbuf_local.push(g0);
-                            vbuf_local.push(g1);
-                            vbuf_local.push(g2);
-                        } else {
-                            let mut a = g0;
-                            let mut b = g1;
-                            a.rgba = v2.rgba;
-                            b.rgba = v2.rgba;
-                            vbuf_local.push(a);
-                            vbuf_local.push(b);
-                            vbuf_local.push(g2);
-                        }
-                    }
-                }
-                v0 = v1;
-                v1 = v2;
-                g0 = g1;
-                g1 = g2;
-            }
-        }
-        PrimKind::TriFan => {
-            let avail = max_verts.saturating_sub(vbuf_local.len());
-            vbuf_local.reserve(((fvs.len() - 2) * 3).min(avail));
-            let v0 = fvs[0];
-            let mut v1 = fvs[1];
-            let g0 = emit_fv(
-                v0, inv_w2, inv_h2, uv_sx, uv_sy, z_active, painter_z, tex_mode, fog_enable,
-            );
-            let mut g1 = emit_fv(
-                v1, inv_w2, inv_h2, uv_sx, uv_sy, z_active, painter_z, tex_mode, fog_enable,
-            );
-            for &v2 in &fvs[2..] {
-                let g2 = emit_fv(
-                    v2, inv_w2, inv_h2, uv_sx, uv_sy, z_active, painter_z, tex_mode, fog_enable,
-                );
-                if v2.kick != 0 {
-                    let span_x = fast_fmax(fast_fmax(v0.fx, v1.fx), v2.fx)
-                        - fast_fmin(fast_fmin(v0.fx, v1.fx), v2.fx);
-                    let span_y = fast_fmax(fast_fmax(v0.fy, v1.fy), v2.fy)
-                        - fast_fmin(fast_fmin(v0.fy, v1.fy), v2.fy);
-                    if span_x <= 2048.0 && span_y <= 2048.0 && vbuf_local.len() + 3 <= max_verts {
-                        if gouraud {
-                            vbuf_local.push(g0);
-                            vbuf_local.push(g1);
-                            vbuf_local.push(g2);
-                        } else {
-                            let mut a = g0;
-                            let mut b = g1;
-                            a.rgba = v2.rgba;
-                            b.rgba = v2.rgba;
-                            vbuf_local.push(a);
-                            vbuf_local.push(b);
-                            vbuf_local.push(g2);
-                        }
-                    }
-                }
-                v1 = v2;
-                g1 = g2;
-            }
-        }
-        PrimKind::Triangle => {
-            let mut k = 2usize;
-            while k < fvs.len() {
-                let v2 = fvs[k];
-                if v2.kick != 0 {
-                    let v0 = fvs[k - 2];
-                    let v1 = fvs[k - 1];
-                    let span_x = fast_fmax(fast_fmax(v0.fx, v1.fx), v2.fx)
-                        - fast_fmin(fast_fmin(v0.fx, v1.fx), v2.fx);
-                    let span_y = fast_fmax(fast_fmax(v0.fy, v1.fy), v2.fy)
-                        - fast_fmin(fast_fmin(v0.fy, v1.fy), v2.fy);
-                    if span_x <= 2048.0 && span_y <= 2048.0 && vbuf_local.len() + 3 <= max_verts {
-                        let mut g0 = emit_fv(
-                            v0, inv_w2, inv_h2, uv_sx, uv_sy, z_active, painter_z, tex_mode,
-                            fog_enable,
-                        );
-                        let mut g1 = emit_fv(
-                            v1, inv_w2, inv_h2, uv_sx, uv_sy, z_active, painter_z, tex_mode,
-                            fog_enable,
-                        );
-                        let g2 = emit_fv(
-                            v2, inv_w2, inv_h2, uv_sx, uv_sy, z_active, painter_z, tex_mode,
-                            fog_enable,
-                        );
-                        if !gouraud {
-                            g0.rgba = v2.rgba;
-                            g1.rgba = v2.rgba;
-                        }
-                        vbuf_local.push(g0);
-                        vbuf_local.push(g1);
-                        vbuf_local.push(g2);
-                    }
-                }
-                k += 3;
-            }
-        }
-        _ => {}
+    // Expand each strip/fan vertex only once. Reserve complete triangles so a
+    // full frame never leaves a partial primitive in the Vulkan vertex buffer.
+    let start = vbuf_local.len;
+    let limit = (MAX_GPU_VERTICES - 3).saturating_sub(start) / 3;
+    let triangles = match prim {
+        PrimKind::Triangle => fvs.len() / 3,
+        PrimKind::TriStrip | PrimKind::TriFan => fvs.len().saturating_sub(2),
+        _ => return,
     }
+    .min(limit);
+    if triangles == 0 {
+        return;
+    }
+    let (dst, _) = vbuf_local.slots[start..start + triangles * 3].as_chunks_mut::<3>();
+    let mut written = 0;
+    let convert = |v| {
+        emit_fv(
+            v, inv_w2, inv_h2, uv_sx, uv_sy, z_active, painter_z, tex_mode, fog_enable,
+        )
+    };
+    let visible = |a: &FastVert, b: &FastVert, c: &FastVert| {
+        let span = |x, y, z| fast_fmax(fast_fmax(x, y), z) - fast_fmin(fast_fmin(x, y), z);
+        c.kick != 0 && span(a.fx, b.fx, c.fx) <= 2048.0 && span(a.fy, b.fy, c.fy) <= 2048.0
+    };
+    let mut emit = |mut a: GpuVertex, mut b: GpuVertex, c: GpuVertex| {
+        if !gouraud {
+            a.rgba = c.rgba;
+            b.rgba = c.rgba;
+        }
+        let out = &mut dst[written];
+        out[0].write(a);
+        out[1].write(b);
+        out[2].write(c);
+        written += 1;
+        written == triangles
+    };
+    if prim == PrimKind::Triangle {
+        for &[a, b, c] in fvs.as_chunks::<3>().0 {
+            if visible(&a, &b, &c) && emit(convert(a), convert(b), convert(c)) {
+                break;
+            }
+        }
+    } else {
+        let mut a = &fvs[0];
+        let mut b = &fvs[1];
+        let mut ga = convert(*a);
+        let mut gb = convert(*b);
+        for c in &fvs[2..] {
+            let gc = convert(*c);
+            if visible(a, b, c) && emit(ga, gb, gc) {
+                break;
+            }
+            // ADC suppresses the kick but still advances the vertex queue.
+            if prim == PrimKind::TriStrip {
+                a = b;
+                ga = gb;
+            }
+            b = c;
+            gb = gc;
+        }
+    }
+    vbuf_local.len = start + written * 3;
 }
 
 enum BatchOp {
@@ -569,9 +538,11 @@ pub struct VulkanRendererStats {
 }
 
 /// Native Vulkan (`ash`) Hardware GS Renderer backed by real GPU graphics pipelines,
-/// Z-buffer, hardware alpha/additive blending, 128-slot LRU multi-texture VRAM cache,
+/// Z-buffer, hardware alpha/additive blending, LRU multi-texture VRAM cache,
 /// hardware filter/wrap samplers, and optional DMA-BUF export.
 pub struct VulkanGsRenderer {
+    #[cfg(target_os = "linux")]
+    presenter: Option<present::Presenter>,
     _entry: ash::Entry,
     instance: ash::Instance,
     device: ash::Device,
@@ -599,7 +570,7 @@ pub struct VulkanGsRenderer {
     depth_mem: vk::DeviceMemory,
     depth_view: vk::ImageView,
 
-    // Multi-texture LRU GPU cache (up to 512 exact-size VkImages up to 1024×1024)
+    // Multi-texture LRU GPU cache of exact-size VkImages.
     tex_slots: Vec<TexSlot>,
     rtt_slots: Vec<GpuRttSlot>,
     feedback: FeedbackImage,
@@ -609,7 +580,8 @@ pub struct VulkanGsRenderer {
     tex_staging_buf: vk::Buffer,
     tex_staging_mapped: *mut u8,
     tex_decode_scratch: Vec<u8>,
-    frame_tex_map: HashMap<FrameTexKey, usize>,
+    // Aliases must still match the resident content after slot reuse.
+    frame_tex_map: HashMap<FrameTexKey, (usize, u64)>,
     call_slot_scratch: Vec<TexBinding>,
     draw_targets_scratch: Vec<RenderTarget>,
     filtered_indices_scratch: Vec<u32>,
@@ -617,7 +589,6 @@ pub struct VulkanGsRenderer {
     main_targets_scratch: Vec<RenderTarget>,
     leaf_buckets_scratch: [Vec<u32>; MAX_RTT_SLOTS],
     comp_buckets_scratch: [Vec<u32>; MAX_RTT_SLOTS],
-    vbuf_local_scratch: Vec<GpuVertex>,
     pass_chunks_scratch: Vec<PassChunk>,
     batch_ops_scratch: Vec<BatchOp>,
     pending_uploads_scratch: Vec<PendingTexUpload>,
@@ -699,6 +670,46 @@ impl VulkanGsRenderer {
         color_format: ColorTargetFormat,
         gpu_pref: GpuPreference,
     ) -> Result<Self, String> {
+        Self::initialize(
+            width,
+            height,
+            color_format,
+            gpu_pref,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn new_wayland(
+        width: u32,
+        height: u32,
+        gpu_pref: GpuPreference,
+        target: WaylandTarget,
+    ) -> Result<Self, String> {
+        Self::initialize(
+            width,
+            height,
+            ColorTargetFormat::Bgra8888,
+            gpu_pref,
+            Some(target),
+        )
+    }
+
+    pub fn presents_directly(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.presenter.is_some();
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
+    fn initialize(
+        width: u32,
+        height: u32,
+        color_format: ColorTargetFormat,
+        gpu_pref: GpuPreference,
+        #[cfg(target_os = "linux")] target: Option<WaylandTarget>,
+    ) -> Result<Self, String> {
         let _init_guard = VK_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let width = width.max(64);
         let height = height.max(64);
@@ -714,6 +725,17 @@ impl VulkanGsRenderer {
             .engine_name(c"pcsx2-rs")
             .api_version(vk::make_api_version(0, 1, 2, 0));
         let inst_info = vk::InstanceCreateInfo::default().application_info(&app_info);
+        #[cfg(target_os = "linux")]
+        let surface_exts = [
+            ash::khr::surface::NAME.as_ptr(),
+            ash::khr::wayland_surface::NAME.as_ptr(),
+        ];
+        #[cfg(target_os = "linux")]
+        let inst_info = if target.is_some() {
+            inst_info.enabled_extension_names(&surface_exts)
+        } else {
+            inst_info
+        };
 
         let instance = unsafe { entry.create_instance(&inst_info, None) }
             .map_err(|e| format!("vkCreateInstance: {e}"))?;
@@ -737,6 +759,10 @@ impl VulkanGsRenderer {
             }
         };
         let mut enabled_exts: Vec<*const std::ffi::c_char> = Vec::new();
+        #[cfg(target_os = "linux")]
+        if target.is_some() {
+            enabled_exts.push(ash::khr::swapchain::NAME.as_ptr());
+        }
         #[cfg(unix)]
         if dmabuf_capable {
             enabled_exts.push(ash::khr::external_memory_fd::NAME.as_ptr());
@@ -877,7 +903,7 @@ impl VulkanGsRenderer {
             create_layout(vk::DescriptorType::SAMPLER)?,
         ];
         // One set per texture, RTT, feedback image, or upscaler source.
-        let image_count = MAX_TEX_SLOTS + MAX_RTT_SLOTS + 2;
+        let image_count = MAX_TEX_SLOTS + SPARE_IMAGES + MAX_RTT_SLOTS + 2;
         let total_desc_sets = image_count + SAMPLER_VARIANTS;
         let pool_sizes = [
             vk::DescriptorPoolSize {
@@ -920,7 +946,7 @@ impl VulkanGsRenderer {
                 vk::DescriptorImageInfo::default().sampler(sampler),
             );
         }
-        let (texture_sets, target_sets) = image_sets.split_at(MAX_TEX_SLOTS);
+        let (texture_sets, target_sets) = image_sets.split_at(MAX_TEX_SLOTS + SPARE_IMAGES);
         let tex_slots = texture_sets
             .iter()
             .map(|&image_set| TexSlot {
@@ -1572,14 +1598,14 @@ impl VulkanGsRenderer {
             &mem_props,
             vbuf_bytes,
             vk::BufferUsageFlags::VERTEX_BUFFER,
-            false,
+            true,
         )?;
         let (vbuf2, vbuf_mem2, vbuf_ptr2, vbuf_alloc_bytes2) = create_host_buffer(
             &device,
             &mem_props,
             vbuf_bytes,
             vk::BufferUsageFlags::VERTEX_BUFFER,
-            false,
+            true,
         )?;
         let (staging_buf, staging_mem, staging_mapped, staging_alloc_bytes) = create_host_buffer(
             &device,
@@ -1647,6 +1673,8 @@ impl VulkanGsRenderer {
         let cmd_buf = cmd_buf[0];
 
         let mut renderer = Self {
+            #[cfg(target_os = "linux")]
+            presenter: None,
             _entry: entry,
             instance,
             device,
@@ -1685,7 +1713,6 @@ impl VulkanGsRenderer {
             main_targets_scratch: Vec::with_capacity(4096),
             leaf_buckets_scratch: std::array::from_fn(|_| Vec::new()),
             comp_buckets_scratch: std::array::from_fn(|_| Vec::new()),
-            vbuf_local_scratch: Vec::with_capacity(65_536),
             pass_chunks_scratch: Vec::with_capacity(64),
             batch_ops_scratch: Vec::with_capacity(4096),
             pending_uploads_scratch: Vec::with_capacity(32),
@@ -1751,9 +1778,20 @@ impl VulkanGsRenderer {
             },
         };
 
+        // From here on a fallible step can run Drop, which takes the same lock.
+        drop(_init_guard);
         // Initialize slot 0 to SHADER_READ_ONLY_OPTIMAL with default 4×4 white texels once.
         let white = vec![0xFFu8; 4 * 4 * 4];
         renderer.upload_texture_rgba(4, 4, &white)?;
+        #[cfg(target_os = "linux")]
+        if let Some(target) = target {
+            renderer.presenter = Some(present::Presenter::new(
+                &renderer,
+                phys,
+                queue_family_index,
+                target,
+            )?);
+        }
         Ok(renderer)
     }
 
@@ -1951,35 +1989,45 @@ impl VulkanGsRenderer {
         Ok(())
     }
 
-    /// Allocates or LRU-evicts a dynamic GPU texture slot (`1..MAX_TEX_SLOTS`) for `frame_id`.
-    /// Never evicts a slot already referenced in `frame_id`; falls back to slot 0 if all
-    /// 127 dynamic slots are simultaneously used in a single frame.
-    fn acquire_lru_slot(&mut self, hash: u64, frame_id: u64) -> Option<usize> {
-        // 1. Prefer an unused slot first
-        for idx in 1..MAX_TEX_SLOTS {
-            if self.tex_slots[idx].hash.is_none() {
-                self.tex_slots[idx].hash = Some(hash);
-                self.tex_slots[idx].last_used_frame = frame_id;
-                self.tex_hash_map.insert(hash, idx);
-                self.stats.cached_textures = self.tex_hash_map.len() as u32;
-                return Some(idx);
-            }
-        }
-        // 2. Evict least-recently-used slot from a prior frame
-        let mut best: Option<(u64, usize)> = None;
-        for (idx, slot) in self.tex_slots.iter().enumerate().skip(1) {
-            let used = slot.last_used_frame;
-            if used < frame_id && best.is_none_or(|(b_used, _)| used < b_used) {
-                best = Some((used, idx));
-            }
-        }
-        let (_, victim) = best?;
-        if let Some(old_hash) = self.tex_slots[victim].hash.take() {
+    /// Keep logical eviction independent of the physical allocation. The EE
+    /// relies on the resident hash set when snapshotting overwritten textures.
+    fn acquire_lru_slot(&mut self, hash: u64, frame_id: u64, w: u32, h: u32) -> Option<usize> {
+        // Initial allocation is dense. Eviction always replaces one entry.
+        let next = self.tex_hash_map.len() + 1;
+        let victim = if next < MAX_TEX_SLOTS {
+            next
+        } else {
+            self.tex_slots[..MAX_TEX_SLOTS]
+                .iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, slot)| slot.last_used_frame != frame_id)
+                .min_by_key(|(_, slot)| slot.last_used_frame)?
+                .0
+        };
+        let (active, spares) = self.tex_slots.split_at_mut(MAX_TEX_SLOTS);
+        let slot = &mut active[victim];
+        if let Some(old_hash) = slot.hash.take() {
             self.tex_hash_map.remove(&old_hash);
+            // Move each image together with its descriptor. Only cold slots
+            // go into the pool, so no in-flight frame can reference a spare.
+            if frame_id.wrapping_sub(slot.last_used_frame) >= FRAMES_IN_FLIGHT as u64
+                && let Some(old) = &slot.gpu
+                && (old.width, old.height) != (w, h)
+                && old.alloc_bytes <= MAX_SPARE_BYTES
+            {
+                let spare = spares.iter_mut().min_by_key(|s| match &s.gpu {
+                    Some(g) if (g.width, g.height) == (w, h) => (0, 0),
+                    None => (1, 0),
+                    _ => (2, s.last_used_frame),
+                });
+                if let Some(spare) = spare {
+                    std::mem::swap(slot, spare);
+                }
+            }
         }
-        self.frame_tex_map.retain(|_, &mut s| s != victim);
-        self.tex_slots[victim].hash = Some(hash);
-        self.tex_slots[victim].last_used_frame = frame_id;
+        slot.hash = Some(hash);
+        slot.last_used_frame = frame_id;
         self.tex_hash_map.insert(hash, victim);
         self.stats.cached_textures = self.tex_hash_map.len() as u32;
         Some(victim)
@@ -3022,7 +3070,7 @@ impl VulkanGsRenderer {
         call_slots.resize(filtered_indices.len(), TexBinding::Cache(0));
         let mut pending = std::mem::take(&mut self.pending_uploads_scratch);
         pending.clear();
-        if self.frame_tex_map.len() > 2048 {
+        if self.frame_tex_map.len() > MAX_TEX_SLOTS {
             self.frame_tex_map.clear();
         }
 
@@ -3084,14 +3132,14 @@ impl VulkanGsRenderer {
                 last_state_tex = Some((dc.state_seq, dc.tex_snap_id, b));
                 continue;
             }
-            if let Some(&slot_idx) = self.frame_tex_map.get(&key) {
+            if let Some(&(slot_idx, hash)) = self.frame_tex_map.get(&key)
+                && self.tex_slots[slot_idx].hash == Some(hash)
+            {
                 if !frame_seen_slots[slot_idx] {
                     frame_seen_slots[slot_idx] = true;
                     unique_tex_count += 1;
                     self.tex_slots[slot_idx].last_used_frame = frame_id;
-                    if slot_idx != 0 {
-                        self.stats.texture_cache_hits += 1;
-                    }
+                    self.stats.texture_cache_hits += 1;
                 }
                 last_tex_key = Some((key, slot_idx));
                 let b = TexBinding::Cache(slot_idx);
@@ -3111,20 +3159,20 @@ impl VulkanGsRenderer {
                 self.tex_slots[slot_idx].last_used_frame = frame_id;
                 frame_seen_slots[slot_idx] = true;
                 self.stats.texture_cache_hits += 1;
-                self.frame_tex_map.insert(key, slot_idx);
+                self.frame_tex_map.insert(key, (slot_idx, hash));
                 last_tex_key = Some((key, slot_idx));
                 call_slots[i] = TexBinding::Cache(slot_idx);
                 continue;
             }
 
-            let Some(slot_idx) = self.acquire_lru_slot(hash, frame_id) else {
-                self.frame_tex_map.insert(key, 0);
+            let w = dc.tex0.width.clamp(1, MAX_TEX_DIM);
+            let h = dc.tex0.height.clamp(1, MAX_TEX_DIM);
+            let Some(slot_idx) = self.acquire_lru_slot(hash, frame_id, w, h) else {
+                // Exhausted this frame only. Retry on the next frame.
                 call_slots[i] = TexBinding::Cache(0);
                 continue;
             };
 
-            let w = dc.tex0.width.clamp(1, MAX_TEX_DIM);
-            let h = dc.tex0.height.clamp(1, MAX_TEX_DIM);
             let byte_len = (w as usize) * (h as usize) * 4;
             let aligned_cursor = (staging_cursor + 15) & !15;
             if aligned_cursor + byte_len > TEX_STAGING_BYTES {
@@ -3196,7 +3244,7 @@ impl VulkanGsRenderer {
             });
             staging_cursor = buf_offset + byte_len;
             frame_seen_slots[slot_idx] = true;
-            self.frame_tex_map.insert(key, slot_idx);
+            self.frame_tex_map.insert(key, (slot_idx, hash));
             last_tex_key = Some((key, slot_idx));
             let b = TexBinding::Cache(slot_idx);
             call_slots[i] = b;
@@ -3258,10 +3306,18 @@ impl VulkanGsRenderer {
         let scale_x = (main_w as f32) / (gs_w as f32);
         let scale_y = (main_h as f32) / (gs_h as f32);
 
-        let mut vbuf_local = std::mem::take(&mut self.vbuf_local_scratch);
-        vbuf_local.clear();
-        let push_tri = |vb: &mut Vec<GpuVertex>, a: GpuVertex, b: GpuVertex, c: GpuVertex| {
-            if vb.len() + 3 <= MAX_GPU_VERTICES - 3 {
+        // SAFETY: begin_frame_slot waited for this buffer's fence. Both frame
+        // buffers map MAX_GPU_VERTICES coherent, aligned slots. Finish all host
+        // accesses before submitting commands that read them.
+        debug_assert!(!self.frames[self.frame_slot].pending);
+        let mut vbuf_local = FrameVertices {
+            slots: unsafe {
+                std::slice::from_raw_parts_mut(self.vbuf_mapped.cast(), MAX_GPU_VERTICES)
+            },
+            len: 0,
+        };
+        let push_tri = |vb: &mut FrameVertices<'_>, a: GpuVertex, b: GpuVertex, c: GpuVertex| {
+            if vb.len + 3 <= MAX_GPU_VERTICES - 3 {
                 vb.push(a);
                 vb.push(b);
                 vb.push(c);
@@ -3371,7 +3427,7 @@ impl VulkanGsRenderer {
                     - fast_fmin(fast_fmin(v0.fy, v1.fy), v2.fy);
                 if span_x <= 2048.0
                     && span_y <= 2048.0
-                    && vbuf_local.len() + 3 <= MAX_GPU_VERTICES - 3
+                    && vbuf_local.len + 3 <= MAX_GPU_VERTICES - 3
                 {
                     let painter_z = 0.99 - (idx as f32) * inv_total;
                     let flat_color = if ft.gouraud { None } else { Some(v2.rgba) };
@@ -3583,7 +3639,7 @@ impl VulkanGsRenderer {
                 }
             };
 
-            let batch_start = vbuf_local.len() as u32;
+            let batch_start = vbuf_local.len as u32;
             let painter_z = 0.99 - (idx as f32) * inv_total;
             let z_active = depth_only || (dc.test_1.zte && dc.test_1.ztst >= 2);
             let map_z = |vz: u32| -> f32 {
@@ -3886,14 +3942,14 @@ impl VulkanGsRenderer {
                 }
                 _ => {}
             }
-            let emitted = (vbuf_local.len() as u32) - batch_start;
+            let emitted = (vbuf_local.len as u32) - batch_start;
             if emitted > 0
                 && tex_binding == TexBinding::Feedback
                 && let Some(snap) = last_snap_chunk.and_then(|i| chunks.get_mut(i))
                 && !snap.snap_full
             {
                 match feedback_sample_bounds(
-                    &vbuf_local[batch_start as usize..],
+                    vbuf_local.since(batch_start as usize),
                     dc.clamp_1.wms,
                     dc.clamp_1.wmt,
                 ) {
@@ -3999,14 +4055,13 @@ impl VulkanGsRenderer {
             }
         }
 
-        let scene_vert_count = vbuf_local.len();
+        let scene_vert_count = vbuf_local.len;
         // Force final MainFb alpha = 1.0 across the full viewport after all DST_ALPHA
         // draws complete so BGRA compositors (GPUI/Wayland) and DMA-BUF exports stay opaque.
         // Skip when FSR output is active since FSR shaders always write alpha = 1.0!
         let fsr_forces_opaque = self.upscale.fsr_enabled && self.fsr_targets.is_some();
-        if !fsr_forces_opaque && !vbuf_local.is_empty() && vbuf_local.len() + 3 <= MAX_GPU_VERTICES
-        {
-            let alpha_start = vbuf_local.len() as u32;
+        if !fsr_forces_opaque && vbuf_local.len > 0 && vbuf_local.len + 3 <= MAX_GPU_VERTICES {
+            let alpha_start = vbuf_local.len as u32;
             let make_v = |x: f32, y: f32| GpuVertex {
                 pos_ndc: [x, y, 0.0],
                 rgba: [0, 0, 0, 128],
@@ -4051,18 +4106,6 @@ impl VulkanGsRenderer {
                 });
             }
         }
-
-        // Single sequential burst memcpy from L2-cached `vbuf_local` into mapped GPU vertex buffer.
-        if !vbuf_local.is_empty() {
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    vbuf_local.as_ptr(),
-                    self.vbuf_mapped,
-                    vbuf_local.len().min(MAX_GPU_VERTICES),
-                );
-            }
-        }
-        self.vbuf_local_scratch = vbuf_local;
 
         let clear_values = [
             vk::ClearValue {
@@ -4711,7 +4754,7 @@ impl VulkanGsRenderer {
             }
         }
 
-        if out_rgba.is_some() {
+        if out_rgba.is_some() || self.presents_directly() {
             let (src_stage, src_access) =
                 if final_image_layout == vk::ImageLayout::TRANSFER_DST_OPTIMAL {
                     (
@@ -4733,6 +4776,8 @@ impl VulkanGsRenderer {
                 src_access,
                 vk::AccessFlags::TRANSFER_READ,
             );
+        }
+        if out_rgba.is_some() {
             let final_copy = [vk::BufferImageCopy {
                 buffer_offset: 0,
                 buffer_row_length: 0,
@@ -4762,20 +4807,7 @@ impl VulkanGsRenderer {
         }
 
         let prep_us = t_start.elapsed().as_micros() as u64;
-        let t_gpu = Instant::now();
-        unsafe {
-            self.device
-                .end_command_buffer(self.cmd_buf)
-                .map_err(|e| format!("end_command_buffer: {e}"))?;
-
-            let cbs = [self.cmd_buf];
-            let submits = [vk::SubmitInfo::default().command_buffers(&cbs)];
-            self.device
-                .queue_submit(self.queue, &submits, self.fence)
-                .map_err(|e| format!("vkQueueSubmit: {e}"))?;
-        }
-        self.frames[self.frame_slot].pending = true;
-        let _ = t_gpu;
+        self.submit_commands(final_image, out_w, out_h)?;
         if let Some(out) = out_rgba {
             let copy_len = out_bytes.min(self.staging_size);
             if self.async_readback {
@@ -4802,6 +4834,45 @@ impl VulkanGsRenderer {
         self.stats.last_gpu_us = gpu_us;
         self.stats.last_submit_us = t_start.elapsed().as_micros() as u64;
         Ok(tris)
+    }
+
+    fn submit_commands(
+        &mut self,
+        _image: vk::Image,
+        _width: u32,
+        _height: u32,
+    ) -> Result<(), String> {
+        let cbs = [self.cmd_buf];
+        let submit = vk::SubmitInfo::default().command_buffers(&cbs);
+        #[cfg(target_os = "linux")]
+        let frame = match &mut self.presenter {
+            Some(presenter) => presenter.acquire(self.frame_slot)?,
+            None => None,
+        };
+        #[cfg(target_os = "linux")]
+        let submit = if let Some(frame) = &frame {
+            frame.record_blit(self, _image, _width, _height);
+            submit
+                .wait_semaphores(std::slice::from_ref(&frame.acquired))
+                .wait_dst_stage_mask(&[vk::PipelineStageFlags::TRANSFER])
+                .signal_semaphores(std::slice::from_ref(&frame.ready))
+        } else {
+            submit
+        };
+        unsafe {
+            self.device
+                .end_command_buffer(self.cmd_buf)
+                .map_err(|e| format!("end_command_buffer: {e}"))?;
+            self.device
+                .queue_submit(self.queue, &[submit], self.fence)
+                .map_err(|e| format!("vkQueueSubmit: {e}"))?;
+        }
+        self.frames[self.frame_slot].pending = true;
+        #[cfg(target_os = "linux")]
+        if let (Some(frame), Some(presenter)) = (frame, &mut self.presenter) {
+            presenter.present(self.queue, frame)?;
+        }
+        Ok(())
     }
 
     /// Uploads a raw RGBA8888 framebuffer directly to GPU VRAM (`VkImage`) with optional readback.
@@ -4878,7 +4949,7 @@ impl VulkanGsRenderer {
                 &copy_region,
             );
 
-            if readback_rgba.is_some() {
+            if readback_rgba.is_some() || self.presents_directly() {
                 let to_src = [vk::ImageMemoryBarrier::default()
                     .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
                     .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
@@ -4895,6 +4966,8 @@ impl VulkanGsRenderer {
                     &[],
                     &to_src,
                 );
+            }
+            if readback_rgba.is_some() {
                 self.device.cmd_copy_image_to_buffer(
                     self.cmd_buf,
                     self.image,
@@ -4903,23 +4976,9 @@ impl VulkanGsRenderer {
                     &copy_region,
                 );
             }
-
-            self.device
-                .end_command_buffer(self.cmd_buf)
-                .map_err(|e| format!("end_command_buffer: {e}"))?;
-
-            let cbs = [self.cmd_buf];
-            let submits = [vk::SubmitInfo::default().command_buffers(&cbs)];
-            self.device
-                .queue_submit(self.queue, &submits, self.fence)
-                .map_err(|e| format!("vkQueueSubmit: {e}"))?;
-            self.device
-                .wait_for_fences(&[self.fence], true, u64::MAX)
-                .map_err(|e| format!("vkWaitForFences: {e}"))?;
-            self.device
-                .reset_fences(&[self.fence])
-                .map_err(|e| format!("vkResetFences: {e}"))?;
         }
+        self.submit_commands(self.image, self.stats.width, self.stats.height)?;
+        self.wait_frame_slot(self.frame_slot)?;
 
         if let Some(out) = readback_rgba {
             self.copy_completed_readback(0, out, copy_len);
@@ -4954,6 +5013,8 @@ impl Drop for VulkanGsRenderer {
         let _init_guard = VK_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let _ = self.device.device_wait_idle();
+            #[cfg(target_os = "linux")]
+            drop(self.presenter.take());
             for f in &self.frames {
                 self.device.destroy_fence(f.fence, None);
             }

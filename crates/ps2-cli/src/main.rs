@@ -3,10 +3,11 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use clap::builder::{PathBufValueParser, TypedValueParser};
 use clap::{Parser, Subcommand, ValueEnum};
 use ps2_core::{Ps2Machine, VideoStandard, encode_adpcm_block};
 use ps2_gs::{DeinterlaceMode, GsState, VulkanGsRenderer, probe_vulkan};
@@ -151,6 +152,9 @@ enum Command {
         /// Run N live steady-state frames submitting every completed frame to Vulkan and report FPS/latency.
         #[arg(long, default_value_t = 0)]
         bench_frames: u32,
+        /// Write one XXH3-128 digest per raw Vulkan RGBA frame. Readback affects benchmark timing.
+        #[arg(long, value_parser = PathBufValueParser::new().map(PathBuf::into_boxed_path))]
+        frame_hashes: Option<Box<Path>>,
         /// Target Vulkan GPU selection (`auto`, `igpu`, `dgpu`, or a substring of `deviceName`).
         #[arg(long, default_value = "auto")]
         gpu: String,
@@ -645,12 +649,16 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             fsr,
             fsr_sharpness,
             bench_frames,
+            frame_hashes,
             gpu,
             hud,
             dump_wav,
             memcard,
             no_memcard,
         } => {
+            if frame_hashes.is_some() && bench_frames == 0 {
+                return Err("--frame-hashes requires a positive --bench-frames".into());
+            }
             let (mut machine, report) = load_machine_and_report(file.as_ref())?;
             if let Some(iso_path) = &iso {
                 let disc = machine
@@ -1705,16 +1713,6 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     .save_to_file(mc_path)
                     .map_err(|e| format!("failed to save memcard {}: {e}", mc_path.display()))?;
             }
-            if let Some(state_path) = &save_state {
-                let bytes = machine
-                    .save_state_file(state_path)
-                    .map_err(|e| format!("failed to save state {}: {e}", state_path.display()))?;
-                println!(
-                    "Saved PS2S state ({:.1} KiB) to {}",
-                    (bytes as f64) / 1024.0,
-                    state_path.display()
-                );
-            }
             if let Some(ppm_path) = dump_ppm {
                 let mut rgba = Vec::new();
                 machine.gs.scanout_rgba(&mut rgba);
@@ -1824,9 +1822,6 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     machine.spu2.drain_audio_stream(&mut frame_pcm);
                 }
 
-                // True 2-Core Multi-Threaded GS (MTGS) Pipeline:
-                // Core 0 runs EE + VU1 + IOP + GS capture; Core 1 runs Vulkan prep + GPU submit
-                // True deterministic 3-stage pipeline (T-0005 Phase 1 + Phase 2):
                 // Core 0 (EE/IOP/DMAC) → ps2-mtvu (VIF1 + VU1 JIT) → ps2-mtgs-vk (GsState + Vulkan).
                 machine.attach_mtvu_mtgs(vk)?;
 
@@ -1839,6 +1834,37 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 let mut total_tris = 0u64;
                 let mut last_vk_rgba = Vec::new();
                 let mut mtgs_done_scratch = Vec::with_capacity(4);
+                let mut frame_log = String::new();
+                let mut observed = 0u32;
+                let mut record_frame = |done: ps2_gs::MtgsFrameDone| -> Result<(), String> {
+                    if frame_hashes.is_some() {
+                        use std::fmt::Write;
+                        let rgba = done
+                            .rgba
+                            .as_deref()
+                            .ok_or("Vulkan frame missing readback")?;
+                        let (w, h) = (done.width, done.height);
+                        if rgba.is_empty()
+                            || rgba.len() as u64 / 4 != u64::from(w) * u64::from(h)
+                            || !rgba.len().is_multiple_of(4)
+                        {
+                            return Err(format!("Invalid Vulkan frame size for {w}x{h}"));
+                        }
+                        observed += 1;
+                        let hash = xxhash_rust::xxh3::xxh3_128(rgba);
+                        writeln!(frame_log, "{observed} {w}x{h} {hash:032x}").unwrap();
+                    }
+                    if done.rendered {
+                        prep_ms_samples.push(done.prep_ms);
+                        hw_gpu_ms_samples.push(done.hw_gpu_ms);
+                        gpu_tot_ms_samples.push(done.gpu_tot_ms);
+                        total_tris += done.tris as u64;
+                        if let Some(rgba) = done.rgba {
+                            last_vk_rgba = rgba;
+                        }
+                    }
+                    Ok(())
+                };
 
                 let prof0_vif1 = machine.dmac.prof_vif1_ns;
                 let prof0_gif = machine.dmac.prof_gif_ns;
@@ -1856,7 +1882,9 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 let bench_start = Instant::now();
                 for fi in 0..bench_frames {
                     let t_f = Instant::now();
-                    if dump_vulkan_ppm.is_some() && fi + 1 == bench_frames {
+                    if frame_hashes.is_some()
+                        || (dump_vulkan_ppm.is_some() && fi + 1 == bench_frames)
+                    {
                         machine.gs.mtgs_request_next_vblank_readback();
                     }
                     let f0 = machine.gs.stats.frames_presented;
@@ -1895,15 +1923,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     mtgs_done_scratch.clear();
                     machine.gs.mtgs_pump_completions(&mut mtgs_done_scratch)?;
                     for done in mtgs_done_scratch.drain(..) {
-                        if done.rendered {
-                            prep_ms_samples.push(done.prep_ms);
-                            hw_gpu_ms_samples.push(done.hw_gpu_ms);
-                            gpu_tot_ms_samples.push(done.gpu_tot_ms);
-                            total_tris += done.tris as u64;
-                            if let Some(rgba) = done.rgba {
-                                last_vk_rgba = rgba;
-                            }
-                        }
+                        record_frame(done)?;
                     }
 
                     let wait_ms = t_w.elapsed().as_secs_f64() * 1000.0;
@@ -1916,20 +1936,21 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                         host_mon.sample_if_due(is_discrete_nvidia, false);
                     }
                 }
-                let wall_s = bench_start.elapsed().as_secs_f64().max(1e-6);
-
                 // Drain remaining in-flight MTVU + MTGS + Vulkan work and restore authoritative state.
                 let (vk, remaining) = machine.detach_mtvu_mtgs()?;
+                let wall_s = bench_start.elapsed().as_secs_f64().max(1e-6);
                 for done in remaining {
-                    if done.rendered {
-                        prep_ms_samples.push(done.prep_ms);
-                        hw_gpu_ms_samples.push(done.hw_gpu_ms);
-                        gpu_tot_ms_samples.push(done.gpu_tot_ms);
-                        total_tris += done.tris as u64;
-                        if let Some(rgba) = done.rgba {
-                            last_vk_rgba = rgba;
-                        }
+                    record_frame(done)?;
+                }
+                if let Some(path) = frame_hashes {
+                    if observed != bench_frames {
+                        return Err(format!(
+                            "Expected {bench_frames} frames, read back {observed}"
+                        ));
                     }
+                    std::fs::write(&path, frame_log)
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                    println!("Verified {observed} RGBA readbacks. Timing includes frame hashing.");
                 }
 
                 let fps = (bench_frames as f64) / wall_s;
@@ -1938,11 +1959,15 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 sorted_tot.sort_by(|a, b| a.total_cmp(b));
                 let p50 = sorted_tot[sorted_tot.len() / 2];
                 let p95 = sorted_tot[((sorted_tot.len() * 95) / 100).min(sorted_tot.len() - 1)];
-                let uniq_frames = gpu_tot_ms_samples.len().max(1);
+                // VBlank continues even if a guest stalls while reading the disc.
+                let uniq_frames = gpu_tot_ms_samples.len();
+                let rendered_fps = uniq_frames as f64 / wall_s;
+                let avg_tris = total_tris.checked_div(uniq_frames as u64).unwrap_or(0);
                 let avg_gpu_tot = avg(&gpu_tot_ms_samples);
                 let avg_hw_gpu = avg(&hw_gpu_ms_samples);
-                let gpu_pipe_fps = 1000.0 / avg_gpu_tot.max(0.001);
-                let hw_gpu_fps = 1000.0 / avg_hw_gpu.max(0.001);
+                let rate = |ms: f64| if ms > 0.0 { 1000.0 / ms } else { 0.0 };
+                let gpu_pipe_fps = rate(avg_gpu_tot);
+                let hw_gpu_fps = rate(avg_hw_gpu);
                 println!(
                     "=== Steady-State MTGS Benchmark ({bench_frames} VBlanks, {uniq_frames} unique GPU frames · {} · {}x{} -> {}x{} scale={}x fsr={}) ===",
                     vk.stats.device_name,
@@ -1960,10 +1985,19 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     avg(&tot_ms_samples),
                     avg(&prep_ms_samples),
                     avg_hw_gpu,
-                    total_tris / (uniq_frames as u64),
+                    avg_tris,
                     vk.stats.texture_uploads,
                 );
                 println!("PERF_METRIC mtgs_fps={fps:.3}");
+                #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+                if let Some(jit) = &bench_jit {
+                    println!(
+                        "PERF_METRIC ee_jit_code_bytes={}",
+                        jit.stats.code_bytes_emitted
+                    );
+                    println!("PERF_METRIC ee_jit_blocks={}", jit.stats.blocks_compiled);
+                }
+                println!("PERF_METRIC rendered_fps={rendered_fps:.3}");
                 println!("PERF_METRIC core0_cpu_ms={:.3}", avg(&cpu_ms_samples));
                 println!("PERF_METRIC core0_sync_ms={:.3}", avg(&wait_ms_samples));
                 println!("PERF_METRIC core0_p50_ms={p50:.3}");
@@ -2123,7 +2157,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                             output_w: vk.output_width(),
                             output_h: vk.output_height(),
                             fsr_enabled: vk.stats.fsr_enabled,
-                            triangles: (total_tris / (uniq_frames as u64)) as u32,
+                            triangles: avg_tris as u32,
                             audio_status,
                             frametime_history_ms: host_mon.history(),
                         };
@@ -2151,10 +2185,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                         vk_ppm_path.display()
                     );
                 }
-                return Ok(());
-            }
-
-            if let Some(vk_ppm_path) = dump_vulkan_ppm {
+            } else if let Some(vk_ppm_path) = dump_vulkan_ppm {
                 let mut vk = VulkanGsRenderer::new_with_gpu(
                     machine.gs.fb_width.max(1),
                     machine.gs.fb_height.max(1),
@@ -2259,6 +2290,18 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     prim_counts,
                     masked_cnt,
                     vk.stats.frame_depth_only_draws,
+                );
+            }
+            // A benchmark is part of the probe. Save only after the thread
+            // owning the GS has returned its final state to the machine.
+            if let Some(state_path) = &save_state {
+                let bytes = machine
+                    .save_state_file(state_path)
+                    .map_err(|e| format!("failed to save state {}: {e}", state_path.display()))?;
+                println!(
+                    "Saved PS2S state ({:.1} KiB) to {}",
+                    (bytes as f64) / 1024.0,
+                    state_path.display()
                 );
             }
         }
@@ -2372,7 +2415,7 @@ fn run_regression_check(
     let mut m_aud = Ps2Machine::new();
     m_aud.spu2.audio_stream_enabled = true;
     let tone: [i16; 28] = std::array::from_fn(|i| if i % 2 == 0 { 12_000 } else { -12_000 });
-    let blk = encode_adpcm_block(&tone, 0x06); // LOOP_START | LOOP_REPEAT
+    let blk = encode_adpcm_block(&tone, 0x07); // LOOP_START | LOOP_REPEAT | LOOP_END
     m_aud.spu2.ram_mut()[0x1000..0x1010].copy_from_slice(&blk);
     m_aud.spu2.write16(0x1C0, 0); // Core 0 V0 start_addr hi
     m_aud.spu2.write16(0x1C2, (0x1000 >> 1) as u16); // start_addr lo
@@ -2390,20 +2433,28 @@ fn run_regression_check(
     let mut total_audio_samples = 0usize;
     let mut peak_l_max = 0u16;
     let mut peak_r_max = 0u16;
+    let mut audio_drop = 0usize;
+    let mut silent_frames = 0usize;
     for _ in 0..60 {
         m_aud.spu2.step_cycles(768 * 801);
         m_aud.spu2.drain_audio_stream(&mut scratch);
         total_audio_samples += scratch.len();
+        audio_drop += 801usize.saturating_sub(scratch.len());
+        silent_frames += usize::from(m_aud.spu2.last_peak_l == 0 || m_aud.spu2.last_peak_r == 0);
         peak_l_max = peak_l_max.max(m_aud.spu2.last_peak_l);
         peak_r_max = peak_r_max.max(m_aud.spu2.last_peak_r);
     }
     let spu_diag = m_aud.spu2.diagnostics();
     println!(
-        "[3/4] SPU2 Audio: samples={total_audio_samples} peak_l={peak_l_max} peak_r={peak_r_max} active={} adma_c1_rem={} audio_drop=0",
+        "[3/4] SPU2 Audio: samples={total_audio_samples} peak_l={peak_l_max} peak_r={peak_r_max} active={} adma_c1_rem={} audio_drop={audio_drop} silent_frames={silent_frames}",
         spu_diag.cores[0].active_voices + spu_diag.cores[1].active_voices,
         spu_diag.cores[1].adma_fifo_len,
     );
-    if total_audio_samples < 40_000 || peak_l_max == 0 || peak_r_max == 0 {
+    if total_audio_samples != 60 * 801
+        || audio_drop != 0
+        || silent_frames != 0
+        || spu_diag.cores[1].adma_fifo_len != 0
+    {
         return Err(format!(
             "SPU2 stream regression: samples={total_audio_samples} peak_l={peak_l_max} peak_r={peak_r_max}"
         ));

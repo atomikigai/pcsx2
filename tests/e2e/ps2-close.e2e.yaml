@@ -1,0 +1,28 @@
+schema_version: 2
+id: ps2-close
+adapter: desktop
+timeout_ms: 60000
+covers:
+  - "crates/ps2-ui/src/main.rs"
+display:
+  backend: wayland_only
+  width: 1280
+  height: 720
+launch:
+  exits: true
+  command: ["${repo}/target/release/ps2-studio", --bios, "${env:PS2_BIOS_PAL}", --iso, "${env:PS2_NFSMW_ISO}", --load-state, "${env:PS2_NFSMW_GARAGE_STATE}", --fullscreen]
+  env:
+    MANGOHUD: "1"
+    MANGOHUD_CONFIG: "fps,frametime,frame_timing,autostart_log=1,log_duration=3,output_folder=${work}"
+    PS2_STUDIO_NO_GAMEPAD: "1"
+    PS2_STUDIO_PERF_LOG: "1"
+    PS2_STUDIO_EXIT_AFTER_SECS: "9"
+steps:
+  - wait_for:
+      run: [grep, -F, "[ps2-display]", "${work}/app.log"]
+      timeout_ms: 7500
+  - screenshot garage
+  - wait 9500
+  - run:
+      run: [grep, -F, "_summary.csv", "${work}/app.log"]
+      expect_exit: 0

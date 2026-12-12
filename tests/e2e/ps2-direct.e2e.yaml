@@ -1,0 +1,64 @@
+schema_version: 2
+id: ps2-direct
+adapter: desktop
+timeout_ms: 120000
+covers:
+  - "crates/ps2-gs/src/vulkan_renderer/**"
+  - "crates/ps2-ui/src/direct.rs"
+  - "crates/ps2-gs/src/mtgs.rs"
+  - "crates/ps2-ui/src/emu_thread.rs"
+display:
+  backend: wayland_only
+  width: 1280
+  height: 720
+launch:
+  exits: true
+  command: ["${repo}/target/release/ps2-studio", --direct, --bios, "${env:PS2_BIOS_PAL}", --iso, "${env:PS2_NFSMW_ISO}", --load-state, "${env:PS2_NFSMW_RACE_STATE}", --scale, "3", --smooth-3d-textures, --save-state, "${work}/quick.ps2s"]
+  env:
+    MANGOHUD: "1"
+    MANGOHUD_CONFIG: "fps,frametime,frame_timing,autostart_log=1,log_duration=5,log_interval=0,output_folder=${work}"
+    PS2_STUDIO_NO_GAMEPAD: "1"
+    PS2_STUDIO_PERF_LOG: "1"
+    PS2_STUDIO_EXIT_AFTER_SECS: "12"
+steps:
+  - wait_for:
+      run: [grep, -F, "[ps2-direct] Wayland Vulkan 1280x720", "${work}/app.log"]
+      timeout_ms: 7000
+  - wait 1600
+  - screenshot start
+  - press k
+  - wait 3600
+  - screenshot driving
+  - expect_visual:
+      before: start
+      after: driving
+      region: [420, 240, 480, 340]
+      expect: changed
+  - press a
+  - wait 1100
+  - run:
+      run: [grep, -F, "[ps2-pad0] lx=0 ly=128", "${work}/app.log"]
+      expect_exit: 0
+  - press F5
+  - wait_for:
+      run: [grep, -F, "Saved ${work}/quick.ps2s", "${work}/app.log"]
+      timeout_ms: 2500
+  - wait 700
+  - press F8
+  - wait 1500
+  - screenshot resumed
+  - expect_visual:
+      before: driving
+      after: resumed
+      region: [420, 240, 480, 340]
+      expect: changed
+  - wait 4300
+  - run:
+      run: [grep, -F, "_summary.csv", "${work}/app.log"]
+      expect_exit: 0
+  - run:
+      run: [grep, -E, "vk_frames=[1-9][0-9]* .*audio_drop=0 ", "${work}/app.log"]
+      expect_exit: 0
+  - run:
+      run: [grep, -E, "audio_drop=[1-9]|MTVU error|panicked", "${work}/app.log"]
+      expect_exit: 1

@@ -5,9 +5,8 @@
 //! register writes, `HBlank`, and `VBlank` by routing the entire ordered command stream
 //! `EE → ps2-mtvu → ps2-mtgs-vk`.
 //!
-//! Backpressure is bounded end-to-end (`MAX_FRAMES_IN_FLIGHT = 2`), recycle sends are
-//! non-blocking (`try_send`), and `done_tx` is unbounded so the 3-thread pipeline is
-//! mathematically deadlock-free and produces bit-exact `WAV`, `PPM`, and `PS2S` parity.
+//! The EE bounds outstanding frames end-to-end. Workers recycle buffers with
+//! `try_send` and report completions over an unbounded channel.
 
 #![forbid(unsafe_code)]
 
@@ -23,9 +22,9 @@ use ps2_gs::{
 use crate::vif::VifUnit;
 use crate::vu::VuUnit;
 
-const MTVU_FLUSH_THRESHOLD: usize = 128 * 1024;
-const MTVU_INIT_CAP: usize = 256 * 1024;
-const MTVU_POOL_SIZE: usize = 16;
+const MTVU_FLUSH_THRESHOLD: usize = 1024 * 1024;
+const MTVU_INIT_CAP: usize = 2048 * 1024;
+const MTVU_POOL_SIZE: usize = 4;
 
 const OP_VIF1_SLICE: u8 = 1;
 const OP_VIF1_WORD: u8 = 2;
@@ -61,6 +60,7 @@ pub struct MtvuProducer {
     batch: Vec<u8>,
     next_vblank_readback: bool,
     frames_in_flight: usize,
+    frame_limit: usize,
     completed: Vec<MtgsFrameDone>,
     worker_error: Option<String>,
     handle: Option<JoinHandle<MtvuWorkerOutput>>,
@@ -83,7 +83,7 @@ impl MtvuProducer {
         )
     }
 
-    /// Spawns Thread 3 (`ps2-mtgs-vk`) with `mode` (`Headless` or `LiveDisplay`) and
+    /// Spawns Thread 3 (`ps2-mtgs-vk`) with `mode` and
     /// Thread 2 (`ps2-mtvu`), returning the EE-side `MtvuProducer`.
     pub fn spawn_with_mode(
         mut worker_vif1: VifUnit,
@@ -147,6 +147,12 @@ impl MtvuProducer {
             batch,
             next_vblank_readback: false,
             frames_in_flight: 0,
+            // Let EE, VU1 and GS each work on a field in throughput runs. Keep
+            // the shorter queue for input latency during paced play.
+            frame_limit: match mode {
+                MtgsRenderMode::LiveDisplay => MAX_FRAMES_IN_FLIGHT,
+                MtgsRenderMode::Headless | MtgsRenderMode::LiveUncapped => MAX_FRAMES_IN_FLIGHT + 1,
+            },
             completed: Vec::with_capacity(8),
             worker_error: None,
             handle: Some(handle),
@@ -323,7 +329,7 @@ impl GsCommandSink for MtvuProducer {
                 }
             }
         }
-        while self.frames_in_flight >= MAX_FRAMES_IN_FLIGHT {
+        while self.frames_in_flight >= self.frame_limit {
             match self.done_rx.recv() {
                 Ok(Ok(done)) => {
                     self.frames_in_flight = self.frames_in_flight.saturating_sub(1);
