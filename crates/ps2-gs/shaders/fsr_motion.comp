@@ -1,0 +1,60 @@
+#version 450
+// The GS supplies a color image and Z, but no object velocities. Estimate
+// current -> previous displacement in render pixels for each 8x8 block.
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0) uniform sampler2D currentFrame;
+layout(binding=1) uniform sampler2D previousFrame;
+layout(binding=2,rg16f) writeonly uniform image2D motion;
+layout(binding=3,r8) writeonly uniform image2D reactive;
+layout(push_constant) uniform Params { vec2 jitterDelta; uint reset; } pc;
+shared float error[64];
+shared vec2 best;
+shared vec3 samples[9];
+
+vec3 sampleAt(sampler2D frame, vec2 p) {
+    return textureLod(frame, (p+0.5)/vec2(textureSize(frame,0)),0.0).rgb;
+}
+
+void main() {
+    uint id=gl_LocalInvocationIndex;
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    bool inside=all(lessThan(p,textureSize(currentFrame,0)));
+    if (pc.reset!=0) {
+        if (inside) {
+            imageStore(motion,p,vec4(0.0));
+            imageStore(reactive,p,vec4(1.0));
+        }
+        return;
+    }
+    vec2 origin=vec2(gl_WorkGroupID.xy*8u)+1.0;
+    if (id==0) best=vec2(0.0);
+    if (id<9) samples[id]=sampleAt(currentFrame,origin+vec2(id%3,id/3)*3.0);
+    barrier();
+    // A coarse search, then refine the winning candidate. Favor stationary
+    // UI elements and uniform surfaces when matches are ambiguous.
+    vec2 offset=vec2(id%8,id/8)-4.0;
+    for(int pass=0;pass<2;pass++) {
+        float stepSize=pass==0 ? 4.0 : 1.0;
+        vec2 v=best+offset*stepSize;
+        float cost=0.00015*dot(v,v);
+        for(int i=0;i<9;i++){
+            vec3 prev=sampleAt(previousFrame,origin+vec2(i%3,i/3)*3.0+v+pc.jitterDelta);
+            cost+=dot(abs(samples[i]-prev),vec3(0.25,0.5,0.25));
+        }
+        error[id]=cost;
+        barrier();
+        if(id==0) {
+            int winner=36;
+            for(int i=0;i<64;i++) if(error[i]<error[winner]) winner=i;
+            best+=(vec2(winner%8,winner/8)-4.0)*stepSize;
+        }
+        barrier();
+    }
+    if (inside) {
+        vec3 diff=abs(texelFetch(currentFrame,p,0).rgb-sampleAt(previousFrame,vec2(p)+best+pc.jitterDelta));
+        // Reject history at cuts, occlusion edges and fast-changing effects.
+        float mask=smoothstep(0.035,0.24,max(diff.x,max(diff.y,diff.z)));
+        imageStore(motion,p,vec4(best,0.0,0.0));
+        imageStore(reactive,p,vec4(mask));
+    }
+}

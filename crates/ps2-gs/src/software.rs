@@ -571,6 +571,8 @@ pub struct DrawCallRecord {
     pub tex_a: (u8, u8),
     pub tex_a_aem: bool,
     pub vram_gen: u64,
+    /// A host upload replaced a render target before this texture was sampled.
+    pub texture_uploaded: bool,
     /// Per-frame CLUT cache snapshot index (`u16::MAX` if no CLUT cache was loaded).
     pub clut_id: u16,
     /// Content hash of the active CLUT cache snapshot (`0` if `clut_id == u16::MAX`).
@@ -780,6 +782,9 @@ pub struct GsState {
     frame_written_fbs: [usize; 16],
     frame_written_fb_len: usize,
     last_written_fb: usize,
+    /// Full-stride host uploads at GS framebuffer bases (8 KiB pages).
+    /// Keep the pitch and PSM until a draw writes to that target again.
+    uploaded_pages: [(u16, u8); GS_VRAM_SIZE / 8192],
     ctx2: GsContext2,
     zbuf_shadow: Vec<u32>,
 
@@ -894,6 +899,7 @@ impl GsState {
             frame_written_fbs: [usize::MAX; 16],
             frame_written_fb_len: 0,
             last_written_fb: usize::MAX,
+            uploaded_pages: [(0, 0); GS_VRAM_SIZE / 8192],
             ctx2: GsContext2::default(),
             zbuf_shadow: Vec::new(),
             vertex_queue: [Vertex::default(); 3],
@@ -1070,6 +1076,7 @@ impl GsState {
             frame_written_fbs: [usize::MAX; 16],
             frame_written_fb_len: 0,
             last_written_fb: usize::MAX,
+            uploaded_pages: [(0, 0); GS_VRAM_SIZE / 8192],
             ctx2: self.ctx2,
             zbuf_shadow: Vec::new(),
             vertex_queue: [Vertex::default(); 3],
@@ -1425,6 +1432,7 @@ impl GsState {
         self.last_live_tex_runs.clear();
         self.known_gpu_tex_hashes.fill([0u64; 2]);
         self.frame_written_fbs = [usize::MAX; 16];
+        self.uploaded_pages.fill((0, 0));
         self.frame_written_fb_len = 0;
         self.last_written_fb = usize::MAX;
         self.ctx2 = GsContext2::default();
@@ -2070,7 +2078,36 @@ impl GsState {
     }
 
     #[inline]
-    fn is_known_gpu_rtt_tex(&self, tbp0_bytes: usize, psm: u8) -> bool {
+    fn texture_uploaded(&self, tex: &Tex0State) -> bool {
+        tex.tbp0_bytes.is_multiple_of(8192)
+            && tex.tbw_px != 0
+            && self.uploaded_pages.get(tex.tbp0_bytes / 8192) == Some(&(tex.tbw_px as u16, tex.psm))
+    }
+
+    #[inline]
+    fn record_framebuffer_write(&mut self, base: usize, mask: u32) {
+        if mask == u32::MAX || self.last_written_fb == base {
+            return;
+        }
+        self.last_written_fb = base;
+        if let Some(upload) = self.uploaded_pages.get_mut(base / 8192) {
+            *upload = (0, 0);
+        }
+        if self.frame_written_fb_len < self.frame_written_fbs.len()
+            && !self.frame_written_fbs[..self.frame_written_fb_len].contains(&base)
+        {
+            self.frame_written_fbs[self.frame_written_fb_len] = base;
+            self.frame_written_fb_len += 1;
+        }
+    }
+
+    #[inline]
+    fn is_known_gpu_rtt_tex(&self, dc: &DrawCallRecord) -> bool {
+        let tbp0_bytes = dc.tex0.tbp0_bytes;
+        let psm = dc.tex0.psm;
+        if dc.texture_uploaded {
+            return false;
+        }
         if !self.skip_main_fb_sw_raster || !matches!(psm, 0x00 | 0x01 | 0x02 | 0x0A) {
             return false;
         }
@@ -2430,19 +2467,8 @@ impl GsState {
                                     } else {
                                         (u16::MAX, 0)
                                     };
-                                    if fb_mask != 0xFFFF_FFFF
-                                        && fb_base_bytes != self.last_written_fb
-                                    {
-                                        self.last_written_fb = fb_base_bytes;
-                                        if self.frame_written_fb_len < self.frame_written_fbs.len()
-                                            && !self.frame_written_fbs[..self.frame_written_fb_len]
-                                                .contains(&fb_base_bytes)
-                                        {
-                                            self.frame_written_fbs[self.frame_written_fb_len] =
-                                                fb_base_bytes;
-                                            self.frame_written_fb_len += 1;
-                                        }
-                                    }
+                                    let texture_uploaded = textured && self.texture_uploaded(&tex0);
+                                    self.record_framebuffer_write(fb_base_bytes, fb_mask);
                                     let mut tmpl = DrawCallRecord {
                                         index: 0,
                                         prim: kind,
@@ -2465,6 +2491,7 @@ impl GsState {
                                         tex_a: self.tex_a,
                                         tex_a_aem: self.tex_a_aem,
                                         vram_gen: self.vram_gen,
+                                        texture_uploaded,
                                         clut_id,
                                         clut_hash,
                                         tex_snap_id: u16::MAX,
@@ -3083,6 +3110,21 @@ impl GsState {
                     self.trx_active = xdir == 0 && self.trx_w > 0 && self.trx_h > 0;
                     if self.trx_active {
                         self.snapshot_overwritten_textures();
+                        // Movies can be split into several transfers. Only the first
+                        // strip starts at the origin. Palette writes and unrelated
+                        // transfers must not be mistaken for a new color surface.
+                        if self.dst_base_bytes.is_multiple_of(8192)
+                            && self.trx_dst_x == 0
+                            && self.trx_dst_y == 0
+                            && self.trx_w == self.dst_stride_px
+                            && matches!(self.dst_psm, 0x00 | 0x01 | 0x02 | 0x0a)
+                        {
+                            self.uploaded_pages[self.dst_base_bytes / 8192] =
+                                (self.dst_stride_px as u16, self.dst_psm);
+                            if self.last_written_fb == self.dst_base_bytes {
+                                self.last_written_fb = usize::MAX;
+                            }
+                        }
                         self.vram_gen = self.vram_gen.wrapping_add(1);
                         self.mark_trx_vram_dirty();
                         if self.dst_base_bytes == self.fb_base_bytes
@@ -3322,7 +3364,7 @@ impl GsState {
                 let first_dc = run.first_dc as usize;
                 let last_dc = run.last_dc as usize;
                 let dc = self.draw_calls[first_dc];
-                if self.is_known_gpu_rtt_tex(dc.tex0.tbp0_bytes, dc.tex0.psm) {
+                if self.is_known_gpu_rtt_tex(&dc) {
                     continue;
                 }
                 let snap_id = if let Some(&existing) = self.tex_snap_index.get(&run.key) {
@@ -3393,7 +3435,7 @@ impl GsState {
                     continue;
                 }
                 let dc = self.last_completed_frame[first_dc];
-                if self.is_known_gpu_rtt_tex(dc.tex0.tbp0_bytes, dc.tex0.psm) {
+                if self.is_known_gpu_rtt_tex(&dc) {
                     continue;
                 }
                 let snap_id = if let Some(&existing) = self.last_tex_snap_index.get(&run.key) {
@@ -4458,15 +4500,8 @@ impl GsState {
                 } else {
                     (u16::MAX, 0)
                 };
-            if fb_mask != 0xFFFF_FFFF && fb_base_bytes != self.last_written_fb {
-                self.last_written_fb = fb_base_bytes;
-                if self.frame_written_fb_len < self.frame_written_fbs.len()
-                    && !self.frame_written_fbs[..self.frame_written_fb_len].contains(&fb_base_bytes)
-                {
-                    self.frame_written_fbs[self.frame_written_fb_len] = fb_base_bytes;
-                    self.frame_written_fb_len += 1;
-                }
-            }
+            let texture_uploaded = textured && self.texture_uploaded(&tex0);
+            self.record_framebuffer_write(fb_base_bytes, fb_mask);
             let dc_idx = self.draw_calls.len() as u32;
             if textured && !matches!(tex0.psm, 0x30 | 0x31 | 0x32 | 0x3A) {
                 self.record_live_texture(tex0, clut_hash, dc_idx, dc_idx);
@@ -4493,6 +4528,7 @@ impl GsState {
                 tex_a: self.tex_a,
                 tex_a_aem: self.tex_a_aem,
                 vram_gen: self.vram_gen,
+                texture_uploaded,
                 clut_id,
                 clut_hash,
                 tex_snap_id: u16::MAX,

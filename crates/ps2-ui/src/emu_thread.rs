@@ -121,6 +121,8 @@ impl PacingMode {
 
 #[derive(Debug, Clone)]
 pub struct EmuLaunchConfig {
+    pub pad: crate::settings::PadSettings,
+    pub volume: u8,
     #[cfg(target_os = "linux")]
     pub direct_window: Option<Arc<winit::window::Window>>,
     pub primary: Option<String>,
@@ -129,6 +131,7 @@ pub struct EmuLaunchConfig {
     pub save_state: Option<PathBuf>,
     /// Memory Card image for slot 1: loaded at start, written back when the game saves.
     pub memcard: Option<PathBuf>,
+    pub nvram: Option<PathBuf>,
     pub fast_boot: bool,
     pub console_mode: bool,
     pub show_perf_hud: bool,
@@ -439,7 +442,6 @@ struct MtgsHudInput {
     internal_scale: u32,
     internal_w: u32,
     internal_h: u32,
-    fsr_enabled: bool,
     audio_status: String,
     frametime_history_ms: Vec<f32>,
 }
@@ -452,6 +454,7 @@ enum MtgsVkJob {
         synchronous: bool,
     },
     SetUpscale(UpscaleConfig),
+    ResetHistory,
     SwitchGpu {
         pref: GpuPreference,
         fb_w: u32,
@@ -599,7 +602,7 @@ impl MtgsVkWorker {
                                             internal_h: h.internal_h,
                                             output_w: out_w,
                                             output_h: out_h,
-                                            fsr_enabled: h.fsr_enabled,
+                                            fsr: vk_ref.stats.fsr,
                                             triangles: tris,
                                             audio_status: h.audio_status,
                                             frametime_history_ms: h.frametime_history_ms,
@@ -635,6 +638,12 @@ impl MtgsVkWorker {
                                 status_note: None,
                                 unsolicited: false,
                             });
+                        }
+                        MtgsVkJob::ResetHistory => {
+                            held_frame = false;
+                            if let Some(vk) = vk_opt.as_mut() {
+                                vk.reset_upscale_history();
+                            }
                         }
                         MtgsVkJob::SetUpscale(cfg) => {
                             if let Some(vk_ref) = vk_opt.as_mut() {
@@ -747,6 +756,7 @@ struct EmuWorker {
     gpu_pref: GpuPreference,
     pacing_mode: PacingMode,
     audio_out: HostAudioOut,
+    pad: crate::settings::PadSettings,
     audio_scratch: Vec<(i16, i16)>,
 
     running: bool,
@@ -771,6 +781,7 @@ struct EmuWorker {
     perf_log_enabled: bool,
     memcard_path: Option<PathBuf>,
     memcard_flush_at: Option<Instant>,
+    memcard_writer: Option<JoinHandle<bool>>,
     nvram_path: Option<PathBuf>,
     perf_window_emu_ms: Vec<f32>,
     perf_window_cpu_ms: Vec<f32>,
@@ -795,7 +806,7 @@ struct EmuWorker {
 
 impl EmuWorker {
     fn new(
-        config: EmuLaunchConfig,
+        mut config: EmuLaunchConfig,
         vulkan_info: VulkanBackendInfo,
         display_frames: DisplayFrames,
     ) -> Self {
@@ -833,14 +844,24 @@ impl EmuWorker {
                 Err(e) => status_note = format!("ISO mount error ({e})"),
             }
         }
-        let nvram_path = config.memcard.as_deref().and_then(|mc| {
-            let dir = mc.parent()?;
-            let root = if dir.file_name().and_then(|s| s.to_str()) == Some("memcards") {
-                dir.parent().unwrap_or(dir)
+        if config.upscale_cfg.aspect_ratio == Some(ps2_gs::AspectRatio::Widescreen) {
+            if let Some(crc) = machine.enable_widescreen() {
+                eprintln!("[ps2-aspect] 16:9 {} {crc:08X}", machine.cdvd.disc_serial);
             } else {
-                dir
-            };
-            Some(root.join("nvram.nvm"))
+                config.upscale_cfg.aspect_ratio = Some(ps2_gs::AspectRatio::Standard);
+                eprintln!("[ps2-aspect] 4:3 (no widescreen profile)");
+            }
+        }
+        let nvram_path = config.nvram.or_else(|| {
+            config.memcard.as_deref().and_then(|mc| {
+                let dir = mc.parent()?;
+                let root = if dir.file_name().and_then(|s| s.to_str()) == Some("memcards") {
+                    dir.parent().unwrap_or(dir)
+                } else {
+                    dir
+                };
+                Some(root.join("nvram.nvm"))
+            })
         });
         if let Some(nvm) = nvram_path.as_deref()
             && nvm.exists()
@@ -848,10 +869,13 @@ impl EmuWorker {
         {
             status_note = format!("{status_note} · {e}");
         }
-        if let Some(mc) = config.memcard.as_deref()
+        let mut memcard_path = config.memcard;
+        if let Some(mc) = memcard_path.as_deref()
             && mc.exists()
             && let Err(e) = machine.sio2.memcard0.load_from_file(mc)
         {
+            // A card we could not load must never be replaced by a blank one.
+            memcard_path = None;
             status_note = format!("{status_note} · {e}");
         }
         if let Some(state_path) = config.load_state {
@@ -955,7 +979,8 @@ impl EmuWorker {
             vulkan_info,
             gpu_pref: config.gpu_pref,
             pacing_mode: config.pacing_mode,
-            audio_out: HostAudioOut::new(),
+            audio_out: HostAudioOut::new(config.volume),
+            pad: config.pad,
             audio_scratch: Vec::with_capacity(1024),
             running: true,
             engine_mode: initial_engine,
@@ -983,7 +1008,8 @@ impl EmuWorker {
             measured_fps: 59.94,
             emu_ms_avg: 0.0,
             perf_log_enabled,
-            memcard_path: config.memcard,
+            memcard_path,
+            memcard_writer: None,
             memcard_flush_at: None,
             nvram_path,
             perf_window_emu_ms: Vec::with_capacity(120),
@@ -1188,11 +1214,19 @@ impl EmuWorker {
             eprintln!("[nvram] failed to write {}: {e}", nvm_path.display());
         }
         const SETTLE: Duration = Duration::from_secs(2);
-        let Some(path) = self.memcard_path.clone() else {
-            return;
-        };
         let card = &mut self.machine.sio2.memcard0;
-        if !card.dirty {
+        // Serialize writes, including a final write on return to the library.
+        if let Some(writer) = &self.memcard_writer {
+            if !now && !writer.is_finished() {
+                return;
+            }
+            if let Some(writer) = self.memcard_writer.take()
+                && !writer.join().unwrap_or(false)
+            {
+                card.dirty = true;
+            }
+        }
+        if !card.dirty || self.memcard_path.is_none() {
             return;
         }
         let t = Instant::now();
@@ -1201,6 +1235,9 @@ impl EmuWorker {
             return;
         }
         self.memcard_flush_at = None;
+        let Some(path) = self.memcard_path.clone() else {
+            return;
+        };
         card.dirty = false;
         let Some(bytes) = card.raw_bytes().map(<[u8]>::to_vec) else {
             return;
@@ -1209,18 +1246,32 @@ impl EmuWorker {
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            let tmp = path.with_extension("ps2.tmp");
-            if let Err(e) = std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &path))
-            {
+            use std::io::Write;
+            let tmp = path.with_extension(format!("ps2.{}.tmp", std::process::id()));
+            let result = std::fs::File::create_new(&tmp).and_then(|mut file| {
+                let result = file
+                    .write_all(&bytes)
+                    .and_then(|()| file.sync_all())
+                    .and_then(|()| std::fs::rename(&tmp, &path));
+                if result.is_err() {
+                    let _ = std::fs::remove_file(tmp);
+                }
+                result
+            });
+            if let Err(e) = result {
                 eprintln!("[memcard] failed to write {}: {e}", path.display());
+                return false;
             }
+            true
         };
         if now {
-            write();
+            card.dirty = !write();
         } else {
-            let _ = thread::Builder::new()
+            self.memcard_writer = thread::Builder::new()
                 .name("memcard-write".into())
-                .spawn(write);
+                .spawn(write)
+                .ok();
+            card.dirty = self.memcard_writer.is_none();
         }
     }
 
@@ -1427,7 +1478,7 @@ impl EmuWorker {
                             * self.upscale_cfg.internal_scale,
                         output_w: out_w,
                         output_h: out_h,
-                        fsr_enabled: self.upscale_cfg.fsr_enabled,
+                        fsr: done.fsr,
                         triangles: done.tris,
                         audio_status: if self.audio_out.muted {
                             "SPU2 MUTED".to_string()
@@ -1571,7 +1622,7 @@ impl EmuWorker {
                 self.status_note = format!("Frame Pacing: {}", self.pacing_mode.label());
             }
             EmuCommand::CycleResolutionScale => {
-                // Cycle: 1x Native -> 2x -> 3x -> 1080p (1x+FSR iGPU) -> 1080p (2x dGPU) -> 1x
+                // Cycle resolution independently from the user's FSR selection.
                 let next = match (
                     self.upscale_cfg.internal_scale,
                     self.upscale_cfg.output_resolution,
@@ -1589,7 +1640,6 @@ impl EmuWorker {
                     (3, None) => UpscaleConfig {
                         internal_scale: 1,
                         output_resolution: Some((1920, 1080)),
-                        fsr_enabled: true,
                         ..self.upscale_cfg
                     },
                     (1, Some((1920, 1080))) => UpscaleConfig {
@@ -1616,19 +1666,13 @@ impl EmuWorker {
                 self.refresh_framebuffer_image();
             }
             EmuCommand::ToggleFsr => {
-                self.upscale_cfg.fsr_enabled = !self.upscale_cfg.fsr_enabled;
+                self.upscale_cfg.fsr = self.upscale_cfg.fsr.cycle(true);
                 if let Some(mtgs) = &self.mtgs_vk {
                     let _ = mtgs.job_tx.send(MtgsVkJob::SetUpscale(self.upscale_cfg));
                 }
                 self.last_rendered_capture_gen = u64::MAX;
-                self.status_note = if self.upscale_cfg.fsr_enabled {
-                    format!(
-                        "AMD FSR 1.0 (EASU + RCAS) ON · sharpness {:.0}%",
-                        self.upscale_cfg.fsr_sharpness * 100.0
-                    )
-                } else {
-                    "AMD FSR 1.0 OFF".to_string()
-                };
+                self.status_note =
+                    format!("Reescalado solicitado · {}", self.upscale_cfg.fsr.label());
                 self.refresh_framebuffer_image();
             }
             EmuCommand::ToggleTextureFilter => {
@@ -1647,9 +1691,25 @@ impl EmuWorker {
                 self.status_note = format!("GS Deinterlace: {}", mode.label());
             }
             EmuCommand::SetButton { mask, pressed } => {
+                use ps2_core::pad_button::*;
+                let mask = match mask {
+                    CROSS if self.pad.swap_cross => CIRCLE,
+                    CIRCLE if self.pad.swap_cross => CROSS,
+                    SQUARE if self.pad.swap_square => TRIANGLE,
+                    TRIANGLE if self.pad.swap_square => SQUARE,
+                    other => other,
+                };
                 self.machine.sio2.pad0.set_button(mask, pressed);
+                if self.perf_log_enabled {
+                    eprintln!("[ps2-pad0] mask={mask:#06x} pressed={pressed}");
+                }
             }
             EmuCommand::SetLeftStick { x, y } => {
+                let y = if self.pad.invert_y && y != 128 {
+                    255 - y
+                } else {
+                    y
+                };
                 self.machine.sio2.pad0.lx = x;
                 self.machine.sio2.pad0.ly = y;
                 if self.perf_log_enabled {
@@ -1657,6 +1717,11 @@ impl EmuWorker {
                 }
             }
             EmuCommand::SetRightStick { x, y } => {
+                let y = if self.pad.invert_y && y != 128 {
+                    255 - y
+                } else {
+                    y
+                };
                 self.machine.sio2.pad0.rx = x;
                 self.machine.sio2.pad0.ry = y;
             }
@@ -1800,6 +1865,9 @@ impl EmuWorker {
     }
 
     fn invalidate_jit_caches(&mut self) {
+        if let Some(worker) = &self.mtgs_vk {
+            let _ = worker.job_tx.send(MtgsVkJob::ResetHistory);
+        }
         self.jit_cache.clear();
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         if let Some(native) = &mut self.native_jit {
@@ -1890,7 +1958,6 @@ impl EmuWorker {
             internal_scale: self.upscale_cfg.internal_scale,
             internal_w: self.machine.gs.fb_width.max(1) * self.upscale_cfg.internal_scale,
             internal_h: self.machine.gs.fb_height.max(1) * self.upscale_cfg.internal_scale,
-            fsr_enabled: self.upscale_cfg.fsr_enabled,
             audio_status,
             frametime_history_ms: hist,
         })
@@ -1983,7 +2050,7 @@ impl EmuWorker {
                 internal_h: out_h,
                 output_w: out_w,
                 output_h: out_h,
-                fsr_enabled: false,
+                fsr: ps2_gs::FsrMode::Off,
                 triangles: 0,
                 audio_status: if self.audio_out.muted {
                     "SPU2 MUTED".to_string()
@@ -2173,30 +2240,32 @@ impl EmuWorker {
             }
         };
 
-        // Only collect EE serial console lines while waiting for the first GS draw call.
-        let (ee_stdout_lines, bios_header) =
-            if gs.stats.draw_calls == 0 && !self.machine.hw.ee_stdout.is_empty() {
-                let lines: Vec<String> = self
-                    .machine
-                    .hw
-                    .ee_stdout
-                    .lines()
-                    .map(|l| l.trim_end_matches('\r').to_string())
-                    .filter(|l| !l.is_empty())
-                    .collect();
-                let hdr = self.machine.loaded_bios.as_ref().map(|b| {
-                    format!(
-                        "PS2 BIOS {} ({}) · {} ROMDIR modules · IOP POST2: {:?}",
-                        b.version_str,
-                        b.region,
-                        b.modules.len(),
-                        self.machine.iop.post_codes
-                    )
-                });
-                (lines, hdr)
-            } else {
-                (Vec::new(), None)
-            };
+        // MTGS produces images without updating the EE's GS draw counter.
+        let (ee_stdout_lines, bios_header) = if self.frame_image.is_none()
+            && gs.stats.draw_calls == 0
+            && !self.machine.hw.ee_stdout.is_empty()
+        {
+            let lines: Vec<String> = self
+                .machine
+                .hw
+                .ee_stdout
+                .lines()
+                .map(|l| l.trim_end_matches('\r').to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            let hdr = self.machine.loaded_bios.as_ref().map(|b| {
+                format!(
+                    "PS2 BIOS {} ({}) · {} ROMDIR modules · IOP POST2: {:?}",
+                    b.version_str,
+                    b.region,
+                    b.modules.len(),
+                    self.machine.iop.post_codes
+                )
+            });
+            (lines, hdr)
+        } else {
+            (Vec::new(), None)
+        };
 
         let inspect = if self.inspect_req.console_mode {
             StudioInspectData::default()

@@ -35,7 +35,7 @@ pub struct HudTelemetry {
     pub internal_h: u32,
     pub output_w: u32,
     pub output_h: u32,
-    pub fsr_enabled: bool,
+    pub fsr: crate::FsrMode,
     pub triangles: u32,
     pub audio_status: String,
     pub frametime_history_ms: Vec<f32>,
@@ -63,7 +63,7 @@ impl Default for HudTelemetry {
             internal_h: 508,
             output_w: 1920,
             output_h: 1080,
-            fsr_enabled: false,
+            fsr: crate::FsrMode::Off,
             triangles: 0,
             audio_status: "SPU2 48kHz OK".to_string(),
             frametime_history_ms: Vec::new(),
@@ -388,7 +388,11 @@ pub fn draw_hud_overlay(buf: &mut [u8], width: u32, height: u32, is_bgra: bool, 
         t.vk_prep_ms
     );
 
-    let fsr_tag = if t.fsr_enabled { "FSR 1.0" } else { "Bilinear" };
+    let fsr_tag = if t.fsr.enabled() {
+        t.fsr.label()
+    } else {
+        "Bilinear"
+    };
     let line_render = format!(
         "{}x{} ({}x IR + {fsr_tag}) | {}",
         t.output_w, t.output_h, t.internal_scale, t.audio_status

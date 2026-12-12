@@ -854,7 +854,9 @@ fn vulkan_smooths_magnified_triangles_without_changing_sprites() {
     let sprite = pixel(447, 64);
     assert_eq!(nearest[sprite], 32);
     assert_eq!(nearest[sprite], smooth[sprite]);
-    let minified_triangle = pixel(35, 333);
+    // At 2x the integer sample at x=35 maps to u=3.5, before the edge at u=4.
+    assert_eq!(nearest[pixel(35, 333)], 32);
+    let minified_triangle = pixel(36, 333);
     assert_eq!(nearest[minified_triangle], 224);
     assert_eq!(nearest[minified_triangle], smooth[minified_triangle]);
 }
@@ -4528,7 +4530,8 @@ fn vu1_clip_4cycle_pipeline_and_ee_vu0_macro_jit_parity_plus_vulkan_fsr_mtgs() {
             internal_scale: 2,
             smooth_3d_textures: false,
             output_resolution: Some((1920, 1080)),
-            fsr_enabled: true,
+            aspect_ratio: None,
+            fsr: ps2_gs::FsrMode::Spatial,
             fsr_sharpness: 0.8,
         });
         let mut rgba = Vec::new();
@@ -4788,7 +4791,7 @@ fn ee_mmi_pinteh_qfsrv_unaligned_jit_parity_spu2_bcr_sweep_ds2_pressure_and_hud_
             internal_h: 508,
             output_w: 1920,
             output_h: 1080,
-            fsr_enabled: true,
+            fsr: ps2_gs::FsrMode::Spatial,
             triangles: 32500,
             audio_status: "SPU2 48kHz OK".to_string(),
             frametime_history_ms: vec![16.1; 40],

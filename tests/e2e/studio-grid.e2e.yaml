@@ -1,0 +1,88 @@
+schema_version: 2
+id: studio-grid
+adapter: desktop
+timeout_ms: 120000
+covers:
+  - "crates/ps2-ui/src/shell.rs"
+  - "crates/ps2-ui/src/shell/view.rs"
+setup:
+  # Six columns at this size. Reuse the same disc for a partial second row.
+  - run: [mkdir, -p, "${work}/games", "${work}/config/ps2-studio", "${work}/cache/ps2-studio/covers"]
+  - run: [ln, -s, "${env:PS2_NFSMW_ISO}", "${work}/games/01.iso"]
+  - run: [ln, -s, "${env:PS2_NFSMW_ISO}", "${work}/games/02.iso"]
+  - run: [ln, -s, "${env:PS2_NFSMW_ISO}", "${work}/games/03.iso"]
+  - run: [ln, -s, "${env:PS2_NFSMW_ISO}", "${work}/games/04.iso"]
+  - run: [ln, -s, "${env:PS2_NFSMW_ISO}", "${work}/games/05.iso"]
+  - run: [ln, -s, "${env:PS2_NFSMW_ISO}", "${work}/games/06.iso"]
+  - run: [ln, -s, "${env:PS2_NFSMW_ISO}", "${work}/games/07.iso"]
+  - run: [touch, "${work}/cache/ps2-studio/covers/SLUS-21267.missing"]
+  - run: [tee, "${work}/config/ps2-studio/settings.ini"]
+    stdin: |
+      game_dir=${work}/games
+display:
+  backend: wayland_only
+  width: 1600
+  height: 960
+launch:
+  frame_inset: 20
+  command: ["${repo}/target/release/ps2-studio"]
+  env:
+    XDG_CONFIG_HOME: "${work}/config"
+    XDG_CACHE_HOME: "${work}/cache"
+    XDG_DATA_HOME: "${work}/data"
+    PS2_STUDIO_NO_GAMEPAD: "1"
+steps:
+  - wait 1000
+  - screenshot first
+  - press Right
+  - wait 300
+  - screenshot right
+  - expect_visual:
+      before: first
+      after: right
+      region: [344, 152, 6, 320]
+      expect: changed
+  - press Left
+  - press Down
+  - wait 300
+  - screenshot down
+  - expect_visual:
+      before: first
+      after: down
+      region: [132, 530, 6, 300]
+      expect: changed
+  # The viewport scrolls a few pixels to reveal the bottom row.
+  # Check the first card's selection border independently of that offset.
+  - press Up
+  - wait 300
+  - screenshot top
+  - expect_visual:
+      before: first
+      after: top
+      region: [132, 152, 6, 320]
+      expect: unchanged
+  # Toolbar actions use coordinates relative to the client area.
+  - click @1080,22
+  - wait 350
+  - screenshot profile
+  - expect_visual:
+      before: top
+      after: profile
+      region: [420, 135, 760, 150]
+      expect: changed
+  - click @1130,22
+  - wait 350
+  - screenshot globals
+  - expect_visual:
+      before: profile
+      after: globals
+      region: [420, 275, 760, 250]
+      expect: changed
+  - click @1220,22
+  - wait 350
+  - screenshot returned
+  - expect_visual:
+      before: top
+      after: returned
+      region: [130, 150, 1260, 320]
+      expect: unchanged

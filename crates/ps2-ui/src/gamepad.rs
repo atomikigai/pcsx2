@@ -39,8 +39,6 @@ const ABS_COUNT: usize = 0x40;
 const BTN_SOUTH: u16 = 0x130;
 const KEY_BYTES: usize = 0x2ff / 8 + 1;
 
-/// Radial stick deadzone as a fraction of full deflection.
-const STICK_DEADZONE: f32 = 0.15;
 /// Analog trigger travel that counts as pressing L2/R2.
 const TRIGGER_THRESHOLD: f32 = 0.3;
 
@@ -150,12 +148,12 @@ fn norm_trigger(info: &AbsInfo, v: i32) -> f32 {
     ((v - info.minimum) as f32 / (info.maximum - info.minimum) as f32).clamp(0.0, 1.0)
 }
 
-fn stick_bytes(x: f32, y: f32) -> (u8, u8) {
+fn stick_bytes(x: f32, y: f32, deadzone: f32) -> (u8, u8) {
     let mag = (x * x + y * y).sqrt();
-    if mag < STICK_DEADZONE {
+    if mag <= deadzone {
         return (128, 128);
     }
-    let scale = ((mag - STICK_DEADZONE) / (1.0 - STICK_DEADZONE)).min(1.0) / mag;
+    let scale = ((mag - deadzone) / (1.0 - deadzone)).min(1.0) / mag;
     let to_byte = |v: f32| ((v * scale * 127.5) + 128.0).round().clamp(0.0, 255.0) as u8;
     (to_byte(x), to_byte(y))
 }
@@ -192,6 +190,8 @@ pub enum NavEvent {
     Accept,
     Back,
     Settings,
+    Decrease,
+    Increase,
     /// Xbox/Guide button: leave the running game.
     Home,
 }
@@ -200,7 +200,7 @@ pub enum NavEvent {
 /// starts or stops; `generation` lets the reader resend its full state to a new
 /// emulator instead of only the deltas the old one saw.
 struct Hub {
-    emu: Mutex<(u64, Option<Sender<EmuCommand>>)>,
+    emu: Mutex<(u64, Option<Sender<EmuCommand>>, f32)>,
     nav_tx: smol::channel::Sender<NavEvent>,
     nav_rx: smol::channel::Receiver<NavEvent>,
 }
@@ -211,7 +211,7 @@ fn hub() -> &'static Hub {
     HUB.get_or_init(|| {
         let (nav_tx, nav_rx) = smol::channel::bounded(32);
         let hub = Hub {
-            emu: Mutex::new((0, None)),
+            emu: Mutex::new((0, None, 0.15)),
             nav_tx,
             nav_rx,
         };
@@ -222,9 +222,14 @@ fn hub() -> &'static Hub {
 
 /// Routes pad input to `tx` (or nowhere with `None`).
 pub fn set_emu_target(tx: Option<Sender<EmuCommand>>) {
+    set_target_deadzone(tx, crate::settings::PadSettings::default().deadzone);
+}
+
+pub fn set_target_deadzone(tx: Option<Sender<EmuCommand>>, deadzone: u8) {
     let mut guard = hub().emu.lock().expect("gamepad hub lock");
     guard.0 += 1;
     guard.1 = tx;
+    guard.2 = f32::from(deadzone.min(40)) / 100.;
 }
 
 /// Starts the reader (once) and returns the navigation event stream.
@@ -316,7 +321,7 @@ impl PadState {
 
     fn flush_emu(&mut self, buttons: u16) {
         let guard = hub().emu.lock().expect("gamepad hub lock");
-        let (generation, Some(tx)) = &*guard else {
+        let (generation, Some(tx), deadzone) = &*guard else {
             return;
         };
         if *generation != self.target_gen {
@@ -336,7 +341,7 @@ impl PadState {
         }
         self.sent_buttons = buttons;
 
-        let left = stick_bytes(self.centered(ABS_X), self.centered(ABS_Y));
+        let left = stick_bytes(self.centered(ABS_X), self.centered(ABS_Y), *deadzone);
         if left != self.sent_left {
             self.sent_left = left;
             let _ = tx.send(EmuCommand::SetLeftStick {
@@ -344,7 +349,7 @@ impl PadState {
                 y: left.1,
             });
         }
-        let right = stick_bytes(self.centered(ABS_RX), self.centered(ABS_RY));
+        let right = stick_bytes(self.centered(ABS_RX), self.centered(ABS_RY), *deadzone);
         if right != self.sent_right {
             self.sent_right = right;
             let _ = tx.send(EmuCommand::SetRightStick {
@@ -367,6 +372,8 @@ impl PadState {
             (pad_button::START, NavEvent::Accept),
             (pad_button::CIRCLE, NavEvent::Back),
             (pad_button::TRIANGLE, NavEvent::Settings),
+            (pad_button::L1, NavEvent::Decrease),
+            (pad_button::R1, NavEvent::Increase),
         ] {
             if pressed & mask != 0 {
                 let _ = nav.try_send(ev);

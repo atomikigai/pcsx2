@@ -56,6 +56,7 @@ pub enum MtgsRenderMode {
 /// Telemetry returned by the `ps2-mtgs-vk` thread after each rendered VBlank frame.
 #[derive(Debug)]
 pub struct MtgsFrameDone {
+    pub fsr: crate::FsrMode,
     pub rendered: bool,
     pub prep_ms: f64,
     pub hw_gpu_ms: f64,
@@ -477,6 +478,7 @@ fn replay_batch(
 
                             let _ = done_tx.send(Ok(MtgsFrameDone {
                                 rendered: true,
+                                fsr: vk.stats.fsr,
                                 prep_ms: (vk.stats.last_prep_us as f64) / 1000.0,
                                 hw_gpu_ms: (vk.stats.last_gpu_us as f64) / 1000.0,
                                 gpu_tot_ms,
@@ -496,6 +498,7 @@ fn replay_batch(
                         } else {
                             let _ = done_tx.send(Ok(MtgsFrameDone {
                                 rendered: false,
+                                fsr: crate::FsrMode::Off,
                                 prep_ms: 0.0,
                                 hw_gpu_ms: 0.0,
                                 gpu_tot_ms: 0.0,
@@ -545,6 +548,7 @@ fn replay_batch(
                                     .then(|| std::mem::take(live_bgra_buf));
                                 let _ = done_tx.send(Ok(MtgsFrameDone {
                                     rendered: true,
+                                    fsr: vk.stats.fsr,
                                     prep_ms: (vk.stats.last_prep_us as f64) / 1000.0,
                                     hw_gpu_ms: (vk.stats.last_gpu_us as f64) / 1000.0,
                                     gpu_tot_ms,
@@ -564,6 +568,7 @@ fn replay_batch(
                             } else {
                                 let _ = done_tx.send(Ok(MtgsFrameDone {
                                     rendered: false,
+                                    fsr: crate::FsrMode::Off,
                                     prep_ms: 0.0,
                                     hw_gpu_ms: 0.0,
                                     gpu_tot_ms: 0.0,
@@ -597,6 +602,7 @@ fn replay_batch(
                             };
                             let _ = done_tx.send(Ok(MtgsFrameDone {
                                 rendered,
+                                fsr: crate::FsrMode::Off,
                                 prep_ms: 0.0,
                                 hw_gpu_ms: 0.0,
                                 gpu_tot_ms: 0.0,

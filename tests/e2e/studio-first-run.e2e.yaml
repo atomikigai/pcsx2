@@ -1,0 +1,99 @@
+schema_version: 2
+id: studio-first-run
+adapter: desktop
+timeout_ms: 65000
+covers:
+  - "crates/ps2-ui/src/shell.rs"
+  - "crates/ps2-ui/src/shell/**"
+  - "crates/ps2-ui/src/settings.rs"
+  - "crates/ps2-ui/src/library.rs"
+  - "crates/ps2-ui/src/main.rs"
+setup:
+  - run: [mkdir, -p, "${work}/home", "${work}/cache/ps2-studio/covers"]
+  - run: [ln, -s, "${env:PS2_BIOS_PAL}", "${work}/home/bios.bin"]
+  - run: [ln, -s, "${env:PS2_NFSMW_ISO}", "${work}/home/game.iso"]
+  # Also exercise the built-in placeholder without a network connection.
+  - run: [touch, "${work}/cache/ps2-studio/covers/SLUS-21267.missing"]
+display:
+  backend: wayland_only
+  width: 1366
+  height: 768
+launch:
+  frame_inset: 20
+  command: ["${repo}/target/release/ps2-studio"]
+  env:
+    HOME: "${work}/home"
+    XDG_CONFIG_HOME: "${work}/config"
+    XDG_CACHE_HOME: "${work}/cache"
+    XDG_DATA_HOME: "${work}/data"
+    PS2_STUDIO_NO_GAMEPAD: "1"
+    PS2_STUDIO_PERF_LOG: "1"
+steps:
+  - wait 600
+  - screenshot empty
+  # Add the current directory and select the BIOS using the internal picker.
+  - click @639,389
+  - wait 200
+  - press Return
+  - wait_for:
+      run: [grep, -Fx, "game_dir=${work}/home", "${work}/config/ps2-studio/settings.ini"]
+  - press Return
+  - press Down
+  - press Down
+  - press Return
+  - wait_for:
+      run: [grep, -Fx, "bios=${work}/home/bios.bin", "${work}/config/ps2-studio/settings.ini"]
+  - press Escape
+  - wait 800
+  - screenshot added
+  - expect_visual:
+      before: empty
+      after: added
+      region: [76, 130, 190, 340]
+      expect: changed
+  # Clicking the selected card starts the game even without a cover.
+  - click @129,193
+  - wait_for:
+      run: [grep, -F, "starting Need for Speed - Most Wanted (SLUS-21267)", "${work}/app.log"]
+  - run:
+      run: [stat, -c, "%s", "${work}/data/ps2-studio/memcards/Mcd001.ps2"]
+      expect_contains: "8650752"
+  - wait_for:
+      run: [grep, -E, "vk_frames=[1-9][0-9]{2,}", "${work}/app.log"]
+      timeout_ms: 25000
+  - screenshot fullscreen
+  - expect_visual:
+      before: added
+      after: fullscreen
+      region: [110, 49, 1100, 47]
+      expect: changed
+  - press Escape
+  - wait_for:
+      run: [grep, -F, "[library] back to library", "${work}/app.log"]
+  - wait 1600
+  - screenshot returned
+  # Wayland can restore a different window size. Verify the live menu in
+  # that same geometry and the same selected game after backing out.
+  - expect_visual:
+      before: fullscreen
+      after: returned
+      region: [110, 49, 1100, 47]
+      expect: changed
+  - press F2
+  - wait 300
+  - screenshot settings
+  - expect_visual:
+      before: returned
+      after: settings
+      region: [340, 175, 750, 360]
+      expect: changed
+  - press Escape
+  - wait 350
+  - screenshot library
+  - expect_visual:
+      before: returned
+      after: library
+      region: [110, 140, 850, 390]
+      expect: unchanged
+  - run:
+      run: [grep, -x, "fullscreen=true", "${work}/config/ps2-studio/settings.ini"]

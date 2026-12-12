@@ -2,6 +2,7 @@
 
 layout(set = 0, binding = 0) uniform texture2D u_tex;
 layout(set = 1, binding = 0) uniform sampler u_samp;
+layout(set = 2, binding = 0) uniform texture2D u_palette;
 
 layout(push_constant) uniform PushConstants {
     float alpha_ref;
@@ -17,6 +18,25 @@ layout(location = 2) in float frag_fog;
 layout(location = 3) in float frag_tex_enable;
 
 layout(location = 0) out vec4 out_color;
+
+const uint GREEN_ALPHA = 1u << 9;
+const uint ADD_DST_ALPHA = 1u << 10;
+const uint RGB5 = 1u << 11;
+const uint FILTER_TAPS = 1u << 12;
+
+float paletteAlpha(float green) {
+    int index = int(round(green * 255.0));
+    return texelFetch(sampler2D(u_palette, u_samp), ivec2(index, 0), 0).a * (255.0 / 128.0);
+}
+
+// textureGather returns the lower row first, then the upper row in reverse.
+float bilinear(vec4 taps, vec2 weight) {
+    return mix(mix(taps.w, taps.z, weight.x), mix(taps.x, taps.y, weight.x), weight.y);
+}
+
+vec4 rgb5(vec4 c) {
+    return floor(round(c * 255.0) / 8.0) * (8.0 / 255.0);
+}
 
 void main() {
     int mode = int(frag_tex_enable + 0.5);
@@ -48,6 +68,23 @@ void main() {
         }
 
         vec4 texel = texture(sampler2D(u_tex, u_samp), uv);
+        // Convert the GS format before filtering, especially for nonlinear CLUTs.
+        if ((pc.flags & FILTER_TAPS) != 0u) {
+            vec2 weight = fract(uv * pc.tex_size - 0.5);
+            vec4 g = textureGather(sampler2D(u_tex, u_samp), uv, 1);
+            if ((pc.flags & GREEN_ALPHA) != 0u) {
+                vec4 a = vec4(paletteAlpha(g.x), paletteAlpha(g.y), paletteAlpha(g.z), paletteAlpha(g.w));
+                texel.a = bilinear(a, weight);
+            } else {
+                texel.r = bilinear(rgb5(textureGather(sampler2D(u_tex, u_samp), uv, 0)), weight);
+                texel.g = bilinear(rgb5(g), weight);
+                texel.b = bilinear(rgb5(textureGather(sampler2D(u_tex, u_samp), uv, 2)), weight);
+            }
+        } else if ((pc.flags & RGB5) != 0u) {
+            texel.rgb = rgb5(texel).rgb;
+        } else if ((pc.flags & GREEN_ALPHA) != 0u) {
+            texel.a = paletteAlpha(texel.g);
+        }
         if (mode == 1) {
             // TFX=0 MODULATE, TCC=1 (RGBA)
             out_color = vec4(clamp(texel.rgb * frag_color.rgb, 0.0, 1.0), clamp(texel.a * frag_color.a, 0.0, 1.0));
@@ -102,5 +139,8 @@ void main() {
     // PS2 GS Hardware Fog (`PRIM.FGE`: C_out = (C * F + FOGCOL * (255 - F)) / 255)
     if ((pc.flags & 256u) != 0u) {
         out_color.rgb = mix(pc.fog_color.rgb, out_color.rgb, clamp(frag_fog, 0.0, 1.0));
+    }
+    if ((pc.flags & ADD_DST_ALPHA) != 0u) {
+        out_color.rgb = vec3(out_color.a);
     }
 }

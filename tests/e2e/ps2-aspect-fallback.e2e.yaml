@@ -1,0 +1,30 @@
+schema_version: 2
+id: ps2-aspect-fallback
+adapter: desktop
+timeout_ms: 30000
+covers:
+  - "crates/ps2-ui/src/emu_thread.rs"
+display:
+  backend: wayland_only
+  width: 1280
+  height: 720
+launch:
+  # With no disc there is no verified projection profile, even if the
+  # restored frame comes from a title normally supported in widescreen.
+  command: ["${repo}/target/release/ps2-studio", --bios, "${env:PS2_BIOS_PAL}", --load-state, "${env:PS2_NFSMW_RACE_STATE}", --fullscreen, --scale, "3", --aspect-ratio, "16:9"]
+  env:
+    PS2_STUDIO_NO_GAMEPAD: "1"
+    PS2_STUDIO_PERF_LOG: "1"
+steps:
+  - wait_for:
+      run: [grep, -E, "vk_frames=[1-9][0-9]+ ", "${work}/app.log"]
+      timeout_ms: 16000
+  - run:
+      run: [grep, -F, "[ps2-aspect] 4:3 (no widescreen profile)", "${work}/app.log"]
+  - screenshot standard
+  - run:
+      run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/standard.png',crop=150:360:1124:300,signalstats,metadata=mode=select:key=lavfi.signalstats.YHIGH:value=20:function=less", -show_entries, frame_tags=lavfi.signalstats.YHIGH, -of, compact]
+      expect_contains: "lavfi.signalstats.YHIGH="
+  - run:
+      run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/standard.png',crop=880:480:200:120,signalstats,metadata=mode=select:key=lavfi.signalstats.YHIGH:value=60:function=greater", -show_entries, frame_tags=lavfi.signalstats.YHIGH, -of, compact]
+      expect_contains: "lavfi.signalstats.YHIGH="

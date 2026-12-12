@@ -1,0 +1,51 @@
+schema_version: 2
+id: ps2-aspect
+adapter: desktop
+timeout_ms: 40000
+covers:
+  - "crates/ps2-core/src/widescreen.rs"
+  - "crates/ps2-ui/src/emu_thread.rs"
+  - "crates/ps2-ui/src/main.rs"
+  - "crates/ps2-ui/src/settings.rs"
+  - "crates/ps2-gs/src/vulkan_renderer.rs"
+display:
+  backend: wayland_only
+  width: 1280
+  height: 720
+launch:
+  command: ["${repo}/target/release/ps2-studio", --bios, "${env:PS2_BIOS_PAL}", --iso, "${env:PS2_NFSMW_ISO}", --load-state, "${env:PS2_NFSMW_RACE_STATE}", --fullscreen, --scale, "3", --aspect-ratio, "16:9"]
+  env:
+    PS2_STUDIO_NO_GAMEPAD: "1"
+    PS2_STUDIO_PERF_LOG: "1"
+steps:
+  - wait_for:
+      run: [grep, -F, "[ps2-display]", "${work}/app.log"]
+      timeout_ms: 16000
+  - run:
+      run: [grep, -F, "[ps2-display-size] 1280x720 scale=3x", "${work}/app.log"]
+  - run:
+      run: [grep, -F, "[ps2-aspect] 16:9 SLUS21267 270F8C03", "${work}/app.log"]
+  - screenshot wide
+  # The right edge of the round speedometer reaches x=1250. With the
+  # old stretched HUD it ends at x=1230 and this crop only shows asphalt.
+  - run:
+      run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/wide.png',crop=10:34:1246:589,signalstats,metadata=mode=select:key=lavfi.signalstats.SATAVG:value=26:function=greater", -show_entries, frame_tags=lavfi.signalstats.SATAVG, -of, compact]
+      expect_contains: "lavfi.signalstats.SATAVG="
+  # A 4:3 image on this display would have 160 black pixels on each side.
+  - run:
+      run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/wide.png',crop=120:480:8:120,signalstats,metadata=mode=select:key=lavfi.signalstats.YHIGH:value=45:function=greater", -show_entries, frame_tags=lavfi.signalstats.YHIGH, -of, compact]
+      expect_contains: "lavfi.signalstats.YHIGH="
+  - run:
+      run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/wide.png',crop=120:480:1152:120,signalstats,metadata=mode=select:key=lavfi.signalstats.YHIGH:value=45:function=greater", -show_entries, frame_tags=lavfi.signalstats.YHIGH, -of, compact]
+      expect_contains: "lavfi.signalstats.YHIGH="
+  - press F11
+  - wait 900
+  - screenshot windowed
+  - press F11
+  - wait 900
+  - screenshot restored
+  - expect_visual:
+      before: windowed
+      after: restored
+      region: [0, 0, 640, 44]
+      expect: changed

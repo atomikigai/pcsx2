@@ -1,0 +1,50 @@
+schema_version: 2
+id: ps2-fsr
+adapter: desktop
+timeout_ms: 120000
+covers:
+  - "crates/ps2-gs/src/fsr.rs"
+  - "crates/ps2-gs/src/vulkan_renderer.rs"
+  - "crates/ps2-gs/src/vulkan_renderer/**"
+  - "crates/ps2-gs/shaders/fsr*"
+  - "crates/ps2-ui/src/main.rs"
+  - "crates/ps2-gs/src/mtgs.rs"
+display:
+  backend: wayland_only
+  width: 1280
+  height: 720
+launch:
+  exits: true
+  command: ["${repo}/target/release/ps2-studio", --direct, --bios, "${env:PS2_BIOS_PAL}", --iso, "${env:PS2_NFSMW_ISO}", --load-state, "${env:PS2_NFSMW_DRIVE_STATE}", --scale, "2", --fsr=4, --smooth-3d-textures, --aspect-ratio, "16:9"]
+  env:
+    MANGOHUD: "1"
+    MANGOHUD_CONFIG: "fps,frametime,frame_timing,autostart_log=1,log_duration=4,log_interval=0,output_folder=${work}"
+    PS2_STUDIO_NO_GAMEPAD: "1"
+    PS2_STUDIO_PERF_LOG: "1"
+    PS2_STUDIO_EXIT_AFTER_SECS: "12"
+steps:
+  # Require a real temporal provider, even on Linux where 4 falls back to 3.1.
+  - wait_for:
+      run: [grep, -E, "\\[fsr\\] requested=4 active=(3[.]1[.]|4[.])", "${work}/app.log"]
+      timeout_ms: 11000
+  - wait 1200
+  - screenshot road
+  - run:
+      # Direct Vulkan presentation should fill the right edge in 16:9.
+      run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/road.png',crop=120:480:1152:120,signalstats,metadata=mode=select:key=lavfi.signalstats.YHIGH:value=45:function=greater", -show_entries, frame_tags=lavfi.signalstats.YHIGH, -of, compact]
+      expect_contains: "lavfi.signalstats.YHIGH="
+  - press k
+  - wait 3200
+  - screenshot driving
+  - expect_visual:
+      before: road
+      after: driving
+      region: [370, 220, 530, 330]
+      expect: changed
+  - wait 8000
+  - run:
+      run: [grep, -F, "_summary.csv", "${work}/app.log"]
+      expect_exit: 0
+  - run:
+      run: [grep, -E, "panicked|ffxDispatch|VUID-|SYNC-HAZARD|MTVU error", "${work}/app.log"]
+      expect_exit: 1

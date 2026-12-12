@@ -93,6 +93,10 @@ impl Writer {
     /// Compresses large RAM/VRAM/MemCard buffers by collapsing runs of `>= 8` zeros or `0xFF` bytes.
     fn bytes_rle(&mut self, data: &[u8]) {
         self.u32(data.len() as u32);
+        self.rle_chunk(data);
+    }
+
+    fn rle_chunk(&mut self, data: &[u8]) {
         let len = data.len();
         let mut i = 0usize;
         let mut lit_start = 0usize;
@@ -380,7 +384,8 @@ pub fn encode_machine(machine: &Ps2Machine) -> Vec<u8> {
     }
 
     // 4. EE Memory (32 MiB Main RAM + 16 KiB Scratchpad + 2 MiB IOP RAM)
-    w.bytes_rle(machine.mem.ram());
+    w.u32(machine.mem.ram().len() as u32);
+    machine.snapshot_ram(|chunk| w.rle_chunk(chunk));
     w.bytes_rle(machine.mem.scratchpad());
     w.bytes_rle(machine.mem.iop_ram());
 

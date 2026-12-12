@@ -130,6 +130,10 @@ impl StudioLaunch {
                     }
                     i += 2;
                 }
+                "--aspect-ratio" if i + 1 < args.len() => {
+                    upscale_cfg.aspect_ratio = ps2_gs::AspectRatio::parse(&args[i + 1]);
+                    i += 2;
+                }
                 "--smooth-3d-textures" => {
                     upscale_cfg.smooth_3d_textures = true;
                     i += 1;
@@ -147,7 +151,12 @@ impl StudioLaunch {
                     i += 2;
                 }
                 "--fsr" => {
-                    upscale_cfg.fsr_enabled = true;
+                    let next = args.get(i + 1).and_then(|s| ps2_gs::FsrMode::parse(s));
+                    upscale_cfg.fsr = next.unwrap_or(ps2_gs::FsrMode::Spatial);
+                    i += 1 + usize::from(next.is_some());
+                }
+                flag if flag.starts_with("--fsr=") => {
+                    upscale_cfg.fsr = ps2_gs::FsrMode::parse(&flag[6..]).unwrap_or_default();
                     i += 1;
                 }
                 "--fast-boot" => {
@@ -190,6 +199,8 @@ impl StudioLaunch {
 
         Self {
             emu: EmuLaunchConfig {
+                volume: 100,
+                pad: settings::PadSettings::default(),
                 #[cfg(target_os = "linux")]
                 direct_window: None,
                 primary,
@@ -197,6 +208,7 @@ impl StudioLaunch {
                 load_state,
                 save_state,
                 memcard,
+                nvram: None,
                 fast_boot,
                 console_mode,
                 show_perf_hud,
@@ -227,7 +239,7 @@ impl Ps2Studio {
         if fullscreen
             && console_mode
             && cfg.output_resolution.is_none()
-            && !cfg.fsr_enabled
+            && !cfg.fsr.enabled()
             && cfg.internal_scale > 1
             && let Some(display) = window.display(cx).or_else(|| cx.primary_display())
         {
@@ -235,26 +247,28 @@ impl Ps2Studio {
             let scale = window.scale_factor();
             let width = (f32::from(size.width) * scale).round() as u32;
             let height = (f32::from(size.height) * scale).round() as u32;
-            // The default console view is 4:3. Don't upscale small targets.
-            let unit = (width / 4).min(height / 3);
-            if (64..=128 * cfg.internal_scale).contains(&unit) {
-                cfg.output_resolution = Some((4 * unit, 3 * unit));
+            // Only downsample here. Let the presenter fit smaller images.
+            let (rw, rh) = cfg.display_ratio();
+            let unit = (width / rw).min(height / rh);
+            let (out_w, out_h) = (rw * unit, rh * unit);
+            if (256..=512 * cfg.internal_scale).contains(&out_w) {
+                cfg.output_resolution = Some((out_w, out_h));
                 if std::env::var_os("PS2_STUDIO_PERF_LOG").is_some() {
                     eprintln!(
                         "[ps2-display-size] {}x{} scale={}x",
-                        4 * unit,
-                        3 * unit,
-                        cfg.internal_scale
+                        out_w, out_h, cfg.internal_scale
                     );
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        let deadzone = config.pad.deadzone;
         let emu = EmuHandle::spawn(config);
         if !audio {
             emu.send(EmuCommand::ToggleAudio);
         }
         #[cfg(target_os = "linux")]
-        gamepad::set_emu_target(Some(emu.command_sender()));
+        gamepad::set_target_deadzone(Some(emu.command_sender()), deadzone);
         let state = emu.snapshot();
         let selected_fn_idx = state
             .report
@@ -798,12 +812,8 @@ impl Ps2Studio {
                         Button::new("btn-fsr")
                             .small()
                             .ghost()
-                            .label(if self.state.upscale_cfg.fsr_enabled {
-                                "FSR: ON"
-                            } else {
-                                "FSR: Off"
-                            })
-                            .tooltip("Toggle AMD FidelityFX Super Resolution 1.0 (EASU + RCAS)")
+                            .label(if self.state.upscale_cfg.fsr.enabled(){self.state.upscale_cfg.fsr.label()}else{"FSR · Off"})
+                            .tooltip("Cambiar versión de FSR. El indicador de rendimiento muestra la versión activa.")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.emu.send(EmuCommand::ToggleFsr);
                                 cx.notify();
@@ -1238,10 +1248,12 @@ impl Ps2Studio {
                                     ),
                             )
                         } else if let Some(frame) = &self.frame_image {
+                            let (rw, rh) = self.state.upscale_cfg.display_ratio();
+                            let scale = (416.0 / rw as f32).min(312.0 / rh as f32);
                             this.child(
                                 img(frame.clone())
-                                    .w(px(416.))
-                                    .h(px(312.))
+                                    .w(px(rw as f32 * scale))
+                                    .h(px(rh as f32 * scale))
                                     .object_fit(ObjectFit::Fill),
                             )
                         } else {
@@ -2418,16 +2430,20 @@ impl Render for Ps2Studio {
         let t = &self.state.telemetry;
 
         let main_body = if self.console_mode {
-            // Respect explicit widescreen output resolution (e.g. 1920x1080 = 16:9), or fall back
-            // to authentic PlayStation 2 4:3 CRT display aspect ratio for native scanout.
-            let vp = window.viewport_size();
-            let avail_w = f32::from(vp.width).max(320.0);
+            let mut vp = window.viewport_size();
+            if !window.is_fullscreen() {
+                // The Wayland viewport includes the client-side shadow and
+                // the one-pixel window border on each untiled edge.
+                let padding = gpui_kit::component::window_paddings(window);
+                let inset = |p: Pixels| if p > px(0.) { p + px(1.) } else { p };
+                vp.width -= inset(padding.left) + inset(padding.right);
+                vp.height -= inset(padding.top) + inset(padding.bottom);
+            }
+            let avail_w = f32::from(vp.width).max(1.0);
             let chrome_h = if window.is_fullscreen() { 0.0 } else { 44.0 };
-            let avail_h = (f32::from(vp.height) - chrome_h).max(240.0);
-            let aspect = match self.state.upscale_cfg.output_resolution {
-                Some((ow, oh)) if ow > 0 && oh > 0 => (ow as f32) / (oh as f32),
-                _ => 4.0 / 3.0,
-            };
+            let avail_h = (f32::from(vp.height) - chrome_h).max(1.0);
+            let (rw, rh) = self.state.upscale_cfg.display_ratio();
+            let aspect = rw as f32 / rh as f32;
             let crt_w = (avail_h * aspect).min(avail_w);
             let crt_h = crt_w / aspect;
             // The MangoHud-style resource/GPU/FPS overlay is composited directly onto the
@@ -2640,7 +2656,21 @@ fn main() -> Result<(), String> {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let open_library = !StudioLaunch::args_request_session(&args);
 
-        let window_bounds = WindowBounds::centered(None, size(px(1440.), px(880.)), cx);
+        let mut initial = size(px(1440.), px(880.));
+        if open_library {
+            // Wayland doesn't identify a primary output. The compositor can
+            // place the window on any screen, so fit the smaller work area.
+            let displays = match cx.primary_display() {
+                Some(display) => vec![display],
+                None => cx.displays(),
+            };
+            for display in displays {
+                let available = display.bounds().size;
+                initial.width = initial.width.min(available.width - px(48.));
+                initial.height = initial.height.min(available.height - px(48.));
+            }
+        }
+        let window_bounds = WindowBounds::centered(None, initial, cx);
         let window_bounds = if args.iter().any(|a| a == "--fullscreen") {
             WindowBounds::Fullscreen(window_bounds.get_bounds())
         } else {
@@ -2656,7 +2686,7 @@ fn main() -> Result<(), String> {
 
         gpui_kit::open_window(window_options, cx, |window, cx| {
             window.activate_window();
-            window.set_window_title("PCSX2-RS · Bare-Metal PS2 Studio");
+            window.set_window_title("PS2 Studio");
             Theme::change(ThemeMode::Dark, Some(window), cx);
             gpui_kit::component::desktop_shell::apply_cortana_theme(cx);
             let launch = (!open_library).then(|| StudioLaunch::from_args(&args));

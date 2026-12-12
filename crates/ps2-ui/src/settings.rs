@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use ps2_gs::GpuPreference;
+use ps2_gs::{AspectRatio, GpuPreference};
 
 use crate::emu_thread::PacingMode;
 
@@ -50,10 +50,30 @@ impl GpuChoice {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct PadSettings {
+    pub deadzone: u8,
+    pub swap_cross: bool,
+    pub swap_square: bool,
+    pub invert_y: bool,
+}
+
+impl Default for PadSettings {
+    fn default() -> Self {
+        Self {
+            deadzone: 15,
+            swap_cross: false,
+            swap_square: false,
+            invert_y: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Settings {
     pub bios: Option<PathBuf>,
     pub game_dirs: Vec<PathBuf>,
+    pub card_dir: Option<PathBuf>,
     pub defaults: GameSettings,
 }
 
@@ -62,9 +82,15 @@ pub struct GameSettings {
     pub gpu: GpuChoice,
     /// Internal resolution multiplier, 1..=4.
     pub scale: u32,
+    pub aspect_ratio: AspectRatio,
+    pub fsr: ps2_gs::FsrMode,
+    pub fsr_sharpness: u8,
     pub smooth_3d_textures: bool,
     pub pacing: PacingMode,
     pub audio: bool,
+    pub volume: u8,
+    pub pad: PadSettings,
+    pub fullscreen: bool,
     pub fast_boot: bool,
 }
 
@@ -73,9 +99,15 @@ impl Default for GameSettings {
         Self {
             gpu: GpuChoice::Auto,
             scale: 3,
+            aspect_ratio: AspectRatio::default(),
+            fsr: ps2_gs::FsrMode::Off,
+            fsr_sharpness: 80,
             smooth_3d_textures: true,
             pacing: PacingMode::HardwareNative,
             audio: true,
+            volume: 100,
+            pad: PadSettings::default(),
+            fullscreen: true,
             fast_boot: true,
         }
     }
@@ -127,6 +159,53 @@ const fn pacing_key(p: PacingMode) -> &'static str {
 }
 
 impl Settings {
+    pub fn card_path(&self) -> Option<PathBuf> {
+        self.card_dir
+            .clone()
+            .or_else(|| data_dir().map(|d| d.join("memcards")))
+            .map(|dir| dir.join("Mcd001.ps2"))
+    }
+
+    /// Never open an existing card for truncation. A fresh image has erased
+    /// pages until the BIOS or a game formats it.
+    pub fn prepare_card(&self) -> std::io::Result<PathBuf> {
+        use std::io::{Error, Write};
+        let path = self
+            .card_path()
+            .ok_or_else(|| Error::other("Falta la carpeta de datos"))?;
+        let dir = path
+            .parent()
+            .ok_or_else(|| Error::other("Ruta de tarjeta inválida"))?;
+        std::fs::create_dir_all(dir)?;
+        if path.try_exists()? {
+            let meta = path.symlink_metadata()?;
+            if !meta.is_file()
+                || !matches!(
+                    meta.len() as usize,
+                    ps2_core::MEMCARD_SIZE | ps2_core::MEMCARD_RAW_SIZE
+                )
+            {
+                return Err(Error::other(
+                    "Mcd001.ps2 no es una tarjeta válida. Elige otra carpeta.",
+                ));
+            }
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)?;
+        } else {
+            let mut file = std::fs::File::create_new(&path)?;
+            if let Err(e) = file
+                .write_all(ps2_core::MemoryCard::default().ensure_storage())
+                .and_then(|()| file.sync_all())
+            {
+                let _ = std::fs::remove_file(&path);
+                return Err(e);
+            }
+        }
+        Ok(path)
+    }
+
     pub fn load() -> Self {
         let mut s = Self::default();
         let Some(text) = settings_path().and_then(|p| std::fs::read_to_string(p).ok()) else {
@@ -169,10 +248,24 @@ impl Settings {
                         _ => PacingMode::HardwareNative,
                     }
                 }
+                "aspect_ratio" => s.aspect_ratio = AspectRatio::parse(v).unwrap_or(s.aspect_ratio),
+                "fsr" => s.fsr = ps2_gs::FsrMode::parse(v).unwrap_or_default(),
+                "fsr_sharpness" => {
+                    s.fsr_sharpness = v.parse::<u8>().unwrap_or(s.fsr_sharpness).min(100)
+                }
                 "smooth_3d_textures" => {
                     s.smooth_3d_textures = parse_bool(v).unwrap_or(s.smooth_3d_textures);
                 }
                 "audio" => s.audio = parse_bool(v).unwrap_or(s.audio),
+                "volume" => s.volume = v.parse::<u8>().unwrap_or(s.volume).min(100),
+                "deadzone" => s.pad.deadzone = v.parse::<u8>().unwrap_or(s.pad.deadzone).min(40),
+                "swap_cross" => s.pad.swap_cross = parse_bool(v).unwrap_or(false),
+                "swap_square" => s.pad.swap_square = parse_bool(v).unwrap_or(false),
+                "invert_y" => s.pad.invert_y = parse_bool(v).unwrap_or(false),
+                "card_dir" if global && PathBuf::from(v).is_absolute() => {
+                    self.card_dir = Some(PathBuf::from(v))
+                }
+                "fullscreen" => s.fullscreen = parse_bool(v).unwrap_or(s.fullscreen),
                 "fast_boot" => s.fast_boot = parse_bool(v).unwrap_or(s.fast_boot),
                 _ => {}
             }
@@ -188,6 +281,9 @@ impl Settings {
         }
         for d in &self.game_dirs {
             out += &format!("game_dir={}\n", d.display());
+        }
+        if let Some(dir) = &self.card_dir {
+            out += &format!("card_dir={}\n", dir.display());
         }
         self.defaults.write(path, out)
     }
@@ -261,9 +357,20 @@ impl GameSettings {
         }
         out += &format!("gpu={}\n", self.gpu.key());
         out += &format!("scale={}\n", self.scale);
+        out += &format!("aspect_ratio={}\n", self.aspect_ratio.label());
+        out += &format!(
+            "fsr={}\nfsr_sharpness={}\n",
+            self.fsr as u8, self.fsr_sharpness
+        );
         out += &format!("smooth_3d_textures={}\n", self.smooth_3d_textures);
         out += &format!("pacing={}\n", pacing_key(self.pacing));
         out += &format!("audio={}\n", self.audio);
+        out += &format!("volume={}\n", self.volume);
+        out += &format!("deadzone={}\n", self.pad.deadzone);
+        out += &format!("swap_cross={}\n", self.pad.swap_cross);
+        out += &format!("swap_square={}\n", self.pad.swap_square);
+        out += &format!("invert_y={}\n", self.pad.invert_y);
+        out += &format!("fullscreen={}\n", self.fullscreen);
         out += &format!("fast_boot={}\n", self.fast_boot);
         // Write-then-rename so a crash never leaves a half-written file.
         let tmp = path.with_extension("ini.tmp");

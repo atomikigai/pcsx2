@@ -1,0 +1,69 @@
+schema_version: 2
+id: ps2-campaign
+adapter: cli
+timeout_ms: 240000
+covers:
+  - "crates/ps2-gs/src/vulkan_renderer.rs"
+  - "crates/ps2-gs/src/software.rs"
+steps:
+  # SLUS-21267. Decline the memory card, enter Career and create an alias.
+  - run:
+      run:
+        - "${repo}/target/release/ps2-cli"
+        - boot-probe
+        - "${env:PS2_BIOS_PAL}"
+        - --iso
+        - "${env:PS2_NFSMW_ISO}"
+        - --no-memcard
+        - --fast-boot
+        - --cycles
+        - "35930000000"
+        - --press-seq
+        - >-
+          3010000000:left:25000000,3080000000:cross:35000000,
+          26350000000:start:50000000,26680000000:cross:50000000,27430000000:cross:50000000,
+          28200000000:cross:50000000,28900000000:cross:50000000,
+          29450000000:left:50000000,29610000000:cross:50000000,30000000000:cross:50000000,30170000000:start:45000000,
+          30450000000:cross:50000000,30850000000:cross:50000000,31240000000:cross:45000000,31480000000:start:50000000,
+          31950000000:cross:50000000,32380000000:cross:50000000
+        - --save-state
+        - "${work}/intro.ps2s"
+        - --dump-vulkan-ppm
+        - "${work}/intro.ppm"
+      timeout_ms: 140000
+      expect_contains: "SLUS_212.67"
+  # Both cuts must have highlights and shadows, excluding the letterbox.
+  - run:
+      run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/intro.ppm',crop=384:240:64:100,signalstats,metadata=mode=select:key=lavfi.signalstats.YHIGH:value=110:function=greater,metadata=mode=select:key=lavfi.signalstats.YLOW:value=55:function=less", -show_entries, frame_tags=lavfi.signalstats.YHIGH, -of, compact]
+      expect_contains: "lavfi.signalstats.YHIGH="
+  - run:
+      # Exercise continuous MTGS playback and audio between the two cuts.
+      run: ["${repo}/target/release/ps2-cli", boot-probe, "${env:PS2_BIOS_PAL}", --iso, "${env:PS2_NFSMW_ISO}", --no-memcard, --load-state, "${work}/intro.ps2s", --cycles, "0", --bench-frames, "518", --dump-wav, "${work}/movie.wav", --save-state, "${work}/next.ps2s", --dump-vulkan-ppm, "${work}/next.ppm"]
+      timeout_ms: 25000
+      expect_contains: "518 VBlanks"
+  - run:
+      run: [ffprobe, -v, error, -show_entries, "stream=sample_rate,channels,duration", -of, compact, "${work}/movie.wav"]
+      expect_contains: "sample_rate=48000|channels=2|duration=8."
+  - run:
+      run: [ffprobe, -v, error, -f, lavfi, -i, "amovie='${work}/movie.wav',asetnsamples=n=480000:p=0,astats=metadata=1,ametadata=mode=select:key=lavfi.astats.Overall.Peak_level:value=-38:function=greater", -show_entries, frame_tags=lavfi.astats.Overall.Peak_level, -of, compact]
+      expect_contains: "lavfi.astats.Overall.Peak_level="
+  - run:
+      run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/next.ppm',crop=384:240:64:100,signalstats,metadata=mode=select:key=lavfi.signalstats.YHIGH:value=110:function=greater,metadata=mode=select:key=lavfi.signalstats.YLOW:value=55:function=less", -show_entries, frame_tags=lavfi.signalstats.YHIGH, -of, compact]
+      expect_contains: "lavfi.signalstats.YHIGH="
+  - run:
+      run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/intro.ppm'[a];movie='${work}/next.ppm'[b];[a][b]blend=all_mode=difference,crop=384:240:64:100,signalstats,metadata=mode=select:key=lavfi.signalstats.YAVG:value=30:function=greater", -show_entries, frame_tags=lavfi.signalstats.YAVG, -of, compact]
+      expect_contains: "lavfi.signalstats.YAVG="
+  # Skip the remaining scenes and accelerate in the first race against Razor.
+  - run:
+      run: ["${repo}/target/release/ps2-cli", boot-probe, "${env:PS2_BIOS_PAL}", --iso, "${env:PS2_NFSMW_ISO}", --no-memcard, --load-state, "${work}/next.ps2s", --cycles, "16300000000", --press-seq, "120000000:start:50000000,850000000:cross:50000000,1600000000:start:50000000,2500000000:cross:50000000,5100000000:cross:11200000000", --dump-vulkan-ppm, "${work}/race.ppm"]
+      timeout_ms: 70000
+      expect_contains: "Saved 512x444"
+  - run:
+      # The blue rear bumper should be visible below the spoiler.
+      run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/race.ppm',crop=64:36:224:360,signalstats,metadata=mode=select:key=lavfi.signalstats.UAVG:value=134:function=greater", -show_entries, frame_tags=lavfi.signalstats.UAVG, -of, compact]
+      expect_contains: "lavfi.signalstats.UAVG="
+  - run:
+      # The Laplacian isolates fine plate and tail light detail from broad changes in lighting.
+      # PCSX2 gives 24.50 here, the old half-pixel blur 20.10 and a 0.5 px Gaussian blur 22.61.
+      run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/race.ppm',crop=144:56:184:326,format=gray,convolution='0 -1 0 -1 4 -1 0 -1 0',format=yuv444p,signalstats,metadata=mode=select:key=lavfi.signalstats.YAVG:value=23.2:function=greater", -show_entries, frame_tags=lavfi.signalstats.YAVG, -of, compact]
+      expect_contains: "lavfi.signalstats.YAVG="

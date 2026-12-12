@@ -3,7 +3,9 @@
 //! engineering, and native Vulkan (`ash`) backend discovery + GPU renderer.
 
 mod asm_kernels;
+mod fsr;
 pub mod gif;
+pub use fsr::FsrMode;
 pub mod hud_overlay;
 pub mod mtgs;
 mod packed_vertex;
@@ -27,6 +29,6 @@ pub use vulkan::{VulkanBackendInfo, VulkanDeviceKind, VulkanDeviceSummary, probe
 #[cfg(unix)]
 pub use vulkan_renderer::DmabufExport;
 pub use vulkan_renderer::{
-    ColorTargetFormat, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, GpuPreference, UpscaleConfig,
-    VulkanGsRenderer, VulkanRendererStats,
+    AspectRatio, ColorTargetFormat, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, GpuPreference,
+    UpscaleConfig, VulkanGsRenderer, VulkanRendererStats,
 };

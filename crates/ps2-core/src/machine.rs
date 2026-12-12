@@ -55,6 +55,7 @@ pub struct Ps2Machine {
     pub spu2: Spu2,
     pub sio2: Sio2,
     pub cdvd: CdvdController,
+    pub(crate) widescreen: Option<crate::widescreen::Widescreen>,
     pub mem: MemoryMap,
     pub dmac: Dmac,
     pub hw: EeHw,
@@ -92,6 +93,7 @@ impl Ps2Machine {
             spu2: Spu2::new(),
             sio2: Sio2::new(),
             cdvd: CdvdController::new(),
+            widescreen: None,
             mem: MemoryMap::new(),
             dmac: Dmac::new(),
             hw: EeHw::default(),
@@ -129,6 +131,7 @@ impl Ps2Machine {
     /// Loads a PS2 ELF32 binary from bytes into EE Main RAM and prepares CPU boot state.
     pub fn load_elf_bytes(&mut self, data: &[u8]) -> CoreResult<&ElfImage> {
         let elf = ElfImage::parse(data)?;
+        self.widescreen = None;
         self.mem.reset_volatile();
         self.dmac.reset();
         self.hw.reset();
@@ -159,7 +162,7 @@ impl Ps2Machine {
         let (boot_name, elf_bytes) = disc.extract_boot_elf(data)?;
         self.load_elf_bytes(&elf_bytes)?;
         self.cdvd.mount_disc_bytes(data.to_vec(), sector_size);
-        self.loaded_iso = Some(disc);
+        self.set_loaded_disc(disc);
         Ok((self.loaded_iso.as_ref().expect("just set"), boot_name))
     }
 
@@ -172,7 +175,7 @@ impl Ps2Machine {
         let (boot_name, elf_bytes) = disc.extract_boot_elf_file(path)?;
         self.load_elf_bytes(&elf_bytes)?;
         self.cdvd.mount_disc_file(path, sector_size)?;
-        self.loaded_iso = Some(disc);
+        self.set_loaded_disc(disc);
         Ok((self.loaded_iso.as_ref().expect("just set"), boot_name))
     }
 
@@ -183,6 +186,13 @@ impl Ps2Machine {
         let disc = Iso9660Disc::parse_file(path)?;
         let sector_size = disc.sector_size;
         self.cdvd.mount_disc_file(path, sector_size)?;
+        self.set_loaded_disc(disc);
+        Ok(self.loaded_iso.as_ref().expect("just set"))
+    }
+
+    fn set_loaded_disc(&mut self, disc: Iso9660Disc) {
+        self.widescreen = None;
+        self.cdvd.disc_serial.clear();
         if let Some(cnf) = &disc.system_cnf {
             let clean = cnf
                 .boot2_path
@@ -198,7 +208,6 @@ impl Ps2Machine {
             self.cdvd.disc_serial = serial;
         }
         self.loaded_iso = Some(disc);
-        Ok(self.loaded_iso.as_ref().expect("just set"))
     }
 
     /// Enables authentic BIOS `EELOAD` FastBoot using the mounted ISO's `SYSTEM.CNF` `BOOT2` ELF.
@@ -314,7 +323,11 @@ impl Ps2Machine {
 
     /// Restores full VM state from a `PS2S` binary snapshot (verifying checksum first).
     pub fn load_state_bytes(&mut self, bytes: &[u8]) -> CoreResult<()> {
-        crate::savestate::decode_machine(self, bytes)
+        crate::savestate::decode_machine(self, bytes)?;
+        if let Some(patch) = &mut self.widescreen {
+            patch.after_load(self.mem.ram_mut());
+        }
+        Ok(())
     }
 
     /// Writes a binary save state snapshot to disk.
@@ -632,6 +645,9 @@ impl Ps2Machine {
                         .schedule(video_std.hblank_cycles(), EventKind::HBlank);
                 }
                 EventKind::VBlankStart => {
+                    if let Some(patch) = &mut self.widescreen {
+                        patch.apply(self.mem.ram_mut());
+                    }
                     self.gs.begin_vblank();
                     self.hw.intc.raise(Intc::IRQ_VBLANK_START);
                     self.iop.raise_irq(iop_irq::VBLANK_START);

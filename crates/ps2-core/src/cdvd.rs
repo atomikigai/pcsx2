@@ -911,7 +911,7 @@ impl Iso9660Disc {
         self.extract_boot_elf_with(|ss, lba, out| backing.read_sector(ss, lba, out))
     }
 
-    fn extract_boot_elf_with<F>(&self, mut read_sec: F) -> CoreResult<(String, Vec<u8>)>
+    pub(crate) fn extract_boot_elf_with<F>(&self, mut read_sec: F) -> CoreResult<(String, Vec<u8>)>
     where
         F: FnMut(usize, u32, &mut [u8; SECTOR_ISO]) -> bool,
     {

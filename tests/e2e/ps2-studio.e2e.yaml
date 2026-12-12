@@ -21,6 +21,10 @@ steps:
       timeout_ms: 16000
   - screenshot start
   - run:
+      # Default 4:3 remains centered, even on a widescreen display.
+      run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/start.png',crop=150:360:1124:300,signalstats,metadata=mode=select:key=lavfi.signalstats.YHIGH:value=20:function=less", -show_entries, frame_tags=lavfi.signalstats.YHIGH, -of, compact]
+      expect_contains: "lavfi.signalstats.YHIGH="
+  - run:
       run: [grep, -F, "[ps2-display-size] 960x720 scale=3x", "${work}/app.log"]
       expect_exit: 0
   - press k

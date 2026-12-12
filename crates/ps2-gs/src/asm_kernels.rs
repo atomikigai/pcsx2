@@ -6,7 +6,9 @@
 
 #![allow(unsafe_code)]
 
-#[cfg(target_arch = "x86_64")]
+// The external kernels use ELF directives and the System V register ABI.
+// Windows builds of the Vulkan backend use the portable paths below.
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 use core::arch::global_asm;
 
 /// Convert four interpolated GS channels together. Each channel is a convex
@@ -36,7 +38,7 @@ pub(crate) fn pack_gouraud(rgba: [f32; 4]) -> [u8; 4] {
     rgba.map(|c| c as u8)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 global_asm!(
     r#"
     .section .rodata
@@ -264,7 +266,7 @@ ps2_gs_decode_psmt4_block_avx2:
 "#
 );
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 unsafe extern "C" {
     fn ps2_gs_swizzle_psmct16_block_avx2(blk: *mut u8, src: *const u8, y_mod8: usize);
     fn ps2_gs_swizzle_psmt8_block_x86(blk: *mut u8, src: *const u8, col_row: *const u8);
@@ -297,7 +299,7 @@ pub(crate) fn swizzle_psmct16_block(
     y_mod8: usize,
     col_row: &[u8; 16],
 ) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(windows)))]
     if has_avx2() {
         // SAFETY: `blk` is 256 bytes, `src` is 32 bytes, `y_mod8 < 8`, AVX2 checked once.
         unsafe {
@@ -316,14 +318,14 @@ pub(crate) fn swizzle_psmct16_block(
 /// Swizzles 16 linear `PSMT8` pixels (16 bytes) into a 256-byte VRAM block.
 #[inline(always)]
 pub(crate) fn swizzle_psmt8_block(blk: &mut [u8; 256], src: &[u8; 16], col_row: &[u8; 16]) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(windows)))]
     {
         // SAFETY: `blk` is 256 bytes (every `col_row[i]` is `u8` < 256), `src` & `col_row` are 16 bytes.
         unsafe {
             ps2_gs_swizzle_psmt8_block_x86(blk.as_mut_ptr(), src.as_ptr(), col_row.as_ptr());
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(all(target_arch = "x86_64", not(windows))))]
     for i in 0..16 {
         blk[col_row[i] as usize] = src[i];
     }
@@ -338,7 +340,7 @@ pub(crate) fn decode_psmt8_block(
     col_row: &[u8; 16],
     palette: &[[u8; 4]; 256],
 ) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(windows)))]
     if has_avx2() {
         // SAFETY: `dst` is 64 bytes (16 u32s), `blk` is 256 bytes, `palette` has 256 `[u8; 4]` entries.
         unsafe {
@@ -367,7 +369,7 @@ pub(crate) fn decode_psmt4_block(
     col_row: &[u16; 32],
     palette: &[[u8; 4]; 256],
 ) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(windows)))]
     if has_avx2() {
         // SAFETY: `dst` is 128 bytes (32 u32s), `blk` is 256 bytes, indices masked to 0..15 < 256.
         unsafe {

@@ -13,12 +13,16 @@ icon_assets!(
         Layers,
         FileCode,
         Save,
-        Gamepad2,
         Maximize,
-        SlidersHorizontal,
+        Library,
+        Monitor,
+        Volume2,
+        HardDrive,
+        Gamepad2,
+        FolderPlus,
+        Disc3,
         Bug,
-        ArrowLeft,
-        FolderOpen
+        SlidersHorizontal
     ]
 );
 

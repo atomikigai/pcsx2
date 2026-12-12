@@ -34,6 +34,26 @@ struct Cli {
     cmd: Command,
 }
 
+fn parse_fsr(value: &str) -> Result<ps2_gs::FsrMode, String> {
+    ps2_gs::FsrMode::parse(value).ok_or_else(|| "expected off, 1, 2, 3, 3.1 or 4".into())
+}
+
+fn parse_output_res(spec: &str) -> Result<(u32, u32), String> {
+    let (width, height) = spec
+        .split_once(['x', 'X'])
+        .ok_or_else(|| "expected WxH (e.g. 1920x1080)".to_string())?;
+    Ok((
+        width
+            .trim()
+            .parse()
+            .map_err(|e| format!("invalid output width '{width}': {e}"))?,
+        height
+            .trim()
+            .parse()
+            .map_err(|e| format!("invalid output height '{height}': {e}"))?,
+    ))
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Inspect an ELF or PS2 BIOS ROM (sections, symbols, functions, XREFs, ROMDIR).
@@ -137,16 +157,19 @@ enum Command {
         /// Internal GS 3D resolution scale multiplier (`1..=4`, default `1`).
         #[arg(long, default_value_t = 1)]
         scale: u32,
+        /// Apply the matching 16:9 game profile, retaining 4:3 if unavailable.
+        #[arg(long)]
+        widescreen: bool,
         /// Smooth magnified opaque 3D textures in Vulkan at 2× internal resolution and above.
         #[arg(long)]
         smooth_3d_textures: bool,
         /// Optional explicit Vulkan output resolution `WxH` (e.g. `1920x1080` or `1440x1080`).
-        #[arg(long)]
-        output_res: Option<String>,
-        /// Enable AMD FidelityFX Super Resolution 1.0 (EASU + RCAS) in Vulkan output.
-        #[arg(long, default_value_t = false)]
-        fsr: bool,
-        /// AMD FSR 1.0 RCAS sharpening strength (`0.0..=1.0`, default `0.8`).
+        #[arg(long, value_parser = parse_output_res)]
+        output_res: Option<(u32, u32)>,
+        /// Optional FidelityFX version. --fsr alone selects spatial upscaling.
+        #[arg(long, num_args=0..=1, default_missing_value="1", default_value="off", value_parser=parse_fsr)]
+        fsr: ps2_gs::FsrMode,
+        /// FSR sharpening strength (`0.0..=1.0`, default `0.8`).
         #[arg(long, default_value_t = 0.8)]
         fsr_sharpness: f32,
         /// Run N live steady-state frames submitting every completed frame to Vulkan and report FPS/latency.
@@ -644,6 +667,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             profile,
             inspect_draws,
             scale,
+            widescreen,
             smooth_3d_textures,
             output_res,
             fsr,
@@ -680,6 +704,13 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     println!("BIOS EELOAD FastBoot enabled -> {target}");
                 }
             }
+            let aspect_ratio = widescreen.then(|| match machine.enable_widescreen() {
+                Some(crc) => {
+                    println!("16:9 {} {crc:08X}", machine.cdvd.disc_serial);
+                    ps2_gs::AspectRatio::Widescreen
+                }
+                None => ps2_gs::AspectRatio::Standard,
+            });
             if no_memcard {
                 machine.sio2.memcard0.inserted = false;
             } else if let Some(mc_path) = &memcard
@@ -1725,30 +1756,12 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     ppm_path.display()
                 );
             }
-            let parsed_output_res = if let Some(spec) = &output_res {
-                let parts: Vec<&str> = spec.split(['x', 'X']).collect();
-                if parts.len() != 2 {
-                    return Err(format!(
-                        "invalid --output-res '{spec}', expected WxH (e.g. 1920x1080)"
-                    ));
-                }
-                let ow: u32 = parts[0]
-                    .trim()
-                    .parse()
-                    .map_err(|e| format!("invalid output width '{}': {e}", parts[0]))?;
-                let oh: u32 = parts[1]
-                    .trim()
-                    .parse()
-                    .map_err(|e| format!("invalid output height '{}': {e}", parts[1]))?;
-                Some((ow, oh))
-            } else {
-                None
-            };
             let upscale_cfg = ps2_gs::UpscaleConfig {
                 internal_scale: scale.clamp(1, 4),
                 smooth_3d_textures,
-                output_resolution: parsed_output_res,
-                fsr_enabled: fsr,
+                output_resolution: output_res,
+                aspect_ratio,
+                fsr,
                 fsr_sharpness: fsr_sharpness.clamp(0.0, 1.0),
             };
 
@@ -1976,7 +1989,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     vk.output_width(),
                     vk.output_height(),
                     vk.stats.internal_scale,
-                    vk.stats.fsr_enabled,
+                    vk.stats.fsr.label(),
                 );
                 println!(
                     "MTGS FPS: {fps:.2} · Core0 cpu={:.2} ms + sync={:.2} ms = tot={:.2} ms (p50={p50:.2} ms · p95={p95:.2} ms) | Core1 GPU ({uniq_frames} uniq): vk_prep={:.2} ms + hw_gpu={:.2} ms = {avg_gpu_tot:.2} ms (GPU pipe={gpu_pipe_fps:.1} FPS · iGPU hw={hw_gpu_fps:.1} FPS) · avg_tris={} · tex_uploads={}",
@@ -2156,7 +2169,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                             internal_h: vk.stats.height,
                             output_w: vk.output_width(),
                             output_h: vk.output_height(),
-                            fsr_enabled: vk.stats.fsr_enabled,
+                            fsr: vk.stats.fsr,
                             triangles: avg_tris as u32,
                             audio_status,
                             frametime_history_ms: host_mon.history(),
@@ -2224,7 +2237,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                         internal_h: vk.stats.height,
                         output_w: vk.output_width(),
                         output_h: vk.output_height(),
-                        fsr_enabled: vk.stats.fsr_enabled,
+                        fsr: vk.stats.fsr,
                         triangles: tris,
                         audio_status: if machine.spu2.samples_generated > 0 {
                             "SPU2 48kHz OK".to_string()
@@ -2278,7 +2291,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     vk.stats.width,
                     vk.stats.height,
                     vk.stats.internal_scale,
-                    vk.stats.fsr_enabled,
+                    vk.stats.fsr.label(),
                     vk_ppm_path.display(),
                     pres.len(),
                     machine.gs.presentable_fb_blits(),

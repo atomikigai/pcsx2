@@ -1,0 +1,159 @@
+diff --git a/ffx-api/src/ffx_provider.cpp b/ffx-api/src/ffx_provider.cpp
+index d7c0e64..76ae704 100644
+--- a/ffx-api/src/ffx_provider.cpp
++++ b/ffx-api/src/ffx_provider.cpp
+@@ -30,6 +30,7 @@
+ #include <array>
+ #include <optional>
+ 
++#ifdef _WIN32
+ #include <d3d12.h>
+ 
+ #ifdef FFX_BACKEND_DX12
+@@ -39,10 +40,12 @@
+ #ifdef FFX_BACKEND_VK
+ #include "vk/ffx_provider_framegenerationswapchain_vk.h"
+ #endif // FFX_BACKEND_VK
++#endif
+ 
+ static constexpr ffxProvider* providers[] = {
+     &ffxProvider_FSR3Upscale::Instance,
+     &ffxProvider_FSR2::Instance,
++#ifdef _WIN32
+     &ffxProvider_FrameGeneration::Instance,
+ #ifdef FFX_BACKEND_DX12
+     &ffxProvider_FrameGenerationSwapChain_DX12::Instance,
+@@ -50,11 +53,13 @@ static constexpr ffxProvider* providers[] = {
+ #ifdef FFX_BACKEND_VK
+     &ffxProvider_FrameGenerationSwapChain_VK::Instance,
+ #endif // FFX_BACKEND_VK
++#endif
+ };
+ static constexpr size_t providerCount = _countof(providers);
+ 
+ static std::array<std::optional<ffxProviderExternal>, 10> externalProviders = {};
+ 
++#ifdef _WIN32
+ MIDL_INTERFACE("b58d6601-7401-4234-8180-6febfc0e484c")
+ IAmdExtFfxApi : public IUnknown
+ {
+@@ -131,6 +136,10 @@ void GetExternalProviders(ID3D12Device* device, uint64_t descType)
+     
+ }
+ 
++#else
++using ID3D12Device = void;
++static void GetExternalProviders(void*, uint64_t) {}
++#endif
+ const ffxProvider* GetffxProvider(ffxStructType_t descType, uint64_t overrideId, void* device)
+ {
+     // check driver-side providers
+diff --git a/ffx-api/src/ffx_provider.h b/ffx-api/src/ffx_provider.h
+index 4e7d869..fe03b75 100644
+--- a/ffx-api/src/ffx_provider.h
++++ b/ffx-api/src/ffx_provider.h
+@@ -21,6 +21,8 @@
+ // THE SOFTWARE.
+ 
+ #pragma once
++#include <new>
++#include <utility>
+ #include <ffx_api/ffx_api.hpp>
+ #include <ffx_api/ffx_api_types.h>
+ #include <FidelityFX/host/ffx_types.h>
+diff --git a/ffx-api/src/ffx_provider_fsr2.cpp b/ffx-api/src/ffx_provider_fsr2.cpp
+index 1c9e551..ba0c2cb 100644
+--- a/ffx-api/src/ffx_provider_fsr2.cpp
++++ b/ffx-api/src/ffx_provider_fsr2.cpp
+@@ -79,7 +79,7 @@ bool ffxProvider_FSR2::CanProvide(uint64_t type) const
+ uint64_t ffxProvider_FSR2::GetId() const
+ {
+     // FSR Scale, version from header
+-    return 0xF5A5'CA1Eui64 << 32 | (FFX_SDK_MAKE_VERSION(FFX_FSR2_VERSION_MAJOR, FFX_FSR2_VERSION_MINOR, FFX_FSR2_VERSION_PATCH) & 0xFFFF'FFFF);
++    return 0xF5A5'CA1EULL << 32 | (FFX_SDK_MAKE_VERSION(FFX_FSR2_VERSION_MAJOR, FFX_FSR2_VERSION_MINOR, FFX_FSR2_VERSION_PATCH) & 0xFFFF'FFFF);
+ }
+ 
+ const char* ffxProvider_FSR2::GetVersionName() const
+diff --git a/sdk/CMakeLists.txt b/sdk/CMakeLists.txt
+index 0f5c790..eabb0c3 100644
+--- a/sdk/CMakeLists.txt
++++ b/sdk/CMakeLists.txt
+@@ -179,7 +179,7 @@ endif()
+ 
+ # Setup common variables
+ if(UNIX)
+-    set(FFX_SC_EXECUTABLE python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/binary_store/ffx_sc_native.py)
++    set(FFX_SC_EXECUTABLE uv run --no-project --offline ${CMAKE_CURRENT_SOURCE_DIR}/tools/binary_store/ffx_sc_native.py)
+ else()
+     set(FFX_SC_EXECUTABLE ${CMAKE_CURRENT_SOURCE_DIR}/tools/binary_store/FidelityFX_SC.exe)
+ endif()
+diff --git a/sdk/include/FidelityFX/gpu/fsr2/ffx_fsr2_callbacks_glsl.h b/sdk/include/FidelityFX/gpu/fsr2/ffx_fsr2_callbacks_glsl.h
+index 8d6964b..162dfcc 100644
+--- a/sdk/include/FidelityFX/gpu/fsr2/ffx_fsr2_callbacks_glsl.h
++++ b/sdk/include/FidelityFX/gpu/fsr2/ffx_fsr2_callbacks_glsl.h
+@@ -345,7 +345,7 @@ layout (set = 0, binding = 1001) uniform sampler s_LinearClamp;
+ 	layout (set = 0, binding = FSR2_BIND_UAV_DILATED_MOTION_VECTORS, rg16f)           writeonly uniform image2D  rw_dilated_motion_vectors;
+ #endif
+ #if defined FSR2_BIND_UAV_DILATED_DEPTH
+-	layout (set = 0, binding = FSR2_BIND_UAV_DILATED_DEPTH, r16f)                     writeonly uniform image2D  rw_dilatedDepth;
++	layout (set = 0, binding = FSR2_BIND_UAV_DILATED_DEPTH, r32f)                     writeonly uniform image2D  rw_dilatedDepth;
+ #endif
+ #if defined FSR2_BIND_UAV_INTERNAL_UPSCALED
+ 	layout (set = 0, binding = FSR2_BIND_UAV_INTERNAL_UPSCALED, rgba16f)              writeonly uniform image2D  rw_internal_upscaled_color;
+@@ -360,7 +360,7 @@ layout (set = 0, binding = 1001) uniform sampler s_LinearClamp;
+ 	layout(set = 0, binding = FSR2_BIND_UAV_NEW_LOCKS, r8)				 		      uniform image2D    rw_new_locks;
+ #endif
+ #if defined FSR2_BIND_UAV_PREPARED_INPUT_COLOR
+-	layout (set = 0, binding = FSR2_BIND_UAV_PREPARED_INPUT_COLOR, rgba16)            writeonly uniform image2D  rw_prepared_input_color;
++	layout (set = 0, binding = FSR2_BIND_UAV_PREPARED_INPUT_COLOR, rgba16f)           writeonly uniform image2D  rw_prepared_input_color;
+ #endif
+ #if defined FSR2_BIND_UAV_LUMA_HISTORY
+ 	layout (set = 0, binding = FSR2_BIND_UAV_LUMA_HISTORY, rgba8)                     uniform image2D  rw_luma_history;
+diff --git a/sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h b/sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h
+index d0cbf9d..c5bbbfc 100644
+--- a/sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h
++++ b/sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h
+@@ -395,7 +395,7 @@ FfxFloat32x4 SampleHistory(FfxFloat32x2 fUV)
+ #endif
+ 
+ #if defined(FSR3UPSCALER_BIND_UAV_LUMA_HISTORY)
+-layout (set = 0, binding = FSR3UPSCALER_BIND_UAV_LUMA_HISTORY, rgba8) uniform image2D  rw_luma_history;
++layout (set = 0, binding = FSR3UPSCALER_BIND_UAV_LUMA_HISTORY, rgba16f) uniform image2D  rw_luma_history;
+ 
+ void StoreLumaHistory(FfxInt32x2 iPxPos, FfxFloat32x4 fLumaHistory)
+ {
+diff --git a/sdk/src/backends/vk/CMakeLists.txt b/sdk/src/backends/vk/CMakeLists.txt
+index 5000822..9cea6e0 100644
+--- a/sdk/src/backends/vk/CMakeLists.txt
++++ b/sdk/src/backends/vk/CMakeLists.txt
+@@ -68,7 +68,17 @@ endif()
+ # library (AMD's Windows build produces them as separate static libs).
+ if(UNIX)
+     set(FFX_COMPONENTS_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../../components")
++    set(API "${CMAKE_CURRENT_SOURCE_DIR}/../../../../ffx-api")
++    include_directories("${API}/include")
++    add_compile_definitions(FFX_BACKEND_VK=1)
+     list(APPEND PRIVATE_SOURCE
++        "${API}/src/ffx_api.cpp"
++        "${API}/src/ffx_provider.cpp"
++        "${API}/src/ffx_provider_fsr2.cpp"
++        "${API}/src/ffx_provider_fsr3upscale.cpp"
++        "${API}/src/backends.cpp"
++        "${API}/src/validation.cpp"
++        "${FFX_COMPONENTS_PATH}/fsr2/ffx_fsr2.cpp"
+         "${FFX_COMPONENTS_PATH}/fsr3upscaler/ffx_fsr3upscaler.cpp"
+         "${FFX_COMPONENTS_PATH}/opticalflow/ffx_opticalflow.cpp"
+         "${FFX_COMPONENTS_PATH}/frameinterpolation/ffx_frameinterpolation.cpp"
+diff --git a/sdk/src/backends/vk/ffx_vk.cpp b/sdk/src/backends/vk/ffx_vk.cpp
+index d90ead1..50592d8 100644
+--- a/sdk/src/backends/vk/ffx_vk.cpp
++++ b/sdk/src/backends/vk/ffx_vk.cpp
+@@ -420,7 +420,7 @@ FfxErrorCode ffxGetInterfaceVK(
+     backendInterface->fpBreadcrumbsWrite = BreadcrumbsWriteVK;
+     backendInterface->fpBreadcrumbsPrintDeviceInfo = BreadcrumbsPrintDeviceInfoVK;
+     backendInterface->fpRegisterConstantBufferAllocator = RegisterConstantBufferAllocatorVK;
+-    backendInterface->fpSwapChainConfigureFrameGeneration = ffxSetFrameGenerationConfigToSwapchainVK;
++    backendInterface->fpSwapChainConfigureFrameGeneration = nullptr; // No Win32 swapchain on Linux.
+ 
+     // Memory assignments
+     backendInterface->scratchBuffer = scratchBuffer;

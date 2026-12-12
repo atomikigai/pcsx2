@@ -1,151 +1,237 @@
 schema_version: 2
-# Needs PS2_BIOS_PAL and PS2_NFSMW_ISO (SLUS-21267) and network for the first cover download.
+# A real SLUS-21267 ISO and its BIOS stay outside the checkout.
 id: studio-library
 adapter: desktop
-timeout_ms: 90000
+timeout_ms: 120000
 covers:
   - "crates/ps2-ui/src/shell.rs"
+  - "crates/ps2-ui/src/shell/**"
   - "crates/ps2-ui/src/library.rs"
   - "crates/ps2-ui/src/settings.rs"
-  - "crates/ps2-ui/src/studio_assets.rs"
   - "crates/ps2-ui/src/gamepad.rs"
   - "crates/ps2-ui/src/main.rs"
   - "crates/ps2-ui/src/emu_thread.rs"
+  - "crates/ps2-ui/src/audio.rs"
+  - "crates/ps2-ui/src/studio_assets.rs"
 setup:
-  - run:
-      - sh
-      - -c
-      - |
-        mkdir -p "$1/xdg-config/ps2-studio"
-        printf 'bios=%s\ngame_dir=%s\ngpu=igpu\nscale=1\nfullscreen=true\n' \
-          "$2" "$(dirname "$3")" > "$1/xdg-config/ps2-studio/settings.ini"
-      - sh
-      - "${work}"
-      - "${env:PS2_BIOS_PAL}"
-      - "${env:PS2_NFSMW_ISO}"
+  - run: [mkdir, -p, "${work}/games", "${work}/xdg-config/ps2-studio", "${work}/xdg-data/ps2-studio/saves"]
+  - run: [ln, -s, "${env:PS2_NFSMW_ISO}", "${work}/games/most-wanted.iso"]
+  - run: [tee, "${work}/xdg-config/ps2-studio/settings.ini"]
+    stdin: |
+      bios=${env:PS2_BIOS_PAL}
+      game_dir=${work}/games
+      scale=1
+      fullscreen=false
+  # An unrelated existing file must survive an attempted card creation.
+  - run: [tee, "${work}/xdg-data/ps2-studio/Mcd001.ps2"]
+    stdin: "preserve this file"
 display:
   backend: wayland_only
-  width: 1600
-  height: 1000
+  width: 1366
+  height: 768
 launch:
   frame_inset: 20
-  command: ["${repo}/target/debug/ps2-studio"]
+  command: ["${repo}/target/release/ps2-studio"]
   env:
     XDG_CONFIG_HOME: "${work}/xdg-config"
     XDG_CACHE_HOME: "${work}/xdg-cache"
     XDG_DATA_HOME: "${work}/xdg-data"
     PS2_STUDIO_NO_GAMEPAD: "1"
-    VK_ICD_FILENAMES: "/usr/share/vulkan/icd.d/intel_icd.json"
+    PS2_STUDIO_PERF_LOG: "1"
 steps:
-  # Library opens (no CLI args), finds the ISO and downloads its cover by serial.
   - wait_for:
-      run: ["test", "-s", "${work}/xdg-cache/ps2-studio/covers/SLUS-21267.jpg"]
+      run: [test, -s, "${work}/xdg-cache/ps2-studio/covers/SLUS-21267.jpg"]
       timeout_ms: 30000
-  - wait 1500
+  - wait 700
   - screenshot library
   - run:
-      run:
-        - python3
-        - -c
-        - |
-          import sys
-          from PIL import Image, ImageStat
-          with Image.open(sys.argv[1]) as im:
-              # First card cover, top-left of the grid.
-              cover = im.convert("L").crop((60, 110, 220, 330))
-              assert ImageStat.Stat(cover).stddev[0] > 30, "cover not drawn"
-          print("Cover visible in library")
-        - "${work}/library.png"
-      expect_contains: "Cover visible in library"
-  # Enable a game profile, change the resolution, then reopen it from disk.
-  - press p
-  - wait 300
-  - press Return
-  - press Down
-  - press Down
-  - press Return
-  - wait_for:
-      run: ["grep", "-Fx", "scale=2", "${work}/xdg-config/ps2-studio/games/SLUS-21267.ini"]
-      timeout_ms: 3000
-  - press Escape
-  - press p
-  - wait 300
-  - screenshot custom
-  - press Escape
-  - wait 300
-  # Even with the legacy fullscreen flag, clicking the cover keeps the window.
-  - click @115,175
-  - wait_for:
-      run: ["grep", "-F", "custom=true scale=2 audio=true", "${work}/app.log"]
-      timeout_ms: 5000
-  - wait_for:
-      run: ["grep", "-c", "starting Need for Speed - Most Wanted (SLUS-21267)", "${work}/app.log"]
-      expect_contains: "1"
-      timeout_ms: 10000
-  - wait 8000
-  - screenshot game
+      # Require both light and dark details in the artwork, not the fallback icon.
+      run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/library.png',crop=176:252:84:132,signalstats,metadata=mode=select:key=lavfi.signalstats.YHIGH:value=160:function=greater,metadata=mode=select:key=lavfi.signalstats.YLOW:value=70:function=less", -show_entries, frame_tags=lavfi.signalstats.YHIGH, -of, compact]
+      expect_exit: 0
+      expect_contains: "lavfi.signalstats.YHIGH="
+  - press F2
+  - press Right
+  - wait 250
+  - screenshot cards
   - expect_visual:
       before: library
-      after: game
-      region: [1370, 82, 125, 38]
-      expect: unchanged
-  - expect_visual:
-      before: library
-      after: game
-      region: [60, 110, 160, 220]
+      after: cards
+      region: [400, 170, 780, 370]
       expect: changed
-  # Esc stops the emulator and returns to the same library view.
+  - press Return
+  - press Return
+  - press Down
+  - press Return
+  - wait 200
+  - run:
+      run: [cat, "${work}/xdg-data/ps2-studio/Mcd001.ps2"]
+      expect_stdout: "preserve this file"
+  # Open the only subdirectory (saves), choose it and create the card.
+  - press Up
+  - press Return
+  - press Down
+  - press Down
+  - press Return
+  - press Return
+  - press Down
+  - press Return
+  - wait_for:
+      run: [stat, -c, "%s", "${work}/xdg-data/ps2-studio/saves/Mcd001.ps2"]
+      expect_contains: "8650752"
+  - press Right
+  - press Down
+  - press Return
+  - wait 200
+  - screenshot graphics
+  - press Down
+  - run:
+      run: [grep, -Fx, "aspect_ratio=4:3", "${work}/xdg-config/ps2-studio/settings.ini"]
+  - press Return
+  - wait_for:
+      run: [grep, -Fx, "aspect_ratio=16:9", "${work}/xdg-config/ps2-studio/settings.ini"]
+  - wait 200
+  - screenshot widescreen
+  - press Return
+  - wait_for:
+      run: [grep, -Fx, "aspect_ratio=16:9 nativo", "${work}/xdg-config/ps2-studio/settings.ini"]
+  - press -
+  - wait_for:
+      run: [grep, -Fx, "aspect_ratio=16:9", "${work}/xdg-config/ps2-studio/settings.ini"]
+  - press Down
+  - press Return
+  - press Return
+  - press Return
+  - press Return
+  - wait_for:
+      run: [grep, -x, "fsr=4", "${work}/xdg-config/ps2-studio/settings.ini"]
+  - wait 250
+  - screenshot fsr4
+  - press Down
+  - press -
+  - wait_for:
+      run: [grep, -x, "fsr_sharpness=75", "${work}/xdg-config/ps2-studio/settings.ini"]
+  - press Up
+  - press Return
+  - wait_for:
+      run: [grep, -x, "fsr=0", "${work}/xdg-config/ps2-studio/settings.ini"]
+  - press -
+  - press Right
+  - press Return
+  - press Down
+  - press Return
+  - wait 200
+  - screenshot controllers
+  - press Right
+  - press Return
+  - wait_for:
+      run: [grep, -x, "audio=false", "${work}/xdg-config/ps2-studio/settings.ini"]
+  - press Return
+  - press Down
+  - press -
+  - wait 250
+  - screenshot sound
+  - run:
+      run: [grep, -x, "volume=95", "${work}/xdg-config/ps2-studio/settings.ini"]
+  - run:
+      run: [grep, -Fx, "card_dir=${work}/xdg-data/ps2-studio/saves", "${work}/xdg-config/ps2-studio/settings.ini"]
+  - run:
+      run: [grep, -x, "swap_cross=true", "${work}/xdg-config/ps2-studio/settings.ini"]
+  - run:
+      run: [grep, -x, "scale=2", "${work}/xdg-config/ps2-studio/settings.ini"]
+  - press Escape
+  - press Return
+  - wait_for:
+      run: [grep, -F, "starting Need for Speed - Most Wanted (SLUS-21267)", "${work}/app.log"]
+  - run:
+      run: [grep, -F, "custom=false scale=2 audio=true aspect=16:9", "${work}/app.log"]
+  - run:
+      run: [grep, -F, "saves/Mcd001.ps2 scale=2 volume=95 audio=true deadzone=20 swap_cross=true", "${work}/app.log"]
+  - wait_for:
+      run: [grep, -F, "[fsr] requested=4 active=", "${work}/app.log"]
+      timeout_ms: 18000
+  - wait_for:
+      run: [grep, -E, "vk_frames=[1-9]", "${work}/app.log"]
+      timeout_ms: 18000
+  # With the face buttons exchanged the K key now sends Circle.
+  - press k
+  - wait_for:
+      run: [grep, -F, "[ps2-pad0] mask=0x2000 pressed=true", "${work}/app.log"]
+  # Wait for the cold boot to reach the intro on slow hosts as well.
+  - wait_for:
+      run: [grep, -E, "frame=([89][0-9]{2}|[1-9][0-9]{3,}) .*vk_frames=[1-9]", "${work}/app.log"]
+      timeout_ms: 55000
+  - screenshot game
+  - wait 1100
+  - screenshot intro
+  - expect_visual:
+      before: game
+      after: intro
+      region: [350, 200, 660, 360]
+      expect: changed
+  - expect_visual:
+      before: library
+      after: game
+      region: [76, 130, 190, 340]
+      expect: changed
   - press Escape
   - wait_for:
-      run: ["grep", "-c", "back to library", "${work}/app.log"]
-      expect_contains: "1"
-      timeout_ms: 10000
+      run: [grep, -F, "[library] back to library", "${work}/app.log"]
   - wait 1500
   - screenshot back
   - expect_visual:
       before: library
       after: back
-      region: [60, 110, 160, 220]
+      region: [76, 130, 190, 340]
       expect: unchanged
-  # Switching back keeps the profile but launches with untouched global settings.
+  - run:
+      run: [test, "!", -e, "${work}/xdg-data/ps2-studio/memcards/Mcd001.ps2"]
+  # Profiles inherit the global video settings until edited.
   - press p
-  - wait 300
+  - press Return
+  - press Down
+  - press Down
   - press Return
   - wait_for:
-      run: ["grep", "-Fx", "enabled=false", "${work}/xdg-config/ps2-studio/games/SLUS-21267.ini"]
-      timeout_ms: 3000
+      run: [grep, -Fx, "scale=3", "${work}/xdg-config/ps2-studio/games/SLUS-21267.ini"]
   - run:
-      run: ["grep", "-Fx", "scale=2", "${work}/xdg-config/ps2-studio/games/SLUS-21267.ini"]
-      expect_exit: 0
+      run: [grep, -Fx, "fsr=4", "${work}/xdg-config/ps2-studio/games/SLUS-21267.ini"]
   - run:
-      run: ["grep", "-Fx", "scale=1", "${work}/xdg-config/ps2-studio/settings.ini"]
-      expect_exit: 0
+      run: [grep, -Fx, "aspect_ratio=16:9", "${work}/xdg-config/ps2-studio/games/SLUS-21267.ini"]
+  - press Down
+  - press -
+  - wait_for:
+      run: [grep, -Fx, "aspect_ratio=4:3", "${work}/xdg-config/ps2-studio/games/SLUS-21267.ini"]
+  - press Escape
+  - press p
+  - wait 300
+  - screenshot custom
   - press Escape
   - press Return
   - wait_for:
-      run: ["grep", "-F", "custom=false scale=1 audio=true", "${work}/app.log"]
-      timeout_ms: 5000
-  - wait 600
-  - screenshot global
-  - expect_visual:
-      before: library
-      after: global
-      region: [1370, 82, 125, 38]
-      expect: unchanged
-  # Wayland restores the window at the top left. Check the title there.
-  - click @1242,22
-  - wait 600
+      run: [grep, -F, "custom=true scale=3 audio=true aspect=4:3", "${work}/app.log"]
+  - wait 1300
+  - screenshot windowed
+  - press F11
+  - wait 700
   - screenshot fullscreen
   - expect_visual:
-      before: global
+      before: windowed
       after: fullscreen
-      region: [1370, 82, 125, 38]
-      expect: changed
-  - press F11
-  - wait 600
-  - screenshot windowed
-  - expect_visual:
-      before: fullscreen
-      after: windowed
       region: [20, 20, 135, 45]
       expect: changed
+  - press F11
+  - wait 500
+  - press Escape
+  - wait_for:
+      run: [grep, -c, "back to library", "${work}/app.log"]
+      expect_contains: "2"
+  - press p
+  - press Return
+  - wait_for:
+      run: [grep, -Fx, "enabled=false", "${work}/xdg-config/ps2-studio/games/SLUS-21267.ini"]
+  - run:
+      run: [grep, -Fx, "scale=3", "${work}/xdg-config/ps2-studio/games/SLUS-21267.ini"]
+  - run:
+      run: [grep, -Fx, "scale=2", "${work}/xdg-config/ps2-studio/settings.ini"]
+  - run:
+      run: [grep, -Fx, "aspect_ratio=16:9", "${work}/xdg-config/ps2-studio/settings.ini"]

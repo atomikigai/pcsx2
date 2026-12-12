@@ -5814,6 +5814,7 @@ name = "ps2-gs"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "libloading",
  "raw-window-handle",
 ]
 

@@ -27,6 +27,7 @@ pub mod tlb;
 pub mod vif;
 mod vif_asm;
 pub mod vu;
+mod widescreen;
 
 pub use bios::{BiosInfo, RomDirEntry};
 pub use cdvd::{

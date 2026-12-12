@@ -267,11 +267,7 @@ impl Frame {
     pub fn record_blit(&self, gs: &VulkanGsRenderer, src: vk::Image, width: u32, height: u32) {
         use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
         let (w, h) = (self.extent.width, self.extent.height);
-        let (ar_w, ar_h) = gs
-            .upscale
-            .output_resolution
-            .map(|_| (width, height))
-            .unwrap_or((4, 3));
+        let (ar_w, ar_h) = gs.upscale.display_ratio();
         let x = w.saturating_sub(h * ar_w / ar_h) / 2;
         let y = h.saturating_sub(w * ar_h / ar_w) / 2;
         let layer = vk::ImageSubresourceLayers::default()

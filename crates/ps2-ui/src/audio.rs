@@ -38,6 +38,7 @@ impl FastForwardClock {
 
 /// Non-blocking host audio sink consuming 48 kHz stereo `i16` PCM frames from `Spu2`.
 pub struct HostAudioOut {
+    volume: u8,
     tx: Option<SyncSender<Vec<u8>>>,
     worker: Option<JoinHandle<()>>,
     clock: FastForwardClock,
@@ -49,16 +50,17 @@ pub struct HostAudioOut {
 
 impl Default for HostAudioOut {
     fn default() -> Self {
-        Self::new()
+        Self::new(100)
     }
 }
 
 impl HostAudioOut {
     /// Starts the background 48 kHz stereo audio thread (falls back gracefully if headless).
-    pub fn new() -> Self {
+    pub fn new(volume: u8) -> Self {
         let (backend_name, child) = spawn_audio_sink();
         let Some(mut child) = child else {
             return Self {
+                volume,
                 tx: None,
                 worker: None,
                 clock: FastForwardClock::default(),
@@ -87,6 +89,7 @@ impl HostAudioOut {
             .ok();
 
         Self {
+            volume,
             tx: Some(tx),
             worker,
             clock: FastForwardClock::default(),
@@ -112,7 +115,16 @@ impl HostAudioOut {
             samples.len()
         };
         let mut bytes = Vec::with_capacity(len * 4);
+        let volume = i32::from(self.volume.min(100));
         let mut write = |(l, r): (i16, i16)| {
+            let (l, r) = if volume == 100 {
+                (l, r)
+            } else {
+                (
+                    ((i32::from(l) * volume) / 100) as i16,
+                    ((i32::from(r) * volume) / 100) as i16,
+                )
+            };
             bytes.extend_from_slice(&l.to_le_bytes());
             bytes.extend_from_slice(&r.to_le_bytes());
         };
