@@ -1247,14 +1247,10 @@ impl IopCpu {
             }
         }
         self.dma_transfers += 1;
-        // Schedule DMA4/DMA7 completion IRQ at realistic hardware timing:
-        // - Auto-DMA (ADMA): consumes stereo 16-bit PCM (4 bytes = 1 word) at 48 kHz
-        //   (36.864 MHz / 48 kHz = 768 IOP cycles per word, >= 98,304 cycles per 512B half-buffer),
-        //   preventing high-priority audio streaming threads (e.g. CRI ADX) from starving the IOP.
-        // - Plain Sound RAM DMA: ~24 IOP cycles per word.
-        let delay = if spu2.is_adma_enabled(core_idx) {
-            words.saturating_mul(768).clamp(98_304, 1_572_864)
+        let delay = if adma_active && words >= 256 {
+            spu2.adma_refill_cycles(core_idx)
         } else {
+            // Plain sound RAM DMA takes about 24 IOP cycles per word.
             words.saturating_mul(24).clamp(1024, 32_768)
         };
         self.spu_dma_irq_delay[core_idx] = delay;

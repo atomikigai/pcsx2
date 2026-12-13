@@ -7,6 +7,7 @@ covers:
   - "crates/ps2-ui/src/shell.rs"
   - "crates/ps2-ui/src/shell/**"
   - "crates/ps2-ui/src/library.rs"
+  - "crates/ps2-ui/src/live.rs"
   - "crates/ps2-ui/src/settings.rs"
   - "crates/ps2-ui/src/gamepad.rs"
   - "crates/ps2-ui/src/main.rs"
@@ -211,6 +212,23 @@ steps:
       run: [grep, -F, "custom=true scale=3 audio=true aspect=4:3", "${work}/app.log"]
   - wait 1300
   - screenshot windowed
+  # F2 opens the session controls. Escape closes them without leaving the game.
+  - press F2
+  - wait 500
+  - screenshot session
+  - expect_visual:
+      before: windowed
+      after: session
+      region: [50, 648, 192, 30]
+      expect: changed
+  - click @76,620
+  - wait_for:
+      run: [grep, -F, "[ps2-video] scale=3 aspect=Some(Widescreen)", "${work}/app.log"]
+      timeout_ms: 5000
+  - press Escape
+  - wait 500
+  - run:
+      run: [grep, -Fx, "aspect_ratio=4:3", "${work}/xdg-config/ps2-studio/games/SLUS-21267.ini"]
   - press F11
   - wait 700
   - screenshot fullscreen

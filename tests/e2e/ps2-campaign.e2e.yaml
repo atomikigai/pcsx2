@@ -4,6 +4,9 @@ adapter: cli
 timeout_ms: 240000
 covers:
   - "crates/ps2-gs/src/vulkan_renderer.rs"
+  - "crates/ps2-gs/shaders/gs_prim.frag"
+  - "crates/ps2-core/src/spu2.rs"
+  - "crates/ps2-core/src/iop.rs"
   - "crates/ps2-gs/src/software.rs"
 steps:
   # SLUS-21267. Decline the memory card, enter Career and create an alias.
@@ -55,7 +58,7 @@ steps:
       expect_contains: "lavfi.signalstats.YAVG="
   # Skip the remaining scenes and accelerate in the first race against Razor.
   - run:
-      run: ["${repo}/target/release/ps2-cli", boot-probe, "${env:PS2_BIOS_PAL}", --iso, "${env:PS2_NFSMW_ISO}", --no-memcard, --load-state, "${work}/next.ps2s", --cycles, "16300000000", --press-seq, "120000000:start:50000000,850000000:cross:50000000,1600000000:start:50000000,2500000000:cross:50000000,5100000000:cross:11200000000", --dump-vulkan-ppm, "${work}/race.ppm"]
+      run: ["${repo}/target/release/ps2-cli", boot-probe, "${env:PS2_BIOS_PAL}", --iso, "${env:PS2_NFSMW_ISO}", --no-memcard, --load-state, "${work}/next.ps2s", --cycles, "16300000000", --press-seq, "120000000:start:50000000,850000000:cross:50000000,1600000000:start:50000000,2500000000:cross:50000000,5100000000:cross:11200000000", --dump-vulkan-ppm, "${work}/race.ppm", --save-state, "${work}/road.ps2s"]
       timeout_ms: 70000
       expect_contains: "Saved 512x444"
   - run:
@@ -67,3 +70,26 @@ steps:
       # PCSX2 gives 24.50 here, the old half-pixel blur 20.10 and a 0.5 px Gaussian blur 22.61.
       run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/race.ppm',crop=144:56:184:326,format=gray,convolution='0 -1 0 -1 4 -1 0 -1 0',format=yuv444p,signalstats,metadata=mode=select:key=lavfi.signalstats.YAVG:value=23.2:function=greater", -show_entries, frame_tags=lavfi.signalstats.YAVG, -of, compact]
       expect_contains: "lavfi.signalstats.YAVG="
+  - run:
+      run: ["${repo}/target/release/ps2-cli", boot-probe, "${env:PS2_BIOS_PAL}", --iso, "${env:PS2_NFSMW_ISO}", --no-memcard, --load-state, "${work}/road.ps2s", --cycles, "0", --bench-frames, "70", --press-seq, "0:cross:400000000", --dump-vulkan-ppm, "${work}/road.ppm"]
+      expect_contains: "70 VBlanks"
+  - run:
+      # Tower edges under normal motion blur. Stale mask gives 21.22, corrected 23.48.
+      run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/road.ppm',crop=128:90:44:32,format=gray,convolution='0 -1 0 -1 4 -1 0 -1 0',format=yuv444p,signalstats,metadata=mode=select:key=lavfi.signalstats.YAVG:value=22.4:function=greater", -show_entries, frame_tags=lavfi.signalstats.YAVG, -of, compact]
+      expect_contains: "lavfi.signalstats.YAVG="
+  - run:
+      # Release Cross from the save and use the right stick for sustained throttle.
+      run: ["${repo}/target/release/ps2-cli", boot-probe, "${env:PS2_BIOS_PAL}", --iso, "${env:PS2_NFSMW_ISO}", --no-memcard, --load-state, "${work}/road.ps2s", --cycles, "0", --bench-frames, "174", --press-seq, "0:cross:0,0:ry-up:2200000000,150000000:l1:1700000000", --dump-wav, "${work}/nitro.wav", --dump-vulkan-ppm, "${work}/nitro.ppm"]
+      expect_contains: "174 VBlanks"
+  - run:
+      # Red trail behind the left light confirms that the game engaged nitrous.
+      run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/nitro.ppm',crop=50:34:145:365,signalstats,metadata=mode=select:key=lavfi.signalstats.VAVG:value=148:function=greater", -show_entries, frame_tags=lavfi.signalstats.VAVG, -of, compact]
+      expect_contains: "lavfi.signalstats.VAVG="
+  - run:
+      # The radial mask keeps the trunk sharp even with streaking at the edges.
+      run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/nitro.ppm',crop=100:68:206:266,format=gray,convolution='0 -1 0 -1 4 -1 0 -1 0',format=yuv444p,signalstats,metadata=mode=select:key=lavfi.signalstats.YAVG:value=25:function=greater", -show_entries, frame_tags=lavfi.signalstats.YAVG, -of, compact]
+      expect_contains: "lavfi.signalstats.YAVG="
+  - run:
+      # The boost is audible above the running engine (-10.7 vs -17.5 dBFS).
+      run: [ffprobe, -v, error, -f, lavfi, -i, "amovie='${work}/nitro.wav',atrim=start=0.65:end=1.94,asetnsamples=n=96000:p=0,astats=metadata=1:reset=1,ametadata=mode=select:key=lavfi.astats.Overall.RMS_level:value=-13.5:function=greater", -show_entries, frame_tags=lavfi.astats.Overall.RMS_level, -of, compact]
+      expect_contains: "lavfi.astats.Overall.RMS_level="

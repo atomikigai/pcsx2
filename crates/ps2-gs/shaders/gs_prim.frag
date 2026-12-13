@@ -23,6 +23,7 @@ const uint GREEN_ALPHA = 1u << 9;
 const uint ADD_DST_ALPHA = 1u << 10;
 const uint RGB5 = 1u << 11;
 const uint FILTER_TAPS = 1u << 12;
+const uint DEPTH_INDEX = 1u << 13;
 
 float paletteAlpha(float green) {
     int index = int(round(green * 255.0));
@@ -69,7 +70,14 @@ void main() {
 
         vec4 texel = texture(sampler2D(u_tex, u_samp), uv);
         // Convert the GS format before filtering, especially for nonlinear CLUTs.
-        if ((pc.flags & FILTER_TAPS) != 0u) {
+        if ((pc.flags & DEPTH_INDEX) != 0u) {
+            // The GS shuffled the high byte of Z16 into alpha, except
+            // where the copy failed its Z <= 0xffff test.
+            float z = texel.r * 4294967296.0;
+            int index = z <= 65535.0 ? int(z / 256.0) : int(pc.flags >> 16);
+            texel = texelFetch(sampler2D(u_palette, u_samp), ivec2(index, 0), 0);
+            texel.a *= 255.0 / 128.0;
+        } else if ((pc.flags & FILTER_TAPS) != 0u) {
             vec2 weight = fract(uv * pc.tex_size - 0.5);
             vec4 g = textureGather(sampler2D(u_tex, u_samp), uv, 1);
             if ((pc.flags & GREEN_ALPHA) != 0u) {

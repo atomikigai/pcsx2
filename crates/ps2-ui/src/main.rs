@@ -9,6 +9,7 @@ mod emu_thread;
 #[cfg(target_os = "linux")]
 mod gamepad;
 mod library;
+mod live;
 mod settings;
 mod shell;
 mod studio_assets;
@@ -39,6 +40,8 @@ actions!(ps2_studio, [Quit]);
 struct Ps2Studio {
     focus_handle: FocusHandle,
     stick_buttons: u16,
+    held_buttons: u16,
+    live: live::LiveBar,
     emu: EmuHandle,
     state: PublishedState,
     cpu_caps: HostCpuCaps,
@@ -226,41 +229,13 @@ impl StudioLaunch {
 impl Ps2Studio {
     fn new(launch: StudioLaunch, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let StudioLaunch {
-            emu: mut config,
-            fullscreen,
+            emu: config,
+            fullscreen: _,
             audio,
             from_library,
         } = launch;
         let console_mode = config.console_mode;
         let show_perf_hud = config.show_perf_hud;
-        // Resolve the supersampled image on the GPU before crossing the
-        // readback and GPUI upload boundaries. Keep explicit outputs intact.
-        let cfg = &mut config.upscale_cfg;
-        if fullscreen
-            && console_mode
-            && cfg.output_resolution.is_none()
-            && !cfg.fsr.enabled()
-            && cfg.internal_scale > 1
-            && let Some(display) = window.display(cx).or_else(|| cx.primary_display())
-        {
-            let size = display.bounds().size;
-            let scale = window.scale_factor();
-            let width = (f32::from(size.width) * scale).round() as u32;
-            let height = (f32::from(size.height) * scale).round() as u32;
-            // Only downsample here. Let the presenter fit smaller images.
-            let (rw, rh) = cfg.display_ratio();
-            let unit = (width / rw).min(height / rh);
-            let (out_w, out_h) = (rw * unit, rh * unit);
-            if (256..=512 * cfg.internal_scale).contains(&out_w) {
-                cfg.output_resolution = Some((out_w, out_h));
-                if std::env::var_os("PS2_STUDIO_PERF_LOG").is_some() {
-                    eprintln!(
-                        "[ps2-display-size] {}x{} scale={}x",
-                        out_w, out_h, cfg.internal_scale
-                    );
-                }
-            }
-        }
         #[cfg(target_os = "linux")]
         let deadzone = config.pad.deadzone;
         let emu = EmuHandle::spawn(config);
@@ -292,9 +267,19 @@ impl Ps2Studio {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         cx.observe_window_activation(window, |studio, window, _| {
-            if !window.is_window_active() && studio.stick_buttons != 0 {
-                studio.stick_buttons = 0;
-                studio.emu.send(EmuCommand::SetLeftStick { x: 128, y: 128 });
+            if !window.is_window_active() {
+                if studio.stick_buttons != 0 {
+                    studio.stick_buttons = 0;
+                    studio.emu.send(EmuCommand::SetLeftStick { x: 128, y: 128 });
+                }
+                while studio.held_buttons != 0 {
+                    let mask = 1 << studio.held_buttons.trailing_zeros();
+                    studio.held_buttons &= !mask;
+                    studio.emu.send(EmuCommand::SetButton {
+                        mask,
+                        pressed: false,
+                    });
+                }
             }
         })
         .detach();
@@ -366,6 +351,8 @@ impl Ps2Studio {
         let studio = Self {
             focus_handle,
             stick_buttons: 0,
+            held_buttons: 0,
+            live: live::LiveBar::default(),
             emu,
             state,
             cpu_caps: HostCpuCaps::detect(),
@@ -526,6 +513,13 @@ impl Ps2Studio {
     }
 
     fn set_pad_key(&mut self, key: &str, pressed: bool) {
+        if let Some(mask) = Self::map_key_to_pad(key) {
+            if pressed {
+                self.held_buttons |= mask;
+            } else {
+                self.held_buttons &= !mask;
+            }
+        }
         Self::send_pad_key(&self.emu, &mut self.stick_buttons, key, pressed);
     }
 
@@ -2440,8 +2434,14 @@ impl Render for Ps2Studio {
                 vp.height -= inset(padding.top) + inset(padding.bottom);
             }
             let avail_w = f32::from(vp.width).max(1.0);
-            let chrome_h = if window.is_fullscreen() { 0.0 } else { 44.0 };
+            let chrome_h = if window.is_fullscreen() {
+                0.0
+            } else {
+                44.0 + self.live.height()
+            };
             let avail_h = (f32::from(vp.height) - chrome_h).max(1.0);
+            self.live
+                .fit(&self.emu, avail_w, avail_h, window.scale_factor(), cx);
             let (rw, rh) = self.state.upscale_cfg.display_ratio();
             let aspect = rw as f32 / rh as f32;
             let crt_w = (avail_h * aspect).min(avail_w);
@@ -2529,6 +2529,14 @@ impl Render for Ps2Studio {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.as_str();
+                if this.console_mode && !window.is_fullscreen()
+                    && (key.eq_ignore_ascii_case("f2") || (key == "escape" && this.live.open)) {
+                    if !ev.is_held {
+                        this.live.open = !this.live.open;
+                        cx.notify();
+                    }
+                    return;
+                }
                 if this.from_library && key == "escape" {
                     cx.emit(ExitToLibrary);
                     return;
@@ -2571,6 +2579,7 @@ impl Render for Ps2Studio {
             .when(!window.is_fullscreen() || !self.console_mode, |root| root.child(self.session_title_bar(cx)))
             .when(!self.console_mode, |root| root.child(self.render_toolbar(cx)))
             .child(main_body)
+            .when(self.console_mode && !window.is_fullscreen(), |root| root.child(self.live_bar(cx)))
             .when(!self.console_mode, |root| root.child(
                 StatusBar::new()
                     .left(
@@ -2657,7 +2666,7 @@ fn main() -> Result<(), String> {
         let open_library = !StudioLaunch::args_request_session(&args);
 
         let mut initial = size(px(1440.), px(880.));
-        if open_library {
+        if !args.iter().any(|arg| arg == "--fullscreen") {
             // Wayland doesn't identify a primary output. The compositor can
             // place the window on any screen, so fit the smaller work area.
             let displays = match cx.primary_display() {

@@ -1,0 +1,125 @@
+schema_version: 2
+id: studio-live
+adapter: desktop
+timeout_ms: 120000
+covers:
+  - "crates/ps2-ui/src/live.rs"
+  - "crates/ps2-ui/src/main.rs"
+  - "crates/ps2-ui/src/emu_thread.rs"
+  - "crates/ps2-ui/src/audio.rs"
+  - "crates/ps2-core/src/widescreen.rs"
+display:
+  backend: wayland_only
+  width: 1600
+  height: 960
+launch:
+  frame_inset: 20
+  command: ["${repo}/target/release/ps2-studio", --bios, "${env:PS2_BIOS_PAL}", --iso, "${env:PS2_NFSMW_ISO}", --load-state, "${env:PS2_NFSMW_DRIVE_STATE}", --scale, "3", --smooth-3d-textures]
+  env:
+    PS2_STUDIO_NO_GAMEPAD: "1"
+    PS2_STUDIO_PERF_LOG: "1"
+steps:
+  - wait_for:
+      run: [grep, -F, "[ps2-display]", "${work}/app.log"]
+      timeout_ms: 16000
+  - screenshot running
+  - wait 6400
+  - screenshot driving
+  - expect_visual:
+      before: running
+      after: driving
+      region: [480, 260, 480, 360]
+      expect: changed
+  # Controls use client coordinates. Screenshots include the compositor border.
+  - click @1096,820
+  - wait_for:
+      run: [grep, -F, "[ps2-audio] volume=90 muted=false", "${work}/app.log"]
+      timeout_ms: 3000
+  - click @1160,820
+  - wait_for:
+      run: [grep, -F, "[ps2-audio] volume=90 muted=true", "${work}/app.log"]
+      timeout_ms: 3000
+  - click @1160,820
+  - click @1228,820
+  - wait_for:
+      run: [grep, -F, "[ps2-audio] volume=100 muted=false", "${work}/app.log"]
+      timeout_ms: 3000
+  - click @1328,820
+  - wait 600
+  - screenshot settings
+  - expect_visual:
+      before: driving
+      after: settings
+      region: [105, 821, 212, 36]
+      expect: changed
+  - click @76,780
+  - wait_for:
+      run: [grep, -F, "aspect=Some(Widescreen)", "${work}/app.log"]
+      timeout_ms: 4000
+  - wait 700
+  - screenshot widescreen
+  - expect_visual:
+      before: settings
+      after: widescreen
+      region: [190, 180, 100, 470]
+      expect: changed
+  - click @32,780
+  - wait_for:
+      run: [grep, -F, "aspect=Some(Standard)", "${work}/app.log"]
+      timeout_ms: 3000
+  - click @340,820
+  - wait_for:
+      run: [grep, -F, "filter=false", "${work}/app.log"]
+      timeout_ms: 3000
+  - click @250,820
+  - wait_for:
+      run: [grep, -F, "fsr=Spatial", "${work}/app.log"]
+      timeout_ms: 3000
+  - click @170,820
+  - wait_for:
+      run: [grep, -F, "scale=4 aspect=Some(Standard) fsr=Spatial filter=false", "${work}/app.log"]
+      timeout_ms: 3000
+  - press F2
+  - wait 500
+  - click @25,820
+  - wait_for:
+      run: [grep, -F, "[ps2-live] running=false", "${work}/app.log"]
+      timeout_ms: 3000
+  - wait 400
+  - screenshot paused
+  - wait 700
+  - screenshot still
+  - expect_visual:
+      before: paused
+      after: still
+      region: [480, 260, 480, 360]
+      expect: unchanged
+  - click @25,820
+  - wait_for:
+      run: [grep, -F, "[ps2-live] running=true", "${work}/app.log"]
+      timeout_ms: 3000
+  - press a
+  - wait_for:
+      run: [grep, -F, "[ps2-pad0] lx=0 ly=128", "${work}/app.log"]
+      timeout_ms: 3000
+  - wait 900
+  - screenshot resumed
+  - expect_visual:
+      before: still
+      after: resumed
+      region: [480, 260, 480, 360]
+      expect: changed
+  - press F11
+  - wait 1000
+  - screenshot fullscreen
+  - press F11
+  - wait 1000
+  - screenshot windowed
+  - expect_visual:
+      before: fullscreen
+      after: windowed
+      region: [110, 862, 402, 34]
+      expect: changed
+  - run:
+      run: [grep, -E, "audio_drop=[1-9]|MTVU error|panicked|VK_ERROR_|Validation Error", "${work}/app.log"]
+      expect_exit: 1

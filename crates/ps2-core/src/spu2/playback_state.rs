@@ -86,6 +86,10 @@ impl Spu2 {
                 if v.env_level > 0x7fff || v.phase >= 28 << 12 {
                     return Err(CoreError::InvalidSaveState("invalid SPU2 voice state"));
                 }
+                // Older snapshots retained the last envelope after ADPCM end.
+                if !v.active {
+                    v.env_level = 0;
+                }
                 v.prev_tail = r.i16()?;
                 v.block_flags = r.u8()?;
                 v.prev1 = i32::from(r.i16()?);

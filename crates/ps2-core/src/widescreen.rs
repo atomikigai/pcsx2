@@ -96,6 +96,24 @@ pub(crate) struct Widescreen {
 }
 
 impl Ps2Machine {
+    /// Restore only the words still owned by the active game profile.
+    pub fn disable_widescreen(&mut self) {
+        let Some(patch) = self.widescreen.take() else {
+            return;
+        };
+        let ram = self.mem.ram_mut();
+        if patch.loaded(ram) {
+            for (&(addr, value), original) in patch.profile.words.iter().zip(patch.originals) {
+                let word = &mut ram[addr..addr + 4];
+                if let Some(bytes) = original
+                    && word == value.to_le_bytes()
+                {
+                    word.copy_from_slice(&bytes);
+                }
+            }
+        }
+    }
+
     /// Call after mounting the disc. Returns its PCSX2 ELF checksum on a match.
     pub fn enable_widescreen(&mut self) -> Option<u32> {
         if let Some(patch) = &self.widescreen {

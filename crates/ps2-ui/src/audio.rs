@@ -55,6 +55,24 @@ impl Default for HostAudioOut {
 }
 
 impl HostAudioOut {
+    pub fn volume(&self) -> u8 {
+        self.volume
+    }
+
+    pub fn adjust_volume(&mut self, delta: i8) {
+        self.volume = self.volume.saturating_add_signed(delta).min(100);
+        self.muted = self.volume == 0 || self.tx.is_none();
+    }
+
+    pub fn toggle_mute(&mut self) {
+        if self.tx.is_some() {
+            self.muted = !self.muted;
+            if !self.muted && self.volume == 0 {
+                self.volume = 10;
+            }
+        }
+    }
+
     /// Starts the background 48 kHz stereo audio thread (falls back gracefully if headless).
     pub fn new(volume: u8) -> Self {
         let (backend_name, child) = spawn_audio_sink();

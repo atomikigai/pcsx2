@@ -142,6 +142,7 @@ enum TexBinding {
     Cache(usize),
     Rtt(usize),
     GreenAlpha { target: usize, palette: usize },
+    DepthIndex { palette: usize, clear: u8 },
     Feedback,
 }
 
@@ -150,6 +151,8 @@ enum RenderTarget {
     MainFb,
     MainDepth,
     DepthAlpha(u8),
+    DepthMask { target: usize, clear: u8 },
+    AlphaMask { target: usize, source: usize },
     Rtt(usize),
 }
 
@@ -217,12 +220,56 @@ fn depth_alpha_lookup(
     {
         return None;
     }
+    depth_copy_clear(prior, depth, dc.fb_base_bytes, dc.tex0.tbp0_bytes)
+}
+
+// A full-screen textured sprite may replace the Z indices with its own
+// alpha plane. Ignore the trailing empty-scissor copies of that sprite.
+fn alpha_mask_source(prior: &[DrawCallRecord], mask: &DrawCallRecord) -> Option<usize> {
+    let i = prior.iter().rposition(|d| d.scissor != (0, 0, 0, 0))?;
+    let d = &prior[i];
+    let [start, end, _] = d.vertices;
+    (d.fb_base_bytes == mask.tex0.tbp0_bytes
+        && d.fb_width == mask.tex0.tbw_px
+        && d.fb_mask == 0x00ff_ffff
+        && d.fb_psm == 0
+        && d.prim == PrimKind::Sprite
+        && d.textured
+        && !d.alpha_blend
+        && d.tex0.psm == 0x13
+        && d.tex0.tcc
+        && d.tex0.tfx == 0
+        && d.zbuf_1.zmsk
+        && d.test_1.ztst == 2
+        && end.z == 0xff_ffff
+        && !d.test_1.ate
+        && !d.test_1.date
+        && (start.x, start.y, start.u, start.v) == (0, 0, 0., 0.)
+        && end.x == d.fb_width as i32
+        && end.y > 0
+        && d.scissor.0 == 0
+        && d.scissor.1 == 0
+        && d.scissor.2 >= end.x - 1
+        && d.scissor.3 >= end.y - 1
+        && mask.fb_width * 2 == d.fb_width
+        && mask.vertices[1].y * 2 == end.y
+        && (end.u, end.v) == (1., 1.)
+        && end.rgba[3] == 255)
+        .then_some(i)
+}
+
+fn depth_copy_clear(
+    prior: &[DrawCallRecord],
+    depth: DepthUsage,
+    color_base: usize,
+    index_base: usize,
+) -> Option<u8> {
     let copy = prior.last()?;
     if copy.prim != PrimKind::Sprite
         || !copy.textured
         || copy.tex0.psm != 0
-        || copy.tex0.tbp0_bytes != dc.fb_base_bytes
-        || copy.fb_base_bytes != dc.tex0.tbp0_bytes
+        || copy.tex0.tbp0_bytes != color_base
+        || copy.fb_base_bytes != index_base
         || copy.fb_mask != 0x00ff_ffff
         || !copy.test_1.zte
         || copy.test_1.ztst != 2
@@ -255,7 +302,7 @@ fn depth_alpha_lookup(
                 && d.fb_psm == 2
                 && d.fb_mask == 0x3fff
         })
-        .any(|d| d.tex0.tbp0_bytes == copy.zbuf_1.zbp_bytes && d.fb_base_bytes == dc.fb_base_bytes)
+        .any(|d| d.tex0.tbp0_bytes == copy.zbuf_1.zbp_bytes && d.fb_base_bytes == color_base)
         .then_some(fill.vertices[1].rgba[3])
 }
 
@@ -752,6 +799,7 @@ pub struct VulkanGsRenderer {
     depth_image: vk::Image,
     depth_mem: vk::DeviceMemory,
     depth_view: vk::ImageView,
+    depth_set: vk::DescriptorSet,
 
     // Multi-texture LRU GPU cache of exact-size VkImages.
     tex_slots: Vec<TexSlot>,
@@ -1118,7 +1166,7 @@ impl VulkanGsRenderer {
             create_layout(vk::DescriptorType::SAMPLER)?,
         ];
         // One set per texture, RTT, feedback image, or upscaler source.
-        let image_count = MAX_TEX_SLOTS + SPARE_IMAGES + MAX_RTT_SLOTS + 2;
+        let image_count = MAX_TEX_SLOTS + SPARE_IMAGES + MAX_RTT_SLOTS + 3;
         let total_desc_sets = image_count + SAMPLER_VARIANTS;
         let pool_sizes = [
             vk::DescriptorPoolSize {
@@ -1207,6 +1255,8 @@ impl VulkanGsRenderer {
             ready: false,
         };
         let fsr_src_ds = target_sets[MAX_RTT_SLOTS + 1];
+        let depth_set = target_sets[MAX_RTT_SLOTS + 2];
+        bind_sampled_image(&device, depth_view, depth_set);
         bind_sampled_image(&device, image_view, fsr_src_ds);
 
         // 3. RenderPasses (CLEAR for initial pass, LOAD for resumed/persistent passes) + Framebuffer
@@ -1921,6 +1971,7 @@ impl VulkanGsRenderer {
             depth_image,
             depth_mem,
             depth_view,
+            depth_set,
             tex_slots,
             rtt_slots,
             feedback,
@@ -2548,6 +2599,7 @@ impl VulkanGsRenderer {
             )?;
             bind_sampled_image(&self.device, new_fb_copy_view, self.feedback.image_set);
             bind_sampled_image(&self.device, new_image_view, self.fsr_src_ds);
+            bind_sampled_image(&self.device, new_depth_view, self.depth_set);
 
             unsafe {
                 self.device.destroy_framebuffer(self.framebuffer, None);
@@ -2875,7 +2927,11 @@ impl VulkanGsRenderer {
             .dst_access_mask(dst_access)
             .image(image)
             .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
+                aspect_mask: if image == self.depth_image {
+                    vk::ImageAspectFlags::DEPTH
+                } else {
+                    vk::ImageAspectFlags::COLOR
+                },
                 base_mip_level: 0,
                 level_count: 1,
                 base_array_layer: 0,
@@ -3285,6 +3341,52 @@ impl VulkanGsRenderer {
                                 break 'classify FilterDest::Skip;
                             };
                             if dc.textured && !dc.texture_uploaded {
+                                // A downsampled PSMT8H mask can follow an intervening
+                                // strip that also reads the copied Z indices.
+                                if let RenderTarget::Rtt(target) = rt
+                                    && dc.tex0.psm == 0x1b
+                                    && dc.prim == PrimKind::Sprite
+                                    && dc.tex0.tcc
+                                    && dc.tex0.tfx == 1
+                                    && !dc.alpha_blend
+                                    && dc.fb_mask == 0
+                                    && gs.presentable_clut(dc.clut_id).is_some()
+                                {
+                                    if let Some(source) = alpha_mask_source(&raw_calls[..raw_i], dc)
+                                        && gs.presentable_clut(raw_calls[source].clut_id).is_some()
+                                        && matches!(
+                                            gs.presentable_tex_snapshot(
+                                                raw_calls[source].tex_snap_id
+                                            ),
+                                            Some((_, true, _))
+                                        )
+                                    {
+                                        break 'classify FilterDest::Main(
+                                            RenderTarget::AlphaMask { target, source },
+                                        );
+                                    }
+                                    let mut prior = &raw_calls[..raw_i];
+                                    while let Some((last, rest)) = prior.split_last()
+                                        && last.prim == PrimKind::TriStrip
+                                        && last.textured
+                                        && last.tex0.psm == 0x1b
+                                        && last.tex0.tbp0_bytes == dc.tex0.tbp0_bytes
+                                        && last.fb_base_bytes == main_fb
+                                        && last.zbuf_1.zmsk
+                                    {
+                                        prior = rest;
+                                    }
+                                    if let Some(clear) = depth_copy_clear(
+                                        prior,
+                                        main_depth,
+                                        main_fb,
+                                        dc.tex0.tbp0_bytes,
+                                    ) {
+                                        break 'classify FilterDest::Main(
+                                            RenderTarget::DepthMask { target, clear },
+                                        );
+                                    }
+                                }
                                 if rt == RenderTarget::MainFb
                                     && dc.tex0.psm == 0x1b
                                     && let Some(clear) =
@@ -3403,7 +3505,12 @@ impl VulkanGsRenderer {
         let mut last_state_tex: Option<(u32, u16, TexBinding)> = None;
 
         for (i, &raw_idx) in filtered_indices.iter().enumerate() {
-            let dc = &raw_calls[raw_idx as usize];
+            let consumer = &raw_calls[raw_idx as usize];
+            let (dc, remap) = if let RenderTarget::AlphaMask { source, .. } = draw_targets[i] {
+                (&raw_calls[source], gs.presentable_clut(consumer.clut_id))
+            } else {
+                (consumer, None)
+            };
             if !dc.textured
                 || matches!(draw_targets[i], RenderTarget::DepthAlpha(_))
                 || (draw_targets[i] == RenderTarget::MainDepth && !depth_alpha_test(dc))
@@ -3411,24 +3518,29 @@ impl VulkanGsRenderer {
                 continue;
             }
             if let Some((ps, psnap, pbind)) = last_state_tex
-                && ps == dc.state_seq
-                && psnap == dc.tex_snap_id
+                && ps == consumer.state_seq
+                && psnap == consumer.tex_snap_id
             {
                 call_slots[i] = pbind;
                 continue;
             }
-            if let Some(main_fb) = target_fb
+            if remap.is_none()
+                && let Some(main_fb) = target_fb
                 && !dc.texture_uploaded
             {
                 if dc.tex0.tbp0_bytes == main_fb && psm_class_matches(main_fb_psm, dc.tex0.psm) {
                     call_slots[i] = TexBinding::Feedback;
-                    last_state_tex = Some((dc.state_seq, dc.tex_snap_id, TexBinding::Feedback));
+                    last_state_tex = Some((
+                        consumer.state_seq,
+                        consumer.tex_snap_id,
+                        TexBinding::Feedback,
+                    ));
                     continue;
                 }
                 if let Some(r_idx) = find_rtt(dc.tex0.tbp0_bytes, dc.tex0.psm) {
                     let b = TexBinding::Rtt(r_idx);
                     call_slots[i] = b;
-                    last_state_tex = Some((dc.state_seq, dc.tex_snap_id, b));
+                    last_state_tex = Some((consumer.state_seq, consumer.tex_snap_id, b));
                     continue;
                 }
             }
@@ -3438,6 +3550,12 @@ impl VulkanGsRenderer {
                 None
             };
             let binding = |slot| match green_target {
+                _ if let RenderTarget::DepthMask { clear, .. } = draw_targets[i] => {
+                    TexBinding::DepthIndex {
+                        palette: slot,
+                        clear,
+                    }
+                }
                 Some(target) => TexBinding::GreenAlpha {
                     target,
                     palette: slot,
@@ -3445,8 +3563,16 @@ impl VulkanGsRenderer {
                 None => TexBinding::Cache(slot),
             };
             let tex_snap = gs.presentable_tex_snapshot(dc.tex_snap_id);
-            let snap_key_hash =
-                tex_snap.map_or(dc.clut_hash, |(h, _, _)| h ^ 0x9E37_79B9_7F4A_7C15);
+            // A CLUT-only binding must not alias a decoded VRAM snapshot.
+            let palette_only =
+                green_target.is_some() || matches!(draw_targets[i], RenderTarget::DepthMask { .. });
+            let snap_key_hash = if let (Some(_), Some((hash, _, _))) = (remap, tex_snap) {
+                hash ^ consumer.clut_hash.rotate_left(13) ^ 0x414c_5048_4100_0000
+            } else if palette_only {
+                dc.clut_hash ^ 0x5041_4c45_5454_4500
+            } else {
+                tex_snap.map_or(dc.clut_hash, |(h, _, _)| h ^ 0x9E37_79B9_7F4A_7C15)
+            };
             let key: FrameTexKey = (
                 dc.tex0.tbp0_bytes,
                 dc.tex0.cbp_bytes,
@@ -3465,7 +3591,7 @@ impl VulkanGsRenderer {
             {
                 let b = binding(prev_slot);
                 call_slots[i] = b;
-                last_state_tex = Some((dc.state_seq, dc.tex_snap_id, b));
+                last_state_tex = Some((consumer.state_seq, consumer.tex_snap_id, b));
                 continue;
             }
             if let Some(&(slot_idx, hash)) = self.frame_tex_map.get(&key)
@@ -3480,15 +3606,15 @@ impl VulkanGsRenderer {
                 last_tex_key = Some((key, slot_idx));
                 let b = binding(slot_idx);
                 call_slots[i] = b;
-                last_state_tex = Some((dc.state_seq, dc.tex_snap_id, b));
+                last_state_tex = Some((consumer.state_seq, consumer.tex_snap_id, b));
                 continue;
             }
 
             unique_tex_count += 1;
             let clut_snap = gs.presentable_clut(dc.clut_id);
-            let palette = green_target.and(clut_snap);
-            let hash = if palette.is_some() {
-                dc.clut_hash ^ 0x5041_4c45_5454_4500
+            let palette = clut_snap.filter(|_| palette_only);
+            let hash = if palette.is_some() || remap.is_some() {
+                snap_key_hash
             } else if let Some((snap_hash, _, _)) = tex_snap {
                 snap_hash
             } else {
@@ -3554,9 +3680,14 @@ impl VulkanGsRenderer {
             {
                 if is_raw {
                     let mut decode_buf = std::mem::take(&mut self.tex_decode_scratch);
+                    // Combine the two CLUTs before decoding the source. The sprite
+                    // modulates alpha by 255 in GS units of 1/128.
+                    let mapped = remap.zip(clut_snap).map(|(table, src)| {
+                        src.map(|rgba| table[(rgba[3] as usize * 255 / 128).min(255)])
+                    });
                     gs.decode_texture_rgba_from_raw_vram(
                         &dc.tex0,
-                        clut_snap,
+                        mapped.as_ref().or(clut_snap),
                         snap_bytes,
                         &mut decode_buf,
                     );
@@ -3602,7 +3733,7 @@ impl VulkanGsRenderer {
             last_tex_key = Some((key, slot_idx));
             let b = binding(slot_idx);
             call_slots[i] = b;
-            last_state_tex = Some((dc.state_seq, dc.tex_snap_id, b));
+            last_state_tex = Some((consumer.state_seq, consumer.tex_snap_id, b));
         }
 
         self.stats.frame_unique_textures = unique_tex_count;
@@ -3694,7 +3825,9 @@ impl VulkanGsRenderer {
                 RenderTarget::MainFb | RenderTarget::MainDepth | RenderTarget::DepthAlpha(_) => {
                     (gs_w, gs_h)
                 }
-                RenderTarget::Rtt(r_idx) => rtt_slots[r_idx]
+                RenderTarget::Rtt(r_idx)
+                | RenderTarget::DepthMask { target: r_idx, .. }
+                | RenderTarget::AlphaMask { target: r_idx, .. } => rtt_slots[r_idx]
                     .gpu
                     .as_ref()
                     .map_or((64, 64), |g| (g.width, g.height)),
@@ -3961,7 +4094,7 @@ impl VulkanGsRenderer {
             // `dc.tex0.width × height` (e.g. 512×508 MainFb sampled as 512×512), rescale UVs
             // so texel coordinates land on exact physical pixels at ANY internal scale!
             let (uv_sx, uv_sy) = match tex_binding {
-                TexBinding::Feedback => (
+                TexBinding::Feedback | TexBinding::DepthIndex { .. } => (
                     (dc.tex0.width.max(1) as f32) / (gs_w as f32),
                     (dc.tex0.height.max(1) as f32) / (gs_h as f32),
                 ),
@@ -3972,6 +4105,10 @@ impl VulkanGsRenderer {
                         (dc.tex0.height.max(1) as f32) / (rh.max(1) as f32),
                     )
                 }
+                TexBinding::Cache(_) if matches!(rt, RenderTarget::AlphaMask { .. }) => (
+                    dc.tex0.width as f32 / (2 * tw) as f32,
+                    dc.tex0.height as f32 / (2 * th) as f32,
+                ),
                 TexBinding::Cache(_) => (1.0f32, 1.0f32),
             };
 
@@ -4053,13 +4190,14 @@ impl VulkanGsRenderer {
             const RGB5: u32 = 1 << 11;
             const FILTER_TAPS: u32 = 1 << 12;
             let convert = match tex_binding {
+                TexBinding::DepthIndex { clear, .. } => (1 << 13) | ((clear as u32) << 16),
                 TexBinding::GreenAlpha { .. } => GREEN_ALPHA,
                 TexBinding::Rtt(_) if matches!(dc.tex0.psm, 2 | 10) => RGB5,
                 _ => 0,
             };
             let mut pc_flags = atst_op | (wms_flag << 4) | (wmt_flag << 6) | fog_flag | convert;
             let (pc_tex_w, pc_tex_h) = match tex_binding {
-                TexBinding::Feedback => (gs_w as f32, gs_h as f32),
+                TexBinding::Feedback | TexBinding::DepthIndex { .. } => (gs_w as f32, gs_h as f32),
                 TexBinding::Rtt(r_idx) | TexBinding::GreenAlpha { target: r_idx, .. } => {
                     let (rw, rh) = target_logical_dims(RenderTarget::Rtt(r_idx), &self.rtt_slots);
                     (rw.max(1) as f32, rh.max(1) as f32)
@@ -4354,7 +4492,9 @@ impl VulkanGsRenderer {
                 && let Some(cur) = chunks.last_mut()
             {
                 let sc = to_scissor_rect(dc.scissor, rt, tw, th);
-                let linear = textured && dc.tex1.mmag_linear;
+                let linear = textured
+                    && dc.tex1.mmag_linear
+                    && !matches!(tex_binding, TexBinding::DepthIndex { .. });
                 let repeat_u = textured && dc.clamp_1.wms == 0;
                 let repeat_v = textured && dc.clamp_1.wmt == 0;
                 let mut sampler_idx =
@@ -4742,6 +4882,23 @@ impl VulkanGsRenderer {
                 }
             }
 
+            let reads_depth = matches!(chunk.target, RenderTarget::DepthMask { .. });
+            if reads_depth && !main_fb_started {
+                continue;
+            }
+            let tests = vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+            if reads_depth {
+                self.cmd_image_barrier(
+                    self.depth_image,
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    tests,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    vk::AccessFlags::SHADER_READ,
+                );
+            }
             // 3. Prepare render target layout & select CLEAR vs LOAD render pass
             let (rp, fb, extent) = match chunk.target {
                 RenderTarget::MainFb | RenderTarget::MainDepth | RenderTarget::DepthAlpha(_) => {
@@ -4760,7 +4917,9 @@ impl VulkanGsRenderer {
                         },
                     )
                 }
-                RenderTarget::Rtt(r_idx) => {
+                RenderTarget::Rtt(r_idx)
+                | RenderTarget::DepthMask { target: r_idx, .. }
+                | RenderTarget::AlphaMask { target: r_idx, .. } => {
                     let gpu = self.rtt_slots[r_idx].gpu.as_ref().unwrap();
                     let rp = if rtt_inited[r_idx] {
                         if rtt_layouts[r_idx] != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL {
@@ -4885,9 +5044,11 @@ impl VulkanGsRenderer {
                                             self.rtt_slots[slot].image_set
                                         }
                                         TexBinding::Feedback => self.feedback.image_set,
+                                        TexBinding::DepthIndex { .. } => self.depth_set,
                                     };
                                     let palette = match tex {
-                                        TexBinding::GreenAlpha { palette, .. } => palette,
+                                        TexBinding::GreenAlpha { palette, .. }
+                                        | TexBinding::DepthIndex { palette, .. } => palette,
                                         _ => 0,
                                     };
                                     if bound_palette != Some(palette) {
@@ -4956,6 +5117,18 @@ impl VulkanGsRenderer {
                     }
                 }
                 self.device.cmd_end_render_pass(self.cmd_buf);
+            }
+            if reads_depth {
+                self.cmd_image_barrier(
+                    self.depth_image,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    tests,
+                    vk::AccessFlags::SHADER_READ,
+                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                );
             }
         }
 

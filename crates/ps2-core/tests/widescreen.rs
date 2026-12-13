@@ -36,6 +36,15 @@ fn most_wanted_projection_survives_reload_without_changing_standard_saves() {
     standard.load_state_file(state).unwrap();
     assert_eq!(projection(&standard), (0, 0x3f35_c28f));
     let original = standard.mem.ram().to_vec();
+    machine.disable_widescreen();
+    assert_eq!(projection(&machine), projection(&standard));
+    assert!(machine.mem.ram() == original);
+    assert_eq!(machine.enable_widescreen(), Some(0x270f_8c03));
+    assert_eq!(projection(&machine), wide);
+    // A subsequent game write takes precedence over restoring the old HUD flag.
+    machine.mem.ram_mut()[0x00aa_fdd4] = 2;
+    machine.disable_widescreen();
+    assert_eq!(projection(&machine), (2, 0x3f35_c28f));
     standard.load_state_bytes(&snapshot).unwrap();
     assert!(
         standard.mem.ram() == original,

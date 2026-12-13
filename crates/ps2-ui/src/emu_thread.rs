@@ -18,7 +18,7 @@ use gpui_kit::RenderImage;
 use image::{Frame, RgbaImage};
 use ps2_core::{CdvdDiscType, Ps2Machine, Spu2Diagnostics, VideoStandard, ee::cop0};
 use ps2_gs::{
-    ColorTargetFormat, DeinterlaceMode, DrawCallRecord, GpuPreference, GsState,
+    AspectRatio, ColorTargetFormat, DeinterlaceMode, DrawCallRecord, GpuPreference, GsState,
     HostResourceMonitor, HudTelemetry, UpscaleConfig, VulkanBackendInfo, VulkanGsRenderer,
     draw_hud_overlay, probe_vulkan,
 };
@@ -161,9 +161,14 @@ pub enum EmuCommand {
     CycleGpu,
     CyclePacing,
     CycleResolutionScale,
+    CycleInternalScale,
+    SetViewport(u32, u32),
+    SetAspect(AspectRatio),
+    CycleSharpness,
     ToggleFsr,
     ToggleTextureFilter,
     ToggleAudio,
+    AdjustVolume(i8),
     SetDeinterlace(DeinterlaceMode),
     SetButton { mask: u16, pressed: bool },
     SetLeftStick { x: u8, y: u8 },
@@ -292,6 +297,8 @@ pub struct PublishedState {
     pub pacing_mode: PacingMode,
     pub upscale_cfg: UpscaleConfig,
     pub audio_muted: bool,
+    pub volume: u8,
+    pub aspect_fallback: bool,
     pub audio_backend: &'static str,
     pub quick_save_present: bool,
     pub status_note: String,
@@ -763,6 +770,8 @@ struct EmuWorker {
     engine_mode: EngineMode,
     use_vulkan_submit: bool,
     upscale_cfg: UpscaleConfig,
+    viewport: Option<(u32, u32)>,
+    aspect_fallback: bool,
     status_note: String,
     report: Arc<AnalysisReport>,
     report_gen: u64,
@@ -844,11 +853,13 @@ impl EmuWorker {
                 Err(e) => status_note = format!("ISO mount error ({e})"),
             }
         }
-        if config.upscale_cfg.aspect_ratio == Some(ps2_gs::AspectRatio::Widescreen) {
+        let mut aspect_fallback = false;
+        if config.upscale_cfg.aspect_ratio == Some(AspectRatio::Widescreen) {
             if let Some(crc) = machine.enable_widescreen() {
                 eprintln!("[ps2-aspect] 16:9 {} {crc:08X}", machine.cdvd.disc_serial);
             } else {
-                config.upscale_cfg.aspect_ratio = Some(ps2_gs::AspectRatio::Standard);
+                config.upscale_cfg.aspect_ratio = Some(AspectRatio::Standard);
+                aspect_fallback = true;
                 eprintln!("[ps2-aspect] 4:3 (no widescreen profile)");
             }
         }
@@ -986,6 +997,8 @@ impl EmuWorker {
             engine_mode: initial_engine,
             use_vulkan_submit,
             upscale_cfg: config.upscale_cfg,
+            viewport: None,
+            aspect_fallback,
             status_note,
             report,
             report_gen: 1,
@@ -1520,14 +1533,66 @@ impl EmuWorker {
         }
     }
 
+    // Resolve supersampling before GPU readback and the second upload to GPUI.
+    // Keep the user's explicit output and FSR independent of the window size.
+    fn render_config(&self) -> UpscaleConfig {
+        let mut cfg = self.upscale_cfg;
+        if let Some((w, h)) = self.viewport
+            && cfg.output_resolution.is_none()
+            && !cfg.fsr.enabled()
+            && cfg.internal_scale > 1
+        {
+            let (rw, rh) = cfg.display_ratio();
+            let unit = (w / rw).min(h / rh);
+            let target = (rw * unit, rh * unit);
+            if (256..=512 * cfg.internal_scale).contains(&target.0) {
+                cfg.output_resolution = Some(target);
+            }
+        }
+        cfg
+    }
+
+    fn update_video(&mut self) {
+        let cfg = self.render_config();
+        if let Some(mtgs) = &self.mtgs_vk {
+            let _ = mtgs.job_tx.send(MtgsVkJob::SetUpscale(cfg));
+        }
+        self.display_frames
+            .lock()
+            .expect("display frame lock")
+            .clear();
+        // Do not replay the last GS packet: it may blend against its own output.
+        self.last_rendered_capture_gen = u64::MAX;
+        if self.perf_log_enabled {
+            if let Some((w, h)) = cfg.output_resolution {
+                eprintln!("[ps2-display-size] {w}x{h} scale={}x", cfg.internal_scale);
+            }
+            eprintln!(
+                "[ps2-video] scale={} aspect={:?} fsr={:?} filter={} sharpness={:.1}",
+                cfg.internal_scale,
+                cfg.aspect_ratio,
+                cfg.fsr,
+                cfg.smooth_3d_textures,
+                cfg.fsr_sharpness
+            );
+        }
+    }
+
     fn handle_command(&mut self, cmd: EmuCommand) {
+        if let EmuCommand::SetViewport(w, h) = cmd {
+            let old = self.render_config();
+            self.viewport = Some((w, h));
+            if self.render_config() == old {
+                return;
+            }
+        }
         let needs_sync = !matches!(
             cmd,
             EmuCommand::SetButton { .. }
                 | EmuCommand::SetLeftStick { .. }
                 | EmuCommand::SetRightStick { .. }
                 | EmuCommand::ToggleAudio
-                | EmuCommand::CyclePacing
+                | EmuCommand::AdjustVolume(_)
         );
         if needs_sync {
             self.ensure_mtvu_detached();
@@ -1535,6 +1600,9 @@ impl EmuWorker {
         match cmd {
             EmuCommand::SetRunning(run) => {
                 self.running = run;
+                if self.perf_log_enabled {
+                    eprintln!("[ps2-live] running={run}");
+                }
                 if !run {
                     self.display_frames
                         .lock()
@@ -1589,6 +1657,7 @@ impl EmuWorker {
                 while self.mtgs_vk.as_ref().is_some_and(|m| m.inflight > 0) {
                     self.reap_mtgs_done(true);
                 }
+                let upscale = self.render_config();
                 let sent = if let Some(mtgs) = &mut self.mtgs_vk {
                     let ok = mtgs
                         .job_tx
@@ -1596,7 +1665,7 @@ impl EmuWorker {
                             pref: next_pref,
                             fb_w: self.machine.gs.fb_width,
                             fb_h: self.machine.gs.fb_height,
-                            upscale: self.upscale_cfg,
+                            upscale,
                         })
                         .is_ok();
                     if ok {
@@ -1620,6 +1689,32 @@ impl EmuWorker {
                     .expect("display frame lock")
                     .clear();
                 self.status_note = format!("Frame Pacing: {}", self.pacing_mode.label());
+            }
+            EmuCommand::SetViewport(..) => self.update_video(),
+            EmuCommand::SetAspect(aspect) => {
+                self.aspect_fallback = false;
+                let ratio = if aspect == AspectRatio::Widescreen {
+                    if self.machine.enable_widescreen().is_some() {
+                        aspect
+                    } else {
+                        self.aspect_fallback = true;
+                        AspectRatio::Standard
+                    }
+                } else {
+                    self.machine.disable_widescreen();
+                    aspect
+                };
+                self.upscale_cfg.aspect_ratio = Some(ratio);
+                self.update_video();
+            }
+            EmuCommand::CycleInternalScale => {
+                self.upscale_cfg.internal_scale = self.upscale_cfg.internal_scale % 4 + 1;
+                self.update_video();
+            }
+            EmuCommand::CycleSharpness => {
+                let level = (self.upscale_cfg.fsr_sharpness * 10.).round() as u32;
+                self.upscale_cfg.fsr_sharpness = ((level + 1) % 11) as f32 / 10.;
+                self.update_video();
             }
             EmuCommand::CycleResolutionScale => {
                 // Cycle resolution independently from the user's FSR selection.
@@ -1654,37 +1749,36 @@ impl EmuWorker {
                     },
                 };
                 self.upscale_cfg = next;
-                if let Some(mtgs) = &self.mtgs_vk {
-                    let _ = mtgs.job_tx.send(MtgsVkJob::SetUpscale(next));
-                }
-                self.last_rendered_capture_gen = u64::MAX;
+                self.update_video();
                 self.status_note = if let Some((ow, oh)) = next.output_resolution {
                     format!("Resolution: {ow}x{oh} ({}x internal)", next.internal_scale)
                 } else {
                     format!("Internal Resolution Scale: {}x", next.internal_scale)
                 };
-                self.refresh_framebuffer_image();
             }
             EmuCommand::ToggleFsr => {
                 self.upscale_cfg.fsr = self.upscale_cfg.fsr.cycle(true);
-                if let Some(mtgs) = &self.mtgs_vk {
-                    let _ = mtgs.job_tx.send(MtgsVkJob::SetUpscale(self.upscale_cfg));
-                }
-                self.last_rendered_capture_gen = u64::MAX;
+                self.update_video();
                 self.status_note =
                     format!("Reescalado solicitado · {}", self.upscale_cfg.fsr.label());
-                self.refresh_framebuffer_image();
             }
             EmuCommand::ToggleTextureFilter => {
                 self.upscale_cfg.smooth_3d_textures = !self.upscale_cfg.smooth_3d_textures;
-                if let Some(mtgs) = &self.mtgs_vk {
-                    let _ = mtgs.job_tx.send(MtgsVkJob::SetUpscale(self.upscale_cfg));
-                }
-                self.last_rendered_capture_gen = u64::MAX;
-                self.refresh_framebuffer_image();
+                self.update_video();
             }
-            EmuCommand::ToggleAudio => {
-                self.audio_out.muted = !self.audio_out.muted;
+            EmuCommand::ToggleAudio | EmuCommand::AdjustVolume(_) => {
+                if let EmuCommand::AdjustVolume(delta) = cmd {
+                    self.audio_out.adjust_volume(delta);
+                } else {
+                    self.audio_out.toggle_mute();
+                }
+                if self.perf_log_enabled {
+                    eprintln!(
+                        "[ps2-audio] volume={} muted={}",
+                        self.audio_out.volume(),
+                        self.audio_out.muted
+                    );
+                }
             }
             EmuCommand::SetDeinterlace(mode) => {
                 self.machine.gs.deinterlace_mode = mode;
@@ -2294,6 +2388,8 @@ impl EmuWorker {
             pacing_mode: self.pacing_mode,
             upscale_cfg: self.upscale_cfg,
             audio_muted: self.audio_out.muted,
+            volume: self.audio_out.volume(),
+            aspect_fallback: self.aspect_fallback,
             audio_backend: self.audio_out.backend_name,
             quick_save_present: self.quick_save_slot.is_some(),
             status_note: self.status_note.clone(),

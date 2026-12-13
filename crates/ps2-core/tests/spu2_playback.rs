@@ -26,6 +26,73 @@ fn render(spu: &mut Spu2, ticks: u32) -> Vec<(i16, i16)> {
 }
 
 #[test]
+fn a_finished_one_shot_can_be_retriggered_after_envx_polling() {
+    let mut spu = Spu2::new();
+    spu.audio_stream_enabled = true;
+    spu.ram_mut()[..16].copy_from_slice(&encode_adpcm_block(&[8192; 28], 1));
+    for core in [0, 0x400] {
+        spu.write16(core + 4, 0x1000);
+        for _ in 0..2 {
+            assert_eq!(spu.read16(core + 0xa), 0);
+            spu.write16(core + 0x1a0, 1);
+            assert_eq!(spu.read16(core + 0x340) & 1, 0);
+            assert!(render(&mut spu, 27).iter().any(|&(l, _)| l != 0));
+            assert_ne!(spu.read16(core + 0xa), 0);
+            render(&mut spu, 1);
+            assert_eq!(spu.read16(core + 0x340) & 1, 1);
+            assert_eq!(spu.read16(core + 0xa), 0);
+        }
+    }
+}
+
+#[test]
+fn auto_dma_refills_without_gaps_or_queue_growth() {
+    let mut m = Ps2Machine::new();
+    m.spu2.audio_stream_enabled = true;
+    m.spu2.write16(0x1b0, 1);
+    // Two stereo blocks per transfer. A nonzero signal exposes even one
+    // sample of silence between a DMA completion and the next IOP callback.
+    m.mem.iop_ram_mut()[..2048].fill(0x12);
+    let mut pcm = vec![];
+    let mut played = 0;
+    for i in 0..32 {
+        for (reg, value) in [(0x10c0, 0), (0x10c4, 512), (0x10c8, 0x0100_0001)] {
+            m.iop.write32(
+                0x1f80_0000 + reg,
+                value,
+                &mut m.mem,
+                &mut m.hw.sif,
+                &mut m.spu2,
+                &mut m.sio2,
+                &mut m.cdvd,
+            );
+        }
+        for _ in 0..1024 {
+            m.iop.tick_timers(768);
+            m.spu2.step_cycles(768);
+            let chcr = m.iop.read32(
+                0x1f80_10c8,
+                &m.mem,
+                &m.hw.sif,
+                &m.spu2,
+                &mut m.sio2,
+                &mut m.cdvd,
+            );
+            if chcr & 0x0100_0000 == 0 {
+                break;
+            }
+        }
+        // Vary the time spent servicing the IRQ.
+        m.spu2.step_cycles(1000 + i * 317);
+        m.spu2.drain_audio_stream(&mut pcm);
+        played += pcm.len();
+        assert!(pcm.iter().all(|&(l, r)| l > 0 && l == r));
+        assert!(m.spu2.adma_fifo_len(0) <= 256);
+    }
+    assert!((31 * 512..=32 * 512).contains(&played));
+}
+
+#[test]
 fn mid_block_save_resumes_at_the_exact_stereo_sample() {
     let mut machine = Ps2Machine::new();
     machine.spu2 = playback();

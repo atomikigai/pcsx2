@@ -511,6 +511,8 @@ impl Spu2Voice {
                         *endx_hit = true;
                         self.cur_addr = self.loop_addr & ((SPU2_RAM_SIZE as u32) - 16);
                         if (self.block_flags & 0x02) == 0 {
+                            // Drivers poll ENVX before reusing a one-shot voice.
+                            self.env_level = 0;
                             self.active = false;
                             self.releasing = false;
                             self.adsr_phase = AdsrPhase::Off;
@@ -855,6 +857,18 @@ impl Spu2 {
     #[inline]
     pub fn adma_fifo_len(&self, core_idx: usize) -> usize {
         self.cores[core_idx & 1].adma_fifo.len()
+    }
+
+    /// Request the next transfer while the final half of a 256-frame input
+    /// block is playing. Account for samples still queued from the previous
+    /// DMA so callback latency doesn't accumulate or insert silence.
+    pub(crate) fn adma_refill_cycles(&self, core_idx: usize) -> u32 {
+        let queued = self.adma_fifo_len(core_idx) as u32;
+        queued
+            .saturating_sub(128)
+            .saturating_mul(IOP_CYCLES_PER_SAMPLE)
+            .saturating_sub(self.sample_cycle_accum)
+            .max(1024)
     }
 
     /// Captures a live snapshot of all 48 hardware voices, ADMA FIFO depth, and stereo peaks.
