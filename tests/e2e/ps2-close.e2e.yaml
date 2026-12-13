@@ -24,5 +24,5 @@ steps:
   - screenshot garage
   - wait 9500
   - run:
-      run: [grep, -F, "_summary.csv", "${work}/app.log"]
+      run: [grep, -rFl, "--include=*_summary.csv", "Average FPS", "${work}"]
       expect_exit: 0

@@ -123,14 +123,7 @@ impl Ps2Machine {
         if !PROFILES.iter().any(|p| p.serial == serial) {
             return None;
         }
-        let (_, bytes) = self
-            .loaded_iso
-            .as_ref()?
-            .extract_boot_elf_with(|_, lba, out| self.cdvd.read_mounted_sector(lba, out))
-            .ok()?;
-        // PCSX2 calls this a CRC, but computes an XOR of complete LE words.
-        let (words, _) = bytes.as_chunks::<4>();
-        let crc = words.iter().fold(0, |acc, &w| acc ^ u32::from_le_bytes(w));
+        let (bytes, crc) = self.boot_elf_with_crc()?;
         let profile = PROFILES
             .iter()
             .find(|p| p.serial == serial && p.crc == crc)?;

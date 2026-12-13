@@ -152,6 +152,7 @@ struct NativeBlockEntry {
     uses_native_next_pc: bool,
     ends_with_slow_cf: bool,
     chainable: bool,
+    verify_on_entry: bool,
 }
 
 /// 5-slot block-local host register cache (`R8`, `R9`, `R11`, `Rsi`, `Rdi`) eliminating redundant
@@ -334,6 +335,7 @@ pub struct NativeJit {
     pending_icache_verify: bool,
     pending_icache_pc: u32,
     max_block_insns: usize,
+    overlay_start: Option<u32>,
 }
 
 impl NativeJit {
@@ -362,6 +364,7 @@ impl NativeJit {
             pending_icache_verify: false,
             pending_icache_pc: 0,
             max_block_insns: 64,
+            overlay_start: None,
         })
     }
 
@@ -487,16 +490,19 @@ impl NativeJit {
     #[inline]
     fn lookup_or_compile(&mut self, machine: &Ps2Machine, start_pc: u32) -> NativeBlockEntry {
         let idx = Self::l1_lut_idx(start_pc);
-        if let Some(entry) = self.l1_lut[idx]
-            && entry.start_pc == start_pc
-        {
-            self.stats.cache_hits += 1;
-            return entry;
-        }
-        if let Some(&entry) = self.blocks.get(&start_pc) {
-            self.set_l1_slot(entry);
-            self.stats.cache_hits += 1;
-            return entry;
+        let hit = self.l1_lut[idx].filter(|entry| entry.start_pc == start_pc);
+        if let Some(entry) = hit.or_else(|| self.blocks.get(&start_pc).copied()) {
+            if !entry.verify_on_entry
+                || Self::hash_guest_words(machine, start_pc, entry.word_count) == entry.code_hash
+            {
+                if hit.is_none() {
+                    self.set_l1_slot(entry);
+                }
+                self.stats.cache_hits += 1;
+                return entry;
+            }
+            // No native links point at a checked block. Only this entry needs replacing.
+            debug_assert!(!entry.chainable);
         }
         let compiled = self.compile_native_block(machine, start_pc);
         self.blocks.insert(start_pc, compiled);
@@ -504,8 +510,17 @@ impl NativeJit {
         compiled
     }
 
+    #[inline]
+    fn sync_overlays(&mut self, machine: &Ps2Machine) {
+        if self.overlay_start != machine.ee_overlay_start {
+            self.clear();
+            self.overlay_start = machine.ee_overlay_start;
+        }
+    }
+
     /// Executes a single native block (budget = 1 block, ideal for stepping / differential tests).
     pub fn execute_block(&mut self, machine: &mut Ps2Machine) -> u32 {
+        self.sync_overlays(machine);
         machine.ee.check_interrupts(&machine.dmac, &machine.hw);
         machine.maybe_apply_eeload_fast_boot();
         let ran = self.execute_native_slice(machine, 1);
@@ -520,6 +535,7 @@ impl NativeJit {
     /// Batches peripheral timer/IOP/scheduler syncs across small blocks (up to 256 EE cycles)
     /// while flushing immediately on scheduler events, SIF DMA activity, IRQs, or I-cache flushes.
     pub fn execute_budget(&mut self, machine: &mut Ps2Machine, instruction_budget: u32) -> u32 {
+        self.sync_overlays(machine);
         const PERIPH_SYNC_QUANTUM: u64 = 8192;
         let mut total = 0u32;
         let mut pending_sync = 0u64;
@@ -530,7 +546,23 @@ impl NativeJit {
             if machine.needs_fast_boot_patch() {
                 machine.maybe_apply_eeload_fast_boot();
             }
-            let rem = instruction_budget.saturating_sub(total);
+            let mut rem = instruction_budget.saturating_sub(total);
+            if machine.ee_overlay_start.is_some() {
+                // Keep peripheral time independent of how many native blocks
+                // are linked already (cold state load vs. continuous play).
+                let until_event = machine
+                    .scheduler
+                    .next_event_cycle()
+                    .saturating_sub(machine.scheduler.cycle());
+                let quantum = PERIPH_SYNC_QUANTUM.min(until_event);
+                rem = rem.min(quantum.saturating_sub(pending_sync).max(1) as u32);
+                if machine.ee.cop0[13] & 0xc00 != 0
+                    || machine.iop.needs_sif1_pump(&machine.hw.sif)
+                    || machine.dmac.needs_sif0_pump(&machine.hw.sif)
+                {
+                    rem = 1;
+                }
+            }
             let ran = self.execute_native_slice(machine, rem);
             if ran == 0 {
                 break;
@@ -774,6 +806,11 @@ impl NativeJit {
         let mut needs_indirect_dispatch = false;
         let mut new_pending_links: Vec<(u32, usize)> = Vec::new();
         let can_direct_link = !ir.has_sys_fallback;
+        let is_overlay = |pc: u32| {
+            let addr = pc & 0x1fff_ffff;
+            self.overlay_start
+                .is_some_and(|base| (base..MAIN_RAM_SIZE as u32).contains(&addr))
+        };
 
         // Emits a 6-byte direct PC-relative `jg target_body` if budget remains (`R15d > 0`).
         // If `target_pc` is not compiled yet, emits a `jg +0` placeholder and queues it for
@@ -783,7 +820,7 @@ impl NativeJit {
                                 blocks: &PcHashMap<NativeBlockEntry>,
                                 stats: &mut NativeJitStats,
                                 pending: &mut Vec<(u32, usize)>| {
-            if !can_direct_link {
+            if !can_direct_link || is_overlay(target_pc) {
                 return;
             }
             if target_pc == start_pc {
@@ -1031,7 +1068,19 @@ impl NativeJit {
         }
 
         // Inline O(1) L1 indirect dispatch (`JR`/`JALR` only — static jumps/branches use direct rel32 links!):
-        let chainable = uses_native_next_pc && !ends_with_slow_cf && !ir.has_sys_fallback;
+        // Most Wanted streams different EE routines into the same RAM addresses on
+        // scene changes. Route every entry, including JR and self-links, through lookup.
+        let verify_on_entry = is_overlay(start_pc);
+        let reads_clock = self.overlay_start.is_some()
+            && ir
+                .ops
+                .iter()
+                .any(|op| matches!(op, IrOp::Mfc0 { rd: 9, .. }));
+        let chainable = uses_native_next_pc
+            && !ends_with_slow_cf
+            && !ir.has_sys_fallback
+            && !verify_on_entry
+            && !reads_clock;
         if chainable && needs_indirect_dispatch {
             em.cmp_ri32(Reg64::R15, 0);
             let budget_done = em.jcc_rel32(Jcc::Le);
@@ -1112,6 +1161,7 @@ impl NativeJit {
             uses_native_next_pc,
             ends_with_slow_cf,
             chainable,
+            verify_on_entry,
         }
     }
 }

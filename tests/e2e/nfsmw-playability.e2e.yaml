@@ -27,26 +27,32 @@ steps:
         - "${env:PS2_NFSMW_ISO}"
         - "${work}"
       expect_contains: 'SLUS_212.67'
+  # Quick Play randomizes the event type and car. Pick the stock Golf GTI
+  # in Custom Race (Sprint). Keep the original idle grid reference at
+  # race time 4.05 s, after the other three cars have cleared the start.
   - run:
       run:
-        - bash
-        - -euc
-        - |
-          set -o pipefail
-          # Let the trailer finish, enter Quick Play from the title and accelerate after the countdown.
-          buttons='15350000000:start:50000000,15680000000:cross:50000000,16430000000:cross:50000000'
-          buttons+=',17130000000:right:50000000,17330000000:cross:45000000,17930000000:cross:45000000'
-          buttons+=',18630000000:right:50000000,18830000000:cross:45000000,19430000000:cross:45000000'
-          buttons+=',20180000000:cross:45000000,20930000000:cross:45000000,22340000000:cross:2250000000'
-          VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/intel_icd.json "$1" boot-probe "$2" \
-            --iso "$3" --no-memcard --load-state "$4/trailer.ps2s" --cycles 24530000000 --press-seq "$buttons" \
-            --save-state "$4/race.ps2s" --dump-vulkan-ppm "$4/race.ppm" \
-            --gpu igpu --output-res 1920x1080 --fsr | tee "$4/race.log"
-        - race
         - "${repo}/target/release/ps2-cli"
+        - boot-probe
         - "${env:PS2_BIOS_PAL}"
+        - --iso
         - "${env:PS2_NFSMW_ISO}"
-        - "${work}"
+        - --no-memcard
+        - --load-state
+        - "${work}/trailer.ps2s"
+        - --cycles
+        - "31010500000"
+        - --press-seq
+        - "15350000000:start:50000000,15680000000:cross:50000000,16430000000:cross:50000000,17130000000:right:50000000,17330000000:cross:45000000,17930000000:cross:45000000,18631000000:right:45000000,18831000000:cross:45000000,19431000000:right:45000000,19731000000:cross:45000000,20320000000:right:45000000,20620000000:cross:45000000,21320000000:cross:45000000,22020000000:cross:45000000,22820000000:right:45000000,23120000000:right:45000000,23420000000:right:45000000,24010000000:cross:45000000,24460000000:cross:45000000"
+        - --save-state
+        - "${work}/race.ps2s"
+        - --dump-vulkan-ppm
+        - "${work}/race.ppm"
+        - --gpu
+        - igpu
+        - --output-res
+        - 1920x1080
+        - --fsr
       expect_contains: 'Saved PS2S state'
       timeout_ms: 140000
   - run:
@@ -134,8 +140,8 @@ steps:
           assert max(ImageStat.Stat(trailer).stddev) > 25, "trailer image missing"
           race = frame("race")
           car = race.crop((120, 92, 205, 150))
-          blue = sum(b > 50 and b - r > 20 and b - g > 4 for r, g, b in car.get_flattened_data())
-          assert blue > 150, f"Golf GTI missing from starting grid: {blue} pixels"
+          orange = sum(r > 50 and r - g > 30 and g - b > 5 for r, g, b in car.get_flattened_data())
+          assert orange > 150, f"Golf GTI missing from starting grid: {orange} pixels"
           assert speed_tens_pixels("race") < 50, "Golf is already moving at the starting grid"
           for gpu, device in (("igpu", "Intel"), ("dgpu", "NVIDIA")):
               video_log = (work / f"trailer-{gpu}.log").read_text()

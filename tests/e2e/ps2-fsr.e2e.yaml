@@ -43,7 +43,7 @@ steps:
       expect: changed
   - wait 8000
   - run:
-      run: [grep, -F, "_summary.csv", "${work}/app.log"]
+      run: [grep, -rFl, "--include=*_summary.csv", "Average FPS", "${work}"]
       expect_exit: 0
   - run:
       run: [grep, -E, "panicked|ffxDispatch|VUID-|SYNC-HAZARD|MTVU error", "${work}/app.log"]

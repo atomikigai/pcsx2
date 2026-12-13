@@ -60,11 +60,14 @@ pub struct Ps2Machine {
     pub dmac: Dmac,
     pub hw: EeHw,
     pub gs: GsState,
+    pub(crate) reflection: Option<Vec<u8>>,
     pub scheduler: Scheduler,
 
     pub loaded_elf: Option<ElfImage>,
     pub loaded_bios: Option<BiosInfo>,
     pub loaded_iso: Option<Iso9660Disc>,
+    /// Start of RAM used for executable overlays that can change without an I-cache flush.
+    pub ee_overlay_start: Option<u32>,
     /// Optional `cdrom0:\SLUS_...;1` ELF path for authentic BIOS `EELOAD` FastBoot.
     pub fast_boot_elf: Option<String>,
     fast_boot_patched: bool,
@@ -98,10 +101,12 @@ impl Ps2Machine {
             dmac: Dmac::new(),
             hw: EeHw::default(),
             gs: GsState::new(),
+            reflection: None,
             scheduler: Scheduler::new(),
             loaded_elf: None,
             loaded_bios: None,
             loaded_iso: None,
+            ee_overlay_start: None,
             fast_boot_elf: None,
             fast_boot_patched: false,
             breakpoints: BTreeSet::new(),
@@ -132,6 +137,10 @@ impl Ps2Machine {
     pub fn load_elf_bytes(&mut self, data: &[u8]) -> CoreResult<&ElfImage> {
         let elf = ElfImage::parse(data)?;
         self.widescreen = None;
+        self.gs.most_wanted = false;
+        self.reflection = None;
+        self.hw.ipu.limited_range_csc = false;
+        self.ee_overlay_start = None;
         self.mem.reset_volatile();
         self.dmac.reset();
         self.hw.reset();
@@ -208,6 +217,36 @@ impl Ps2Machine {
             self.cdvd.disc_serial = serial;
         }
         self.loaded_iso = Some(disc);
+        // These paths are verified only against the US Most Wanted executable.
+        let elf = if self.cdvd.disc_serial == "SLUS21267"
+            && let Some((bytes, 0x270F_8C03)) = self.boot_elf_with_crc()
+        {
+            ElfImage::parse(&bytes).ok()
+        } else {
+            None
+        };
+        let most_wanted = elf.is_some();
+        self.ee_overlay_start = elf.and_then(|elf| {
+            elf.segments
+                .iter()
+                .filter_map(|segment| segment.vaddr.checked_add(segment.mem_size as u32))
+                .max()
+        });
+        self.gs.most_wanted = most_wanted;
+        self.reflection = None;
+        self.hw.ipu.limited_range_csc = most_wanted;
+    }
+
+    pub(crate) fn boot_elf_with_crc(&self) -> Option<(Vec<u8>, u32)> {
+        let (_, bytes) = self
+            .loaded_iso
+            .as_ref()?
+            .extract_boot_elf_with(|_, lba, out| self.cdvd.read_mounted_sector(lba, out))
+            .ok()?;
+        // PCSX2 calls this a CRC, but computes an XOR of complete LE words.
+        let (words, _) = bytes.as_chunks::<4>();
+        let crc = words.iter().fold(0, |acc, &w| acc ^ u32::from_le_bytes(w));
+        Some((bytes, crc))
     }
 
     /// Enables authentic BIOS `EELOAD` FastBoot using the mounted ISO's `SYSTEM.CNF` `BOOT2` ELF.
@@ -275,13 +314,27 @@ impl Ps2Machine {
         self.attach_mtvu_mtgs_mode(vk, ps2_gs::MtgsRenderMode::Headless)
     }
 
+    /// Seed feedback before the first draw, including single-threaded warmup.
+    pub fn restore_render_history(
+        &mut self,
+        vk: &mut ps2_gs::VulkanGsRenderer,
+    ) -> Result<(), String> {
+        if self.gs.most_wanted
+            && let Some(pixels) = self.reflection.take()
+        {
+            vk.restore_reflection(pixels)?;
+        }
+        Ok(())
+    }
+
     /// Enables deterministic 3-stage `EE → MTVU (VIF1+VU1) → MTGS (GsState+Vulkan)` pipelining
     /// with explicit `mode` (`Headless` or `LiveDisplay` for PS2 Studio).
     pub fn attach_mtvu_mtgs_mode(
         &mut self,
-        vk: ps2_gs::VulkanGsRenderer,
+        mut vk: ps2_gs::VulkanGsRenderer,
         mode: ps2_gs::MtgsRenderMode,
     ) -> Result<(), String> {
+        self.restore_render_history(&mut vk)?;
         let mut shadow_vif1 = self.vif1.clone();
         shadow_vif1.prepare_for_mtvu_shadow();
         let worker_vif1 = std::mem::replace(&mut self.vif1, shadow_vif1);
@@ -309,10 +362,18 @@ impl Ps2Machine {
             .into_any()
             .downcast::<crate::mtvu::MtvuProducer>()
             .map_err(|_| "attached sink is not MtvuProducer".to_string())?;
-        let (worker_vif1, worker_vu1, worker_gs, vk, remaining) = producer.shutdown()?;
+        let (mut worker_vif1, worker_vu1, worker_gs, mut vk, remaining) = producer.shutdown()?;
+        if self.gs.most_wanted {
+            // Only the EE shadow sees take_irq(). Replaying an already consumed VIF1
+            // interrupt on a pause or state capture changes the timing of the race.
+            worker_vif1.irq_pending = self.vif1.irq_pending;
+        }
         self.vif1 = worker_vif1;
         self.vu1 = worker_vu1;
         self.gs = *worker_gs;
+        if self.gs.most_wanted {
+            self.reflection = vk.capture_reflection()?;
+        }
         Ok((vk, remaining))
     }
 
@@ -347,8 +408,11 @@ impl Ps2Machine {
     /// Resets hardware subsystems and PC to either the loaded ELF entry or BIOS reset vector.
     pub fn reset(&mut self) {
         self.dmac.reset();
+        let limited_range_csc = self.hw.ipu.limited_range_csc;
         self.hw.reset();
+        self.hw.ipu.limited_range_csc = limited_range_csc;
         self.gs.reset();
+        self.reflection = None;
         self.scheduler.reset();
         self.iop.reset();
         self.vu0.reset();

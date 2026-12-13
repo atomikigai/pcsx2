@@ -150,6 +150,12 @@ pub struct InspectRequest {
     pub selected_insn: u32,
 }
 
+pub enum PadInput {
+    Button { mask: u16, pressed: bool },
+    LeftStick { x: u8, y: u8 },
+    RightStick { x: u8, y: u8 },
+}
+
 pub enum EmuCommand {
     SetRunning(bool),
     StepInsns(usize),
@@ -170,9 +176,7 @@ pub enum EmuCommand {
     ToggleAudio,
     AdjustVolume(i8),
     SetDeinterlace(DeinterlaceMode),
-    SetButton { mask: u16, pressed: bool },
-    SetLeftStick { x: u8, y: u8 },
-    SetRightStick { x: u8, y: u8 },
+    Pad(usize, PadInput),
     QuickSave,
     QuickLoad,
     ApplyPatch { addr: u32, word: u32 },
@@ -289,6 +293,7 @@ pub struct StudioInspectData {
 #[derive(Clone)]
 pub struct PublishedState {
     pub frame_image: Option<Arc<RenderImage>>,
+    pub pad: crate::settings::PadSettings,
     pub running: bool,
     pub engine_mode: EngineMode,
     pub use_vulkan_submit: bool,
@@ -889,12 +894,14 @@ impl EmuWorker {
             memcard_path = None;
             status_note = format!("{status_note} · {e}");
         }
+        let mut restored = false;
         if let Some(state_path) = config.load_state {
             match std::fs::read(&state_path)
                 .map_err(|e| e.to_string())
                 .and_then(|bytes| machine.load_state_bytes(&bytes).map_err(|e| e.to_string()))
             {
                 Ok(()) => {
+                    restored = true;
                     let name = Path::new(&state_path)
                         .file_name()
                         .and_then(|s| s.to_str())
@@ -905,6 +912,9 @@ impl EmuWorker {
             }
         }
 
+        if config.pad.second {
+            machine.sio2.pad1.get_or_insert_default();
+        }
         if machine.loaded_elf.is_none() && machine.loaded_bios.is_none() {
             let _ = machine.load_builtin_demo();
         }
@@ -1045,7 +1055,11 @@ impl EmuWorker {
             host_mon: HostResourceMonitor::new(),
             last_frame_tris: 0,
         };
-        worker.refresh_framebuffer_image();
+        if restored {
+            worker.restore_framebuffer();
+        } else {
+            worker.refresh_framebuffer_image();
+        }
         worker
     }
 
@@ -1588,11 +1602,7 @@ impl EmuWorker {
         }
         let needs_sync = !matches!(
             cmd,
-            EmuCommand::SetButton { .. }
-                | EmuCommand::SetLeftStick { .. }
-                | EmuCommand::SetRightStick { .. }
-                | EmuCommand::ToggleAudio
-                | EmuCommand::AdjustVolume(_)
+            EmuCommand::Pad(..) | EmuCommand::ToggleAudio | EmuCommand::AdjustVolume(_)
         );
         if needs_sync {
             self.ensure_mtvu_detached();
@@ -1679,7 +1689,7 @@ impl EmuWorker {
                     self.reap_mtgs_done(true);
                     self.machine.gs.clear_gpu_tex_hashes();
                     self.last_rendered_capture_gen = u64::MAX;
-                    self.refresh_framebuffer_image();
+                    self.restore_framebuffer();
                 }
             }
             EmuCommand::CyclePacing => {
@@ -1784,40 +1794,49 @@ impl EmuWorker {
                 self.machine.gs.deinterlace_mode = mode;
                 self.status_note = format!("GS Deinterlace: {}", mode.label());
             }
-            EmuCommand::SetButton { mask, pressed } => {
+            EmuCommand::Pad(port, input) => {
                 use ps2_core::pad_button::*;
-                let mask = match mask {
-                    CROSS if self.pad.swap_cross => CIRCLE,
-                    CIRCLE if self.pad.swap_cross => CROSS,
-                    SQUARE if self.pad.swap_square => TRIANGLE,
-                    TRIANGLE if self.pad.swap_square => SQUARE,
-                    other => other,
+                let pad = match port {
+                    0 => &mut self.machine.sio2.pad0,
+                    1 => match self.machine.sio2.pad1.as_mut() {
+                        Some(pad) => pad,
+                        None => return,
+                    },
+                    _ => return,
                 };
-                self.machine.sio2.pad0.set_button(mask, pressed);
-                if self.perf_log_enabled {
-                    eprintln!("[ps2-pad0] mask={mask:#06x} pressed={pressed}");
+                let vertical = |y| {
+                    if self.pad.invert_y && y != 128 {
+                        255 - y
+                    } else {
+                        y
+                    }
+                };
+                match input {
+                    PadInput::Button { mask, pressed } => {
+                        let mask = match mask {
+                            CROSS if self.pad.swap_cross => CIRCLE,
+                            CIRCLE if self.pad.swap_cross => CROSS,
+                            SQUARE if self.pad.swap_square => TRIANGLE,
+                            TRIANGLE if self.pad.swap_square => SQUARE,
+                            other => other,
+                        };
+                        pad.set_button(mask, pressed);
+                        if self.perf_log_enabled {
+                            eprintln!("[ps2-pad{port}] mask={mask:#06x} pressed={pressed}");
+                        }
+                    }
+                    PadInput::LeftStick { x, y } => {
+                        pad.lx = x;
+                        pad.ly = vertical(y);
+                        if self.perf_log_enabled {
+                            eprintln!("[ps2-pad{port}] lx={x} ly={}", pad.ly);
+                        }
+                    }
+                    PadInput::RightStick { x, y } => {
+                        pad.rx = x;
+                        pad.ry = vertical(y);
+                    }
                 }
-            }
-            EmuCommand::SetLeftStick { x, y } => {
-                let y = if self.pad.invert_y && y != 128 {
-                    255 - y
-                } else {
-                    y
-                };
-                self.machine.sio2.pad0.lx = x;
-                self.machine.sio2.pad0.ly = y;
-                if self.perf_log_enabled {
-                    eprintln!("[ps2-pad0] lx={x} ly={y}");
-                }
-            }
-            EmuCommand::SetRightStick { x, y } => {
-                let y = if self.pad.invert_y && y != 128 {
-                    255 - y
-                } else {
-                    y
-                };
-                self.machine.sio2.pad0.rx = x;
-                self.machine.sio2.pad0.ry = y;
             }
             EmuCommand::QuickSave => {
                 let blob = self.machine.save_state_bytes();
@@ -1855,7 +1874,7 @@ impl EmuWorker {
                     Ok(()) => {
                         self.invalidate_jit_caches();
                         self.prev_gpr = self.machine.ee.gpr;
-                        self.refresh_framebuffer_image();
+                        self.restore_framebuffer();
                         self.refresh_report();
                         self.status_note = format!(
                             "Quick Load [Slot 0] restored · Frame {} · PC 0x{:08X}",
@@ -2174,6 +2193,20 @@ impl EmuWorker {
         self.frame_image = Some(image);
     }
 
+    fn restore_framebuffer(&mut self) {
+        if self.use_vulkan_submit
+            && self.inspect_req.console_mode
+            && self.machine.gs.prepare_live_restore()
+        {
+            self.display_frames
+                .lock()
+                .expect("display frame lock")
+                .clear();
+            return;
+        }
+        self.refresh_framebuffer_image();
+    }
+
     fn refresh_framebuffer_image(&mut self) {
         self.submit_frame_mtgs(true);
         let mut frames = self.display_frames.lock().expect("display frame lock");
@@ -2380,6 +2413,10 @@ impl EmuWorker {
 
         PublishedState {
             frame_image: self.frame_image.clone(),
+            pad: crate::settings::PadSettings {
+                second: self.machine.sio2.pad1.is_some(),
+                ..self.pad
+            },
             running: self.running,
             engine_mode: self.engine_mode,
             use_vulkan_submit: self.use_vulkan_submit,

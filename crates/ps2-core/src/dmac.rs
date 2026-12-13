@@ -100,8 +100,8 @@ pub struct Dmac {
     pub prof_enabled: bool,
     pub prof_vif1_ns: u64,
     pub prof_gif_ns: u64,
-    sif0_end: bool,
-    to_ipu_end: bool,
+    pub(crate) sif0_end: bool,
+    pub(crate) to_ipu_end: bool,
     // Streaming state for VIF1 <-> GIF Path 3 interleaved texture streaming (`MSKPATH3`).
     vif1_end: bool,
     vif1_mode: u8,

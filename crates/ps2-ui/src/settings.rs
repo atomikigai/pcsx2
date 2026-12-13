@@ -53,6 +53,7 @@ impl GpuChoice {
 #[derive(Debug, Clone, Copy)]
 pub struct PadSettings {
     pub deadzone: u8,
+    pub second: bool,
     pub swap_cross: bool,
     pub swap_square: bool,
     pub invert_y: bool,
@@ -62,6 +63,7 @@ impl Default for PadSettings {
     fn default() -> Self {
         Self {
             deadzone: 15,
+            second: false,
             swap_cross: false,
             swap_square: false,
             invert_y: false,
@@ -259,6 +261,7 @@ impl Settings {
                 "audio" => s.audio = parse_bool(v).unwrap_or(s.audio),
                 "volume" => s.volume = v.parse::<u8>().unwrap_or(s.volume).min(100),
                 "deadzone" => s.pad.deadzone = v.parse::<u8>().unwrap_or(s.pad.deadzone).min(40),
+                "pad2" => s.pad.second = parse_bool(v).unwrap_or(false),
                 "swap_cross" => s.pad.swap_cross = parse_bool(v).unwrap_or(false),
                 "swap_square" => s.pad.swap_square = parse_bool(v).unwrap_or(false),
                 "invert_y" => s.pad.invert_y = parse_bool(v).unwrap_or(false),
@@ -367,6 +370,7 @@ impl GameSettings {
         out += &format!("audio={}\n", self.audio);
         out += &format!("volume={}\n", self.volume);
         out += &format!("deadzone={}\n", self.pad.deadzone);
+        out += &format!("pad2={}\n", self.pad.second);
         out += &format!("swap_cross={}\n", self.pad.swap_cross);
         out += &format!("swap_square={}\n", self.pad.swap_square);
         out += &format!("invert_y={}\n", self.pad.invert_y);

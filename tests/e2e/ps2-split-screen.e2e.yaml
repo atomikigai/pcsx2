@@ -1,0 +1,86 @@
+schema_version: 2
+id: ps2-split-screen
+adapter: cli
+timeout_ms: 210000
+covers:
+  - "crates/ps2-cli/src/main.rs"
+  - "crates/ps2-core/src/sio2.rs"
+  - "crates/ps2-core/src/savestate.rs"
+  - "crates/ps2-gs/src/vulkan_renderer.rs"
+steps:
+  # Format a private card, save alias A, then select Quick Race / Split Screen /
+  # Sprint / Diamond & Union. P1 chooses the Lexus, P2 joins and chooses the Fiat.
+  - run:
+      run:
+        - "${repo}/target/release/ps2-cli"
+        - boot-probe
+        - "${env:PS2_BIOS_PAL}"
+        - --iso
+        - "${env:PS2_NFSMW_ISO}"
+        - --fast-boot
+        - --memcard
+        - "${work}/Mcd001.ps2"
+        - --cycles
+        - "42770000000"
+        - --press-seq
+        - >-
+          12000000000:start:50000000,13000000000:start:50000000,14500000000:start:50000000,15500000000:start:50000000,
+          16600000000:cross:50000000,17400000000:left:50000000,17550000000:cross:50000000,18600000000:cross:50000000,
+          19800000000:cross:50000000,21000000000:cross:50000000,21200000000:start:50000000,23000000000:left:50000000,
+          23150000000:cross:50000000,25500000000:left:50000000,25650000000:cross:50000000,27100000000:left:50000000,
+          27250000000:cross:50000000,33040000000:cross:45000000,33850000000:right:45000000,34055000000:right:45000000,
+          34350000000:cross:45000000,34800000000:right:45000000,35010000000:right:45000000,35360000000:cross:45000000,
+          35790000000:right:45000000,36030000000:cross:45000000,36640000000:cross:45000000,37410000000:cross:45000000,
+          38295000000:start:45000000,39250000000:cross:45000000,39575000000:cross:45000000
+        - --p2-press-seq
+        - >-
+          38560000000:start:45000000,40350000000:start:45000000,41030000000:right:45000000,41520000000:cross:45000000,41845000000:cross:45000000
+        - --save-state
+        - "${work}/start.ps2s"
+        - --dump-vulkan-ppm
+        - "${work}/loading.ppm"
+      expect_contains: "SLUS_212.67"
+      timeout_ms: 90000
+  # Replay the same start without throttle, then independently on each port.
+  # The saved state itself must restore both configured DualShock 2 devices.
+  - run:
+      run: ["${repo}/target/release/ps2-cli", boot-probe, "${env:PS2_BIOS_PAL}", --iso, "${env:PS2_NFSMW_ISO}", --load-state, "${work}/start.ps2s", --cycles, "0", --bench-frames, "624", --output-res, 512x444, --frame-hashes, "${work}/parked.xxh3", --dump-vulkan-ppm, "${work}/parked.ppm"]
+      expect_contains: "Pad 2: polls="
+      timeout_ms: 24000
+  - run:
+      run: ["${repo}/target/release/ps2-cli", boot-probe, "${env:PS2_BIOS_PAL}", --iso, "${env:PS2_NFSMW_ISO}", --load-state, "${work}/start.ps2s", --cycles, "0", --bench-frames, "624", --press-seq, "1500000000:cross:6200000000", --output-res, 512x444, --frame-hashes, "${work}/first.xxh3", --dump-vulkan-ppm, "${work}/first.ppm"]
+      expect_contains: "Pad 2: polls="
+      timeout_ms: 24000
+  - run:
+      run: ["${repo}/target/release/ps2-cli", boot-probe, "${env:PS2_BIOS_PAL}", --iso, "${env:PS2_NFSMW_ISO}", --load-state, "${work}/start.ps2s", --cycles, "0", --bench-frames, "624", --p2-press-seq, "1500000000:cross:6200000000", --output-res, 512x444, --frame-hashes, "${work}/second.xxh3", --dump-vulkan-ppm, "${work}/second.ppm"]
+      expect_contains: "Pad 2: polls="
+      timeout_ms: 24000
+  # Look at each road and car separately. Allow the other vehicle to cross
+  # a stationary camera. Omit the shared map and position counters.
+  - run:
+      run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/parked.ppm'[a];movie='${work}/first.ppm'[b];[a][b]blend=all_mode=difference,crop=274:100:144:74,signalstats,metadata=mode=select:key=lavfi.signalstats.YAVG:value=25:function=greater", -show_entries, frame_tags=lavfi.signalstats.YAVG, -of, compact]
+      expect_contains: "lavfi.signalstats.YAVG="
+  - run:
+      run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/parked.ppm'[a];movie='${work}/first.ppm'[b];[a][b]blend=all_mode=difference,crop=274:100:144:298,signalstats,metadata=mode=select:key=lavfi.signalstats.YAVG:value=8:function=less", -show_entries, frame_tags=lavfi.signalstats.YAVG, -of, compact]
+      expect_contains: "lavfi.signalstats.YAVG="
+  - run:
+      run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/parked.ppm'[a];movie='${work}/second.ppm'[b];[a][b]blend=all_mode=difference,crop=274:100:144:74,signalstats,metadata=mode=select:key=lavfi.signalstats.YAVG:value=8:function=less", -show_entries, frame_tags=lavfi.signalstats.YAVG, -of, compact]
+      expect_contains: "lavfi.signalstats.YAVG="
+  - run:
+      run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/parked.ppm'[a];movie='${work}/second.ppm'[b];[a][b]blend=all_mode=difference,crop=274:100:144:298,signalstats,metadata=mode=select:key=lavfi.signalstats.YAVG:value=25:function=greater", -show_entries, frame_tags=lavfi.signalstats.YAVG, -of, compact]
+      expect_contains: "lavfi.signalstats.YAVG="
+  # Both drivers accelerate. Check the digits against the dark background
+  # on each HUD and verify the two cameras show distinct cars.
+  - run:
+      run: ["${repo}/target/release/ps2-cli", boot-probe, "${env:PS2_BIOS_PAL}", --iso, "${env:PS2_NFSMW_ISO}", --load-state, "${work}/start.ps2s", --cycles, "0", --bench-frames, "624", --press-seq, "1500000000:cross:6200000000", --p2-press-seq, "1500000000:cross:6200000000", --scale, "3", --widescreen, --smooth-3d-textures, --output-res, 1920x1080, --dump-vulkan-ppm, "${work}/both.ppm"]
+      expect_contains: "16:9 SLUS21267 270F8C03"
+      timeout_ms: 40000
+  - run:
+      run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/both.ppm',crop=98:48:1746:468,signalstats,metadata=mode=select:key=lavfi.signalstats.YLOW:value=105:function=less,metadata=mode=select:key=lavfi.signalstats.YHIGH:value=165:function=greater", -show_entries, frame_tags=lavfi.signalstats.YHIGH, -of, compact]
+      expect_contains: "lavfi.signalstats.YHIGH="
+  - run:
+      run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/both.ppm',crop=98:48:1746:998,signalstats,metadata=mode=select:key=lavfi.signalstats.YLOW:value=105:function=less,metadata=mode=select:key=lavfi.signalstats.YHIGH:value=165:function=greater", -show_entries, frame_tags=lavfi.signalstats.YHIGH, -of, compact]
+      expect_contains: "lavfi.signalstats.YHIGH="
+  - run:
+      run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/both.ppm',split[p1][p2];[p1]crop=500:160:730:330[a];[p2]crop=500:160:730:870[b];[a][b]blend=all_mode=difference,signalstats,metadata=mode=select:key=lavfi.signalstats.YAVG:value=25:function=greater", -show_entries, frame_tags=lavfi.signalstats.YAVG, -of, compact]
+      expect_contains: "lavfi.signalstats.YAVG="

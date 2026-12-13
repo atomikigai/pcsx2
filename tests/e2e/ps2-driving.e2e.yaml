@@ -1,11 +1,16 @@
 schema_version: 2
 id: ps2-driving
 adapter: cli
-timeout_ms: 120000
+timeout_ms: 190000
 covers:
   - "crates/ps2-jit/src/native.rs"
+  - "crates/ps2-jit/src/iop_jit.rs"
+  - "crates/ps2-core/src/machine.rs"
   - "crates/ps2-jit/src/x86_emitter.rs"
   - "crates/ps2-core/src/mtvu.rs"
+  - "crates/ps2-core/src/vif.rs"
+  - "crates/ps2-core/src/vif/snapshot.rs"
+  - "crates/ps2-gs/src/vulkan_renderer/history.rs"
   - "crates/ps2-gs/src/mtgs.rs"
   - "crates/ps2-core/src/spu2.rs"
   - "crates/ps2-cli/src/main.rs"
@@ -71,3 +76,20 @@ steps:
       # A save made before the benchmark repeats the first second of the race.
       run: [cmp, -i, "44", -n, "192000", "${work}/race.wav", "${work}/resumed.wav"]
       expect_exit: 1
+  # Reload in a fresh Vulkan process. Its eight warmup fields plus 60
+  # measured fields should end at the same view as a continuous 428.
+  - run:
+      run: ["${repo}/target/release/ps2-cli", boot-probe, "${env:PS2_BIOS_PAL}", --iso, "${env:PS2_NFSMW_ISO}", --load-state, "${env:PS2_NFSMW_RACE_STATE}", --cycles, "0", --bench-frames, "360", --scale, "3", --widescreen, --smooth-3d-textures, --output-res, 1920x1080, --press-seq, "100000000:cross:1600000000", --frame-hashes, "${work}/wide.xxh3", --save-state, "${work}/wide.ps2s"]
+      expect_contains: "16:9 SLUS21267 270F8C03"
+      timeout_ms: 30000
+  - run:
+      run: ["${repo}/target/release/ps2-cli", boot-probe, "${env:PS2_BIOS_PAL}", --iso, "${env:PS2_NFSMW_ISO}", --load-state, "${work}/wide.ps2s", --cycles, "0", --bench-frames, "60", --scale, "3", --widescreen, --smooth-3d-textures, --output-res, 1920x1080, --frame-hashes, "${work}/loaded.xxh3", --dump-vulkan-ppm, "${work}/loaded.ppm"]
+      expect_contains: "Verified 60 RGBA readbacks"
+  - run:
+      run: ["${repo}/target/release/ps2-cli", boot-probe, "${env:PS2_BIOS_PAL}", --iso, "${env:PS2_NFSMW_ISO}", --load-state, "${env:PS2_NFSMW_RACE_STATE}", --cycles, "0", --bench-frames, "428", --scale, "3", --widescreen, --smooth-3d-textures, --output-res, 1920x1080, --press-seq, "100000000:cross:1600000000", --frame-hashes, "${work}/continuous.xxh3", --dump-vulkan-ppm, "${work}/continuous.ppm"]
+      expect_contains: "Verified 428 RGBA readbacks"
+      timeout_ms: 35000
+  - run:
+      run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/loaded.ppm'[a];movie='${work}/continuous.ppm'[b];[a][b]ssim,metadata=mode=select:key=lavfi.ssim.All:value=0.999:function=greater,blackframe=amount=95:threshold=32", -show_entries, "frame_tags:stream=width,height", -of, compact]
+      expect_contains: "lavfi.ssim.All="
+      expect_not_contains: "lavfi.blackframe.pblack"

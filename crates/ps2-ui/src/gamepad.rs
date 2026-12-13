@@ -1,9 +1,8 @@
-//! Linux evdev gamepad input for pad 0.
+//! Linux evdev gamepad input for two independent ports.
 //!
-//! A background thread finds the first `/dev/input/event*` node that looks like a
-//! gamepad (BTN_SOUTH + ABS_X), reads raw `input_event`s and forwards changes to
-//! the emulator as `EmuCommand`s. It rescans once per second, so hot-plugging
-//! works. Mapping is positional (Xbox A/B/X/Y -> Cross/Circle/Square/Triangle).
+//! A background thread assigns matching nodes (BTN_SOUTH + ABS_X) to free
+//! slots. Each reader keeps its slot until unplugged, even if the other
+//! controller disconnects. Mapping is positional (Xbox A/B/X/Y -> Cross/Circle/Square/Triangle).
 //! Tested with the xpad driver (Xbox Series controller over USB); other drivers
 //! needs proper testing.
 
@@ -18,7 +17,8 @@ use std::time::Duration;
 
 use ps2_core::pad_button;
 
-use crate::emu_thread::EmuCommand;
+use crate::emu_thread::{EmuCommand, PadInput};
+use crate::settings::PadSettings;
 
 const EV_SYN: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
@@ -102,7 +102,7 @@ fn device_name(file: &File) -> String {
     String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
-fn open_gamepad() -> Option<(File, String)> {
+fn open_gamepad(occupied: Option<&std::path::Path>) -> Option<(std::path::PathBuf, File)> {
     let mut nodes: Vec<_> = std::fs::read_dir("/dev/input")
         .ok()?
         .filter_map(|e| e.ok())
@@ -120,6 +120,9 @@ fn open_gamepad() -> Option<(File, String)> {
             .unwrap_or(u32::MAX)
     });
     for path in nodes {
+        if Some(path.as_path()) == occupied {
+            continue;
+        }
         let Ok(file) = File::open(&path) else {
             continue;
         };
@@ -130,8 +133,7 @@ fn open_gamepad() -> Option<(File, String)> {
             && bit(&keys, BTN_SOUTH as usize)
             && bit(&abs, ABS_X as usize)
         {
-            let name = device_name(&file);
-            return Some((file, name));
+            return Some((path, file));
         }
     }
     None
@@ -199,8 +201,16 @@ pub enum NavEvent {
 /// Where controller input goes. The emulator target changes every time a game
 /// starts or stops; `generation` lets the reader resend its full state to a new
 /// emulator instead of only the deltas the old one saw.
+#[derive(Default)]
+struct Target {
+    generation: u64,
+    tx: Option<Sender<EmuCommand>>,
+    deadzone: f32,
+    second: bool,
+}
+
 struct Hub {
-    emu: Mutex<(u64, Option<Sender<EmuCommand>>, f32)>,
+    emu: Mutex<Target>,
     nav_tx: smol::channel::Sender<NavEvent>,
     nav_rx: smol::channel::Receiver<NavEvent>,
 }
@@ -211,7 +221,7 @@ fn hub() -> &'static Hub {
     HUB.get_or_init(|| {
         let (nav_tx, nav_rx) = smol::channel::bounded(32);
         let hub = Hub {
-            emu: Mutex::new((0, None, 0.15)),
+            emu: Mutex::new(Target::default()),
             nav_tx,
             nav_rx,
         };
@@ -220,16 +230,19 @@ fn hub() -> &'static Hub {
     })
 }
 
-/// Routes pad input to `tx` (or nowhere with `None`).
-pub fn set_emu_target(tx: Option<Sender<EmuCommand>>) {
-    set_target_deadzone(tx, crate::settings::PadSettings::default().deadzone);
+/// The library uses the first pad for navigation even when no game is active.
+pub fn set_emu_target(target: Option<(Sender<EmuCommand>, PadSettings)>) {
+    let mut guard = hub().emu.lock().expect("gamepad hub lock");
+    guard.generation = guard.generation.wrapping_add(1);
+    guard.second = target.as_ref().is_some_and(|(_, pad)| pad.second);
+    guard.tx = target.map(|(tx, pad)| {
+        guard.deadzone = f32::from(pad.deadzone.min(40)) / 100.;
+        tx
+    });
 }
 
-pub fn set_target_deadzone(tx: Option<Sender<EmuCommand>>, deadzone: u8) {
-    let mut guard = hub().emu.lock().expect("gamepad hub lock");
-    guard.0 += 1;
-    guard.1 = tx;
-    guard.2 = f32::from(deadzone.min(40)) / 100.;
+fn second_enabled() -> bool {
+    hub().emu.lock().expect("gamepad hub lock").second
 }
 
 /// Starts the reader (once) and returns the navigation event stream.
@@ -241,6 +254,7 @@ const NAV_STICK_ON: f32 = 0.6;
 const NAV_STICK_OFF: f32 = 0.4;
 
 struct PadState {
+    port: usize,
     buttons: u16,
     axes: [i32; ABS_COUNT],
     info: [Option<AbsInfo>; ABS_COUNT],
@@ -255,7 +269,7 @@ struct PadState {
 }
 
 impl PadState {
-    fn new(file: &File) -> Self {
+    fn new(file: &File, port: usize) -> Self {
         let mut info = [None; ABS_COUNT];
         let mut axes = [0; ABS_COUNT];
         for code in [
@@ -267,6 +281,7 @@ impl PadState {
             }
         }
         Self {
+            port,
             buttons: 0,
             axes,
             info,
@@ -316,14 +331,25 @@ impl PadState {
     fn flush(&mut self) {
         let buttons = self.effective_buttons();
         self.flush_emu(buttons);
-        self.flush_nav(buttons);
+        if self.port == 0 {
+            self.flush_nav(buttons);
+        }
     }
 
     fn flush_emu(&mut self, buttons: u16) {
         let guard = hub().emu.lock().expect("gamepad hub lock");
-        let (generation, Some(tx), deadzone) = &*guard else {
+        let Target {
+            generation,
+            tx: Some(tx),
+            deadzone,
+            second,
+        } = &*guard
+        else {
             return;
         };
+        if self.port == 1 && !second {
+            return;
+        }
         if *generation != self.target_gen {
             // Fresh emulator: its pad starts released and centred.
             self.target_gen = *generation;
@@ -336,7 +362,10 @@ impl PadState {
             let mask = 1u16 << i;
             if changed & mask != 0 {
                 let pressed = buttons & mask != 0;
-                let _ = tx.send(EmuCommand::SetButton { mask, pressed });
+                let _ = tx.send(EmuCommand::Pad(
+                    self.port,
+                    PadInput::Button { mask, pressed },
+                ));
             }
         }
         self.sent_buttons = buttons;
@@ -344,18 +373,24 @@ impl PadState {
         let left = stick_bytes(self.centered(ABS_X), self.centered(ABS_Y), *deadzone);
         if left != self.sent_left {
             self.sent_left = left;
-            let _ = tx.send(EmuCommand::SetLeftStick {
-                x: left.0,
-                y: left.1,
-            });
+            let _ = tx.send(EmuCommand::Pad(
+                self.port,
+                PadInput::LeftStick {
+                    x: left.0,
+                    y: left.1,
+                },
+            ));
         }
         let right = stick_bytes(self.centered(ABS_RX), self.centered(ABS_RY), *deadzone);
         if right != self.sent_right {
             self.sent_right = right;
-            let _ = tx.send(EmuCommand::SetRightStick {
-                x: right.0,
-                y: right.1,
-            });
+            let _ = tx.send(EmuCommand::Pad(
+                self.port,
+                PadInput::RightStick {
+                    x: right.0,
+                    y: right.1,
+                },
+            ));
         }
     }
 
@@ -431,11 +466,34 @@ impl PadState {
 const BTN_MODE: u16 = 0x13c;
 
 /// Reads events until the device disappears.
-fn run_device(mut file: File) {
-    let mut state = PadState::new(&file);
+fn run_device(mut file: File, port: usize) {
+    let mut state = PadState::new(&file, port);
     let mut buf = [0u8; 24 * 64];
     let mut dropped = false;
     loop {
+        if port == 1 {
+            if !second_enabled() {
+                return;
+            }
+            let mut fd = libc::pollfd {
+                fd: file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: file stays open and fd is a single writable pollfd.
+            // Wake an idle second reader when leaving a two-player game.
+            match unsafe { libc::poll(&mut fd, 1, 500) } {
+                0 => continue,
+                -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {
+                    continue;
+                }
+                -1 => {
+                    state.release_all();
+                    return;
+                }
+                _ => {}
+            }
+        }
         let n = match file.read(&mut buf) {
             Ok(0) | Err(_) => {
                 state.release_all();
@@ -484,20 +542,38 @@ fn spawn_reader() {
     let _ = std::thread::Builder::new()
         .name("gamepad".into())
         .spawn(move || {
-            let mut announced_missing = false;
+            struct Reader {
+                path: std::path::PathBuf,
+                thread: std::thread::JoinHandle<()>,
+            }
+            let mut slots: [Option<Reader>; 2] = [None, None];
             loop {
-                match open_gamepad() {
-                    Some((file, name)) => {
-                        eprintln!("[gamepad] connected: {name}");
-                        announced_missing = false;
-                        run_device(file);
-                        eprintln!("[gamepad] disconnected: {name}");
+                for port in 0..slots.len() {
+                    if port == 1 && !second_enabled() {
+                        break;
                     }
-                    None if !announced_missing => {
-                        eprintln!("[gamepad] no controller found; keyboard only (rescanning)");
-                        announced_missing = true;
+                    if slots[port]
+                        .as_ref()
+                        .is_some_and(|r| !r.thread.is_finished())
+                    {
+                        continue;
                     }
-                    None => {}
+                    slots[port] = None;
+                    let occupied = slots[1 - port].as_ref().map(|r| r.path.as_path());
+                    let Some((path, file)) = open_gamepad(occupied) else {
+                        break;
+                    };
+                    if let Ok(thread) = std::thread::Builder::new()
+                        .name(format!("gamepad-{port}"))
+                        .spawn(move || {
+                            let name = device_name(&file);
+                            eprintln!("[gamepad] port {} connected: {name}", port + 1);
+                            run_device(file, port);
+                            eprintln!("[gamepad] port {} disconnected: {name}", port + 1);
+                        })
+                    {
+                        slots[port] = Some(Reader { path, thread });
+                    }
                 }
                 std::thread::sleep(Duration::from_secs(1));
             }

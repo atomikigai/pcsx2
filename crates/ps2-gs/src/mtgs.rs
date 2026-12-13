@@ -54,7 +54,7 @@ pub enum MtgsRenderMode {
 }
 
 /// Telemetry returned by the `ps2-mtgs-vk` thread after each rendered VBlank frame.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct MtgsFrameDone {
     pub fsr: crate::FsrMode,
     pub rendered: bool,
@@ -518,6 +518,13 @@ fn replay_batch(
                         }
                     }
                     MtgsRenderMode::LiveDisplay | MtgsRenderMode::LiveUncapped => {
+                        if gs.restore_fields > 0 {
+                            gs.restore_fields -= 1;
+                            live_bgra_buf.clear();
+                            vk.restore_targets(gs)?;
+                            let _ = done_tx.send(Ok(MtgsFrameDone::default()));
+                            continue;
+                        }
                         let prefer_sw_blit =
                             gs.presentable_fb_blits() > 0 && gs.presentable_draw_calls().len() <= 2;
                         if !prefer_sw_blit && !gs.presentable_draw_calls().is_empty() {

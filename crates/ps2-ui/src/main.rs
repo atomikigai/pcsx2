@@ -8,6 +8,7 @@ mod direct;
 mod emu_thread;
 #[cfg(target_os = "linux")]
 mod gamepad;
+mod keyboard;
 mod library;
 mod live;
 mod settings;
@@ -39,8 +40,7 @@ actions!(ps2_studio, [Quit]);
 
 struct Ps2Studio {
     focus_handle: FocusHandle,
-    stick_buttons: u16,
-    held_buttons: u16,
+    keyboard: keyboard::KeyboardPads,
     live: live::LiveBar,
     emu: EmuHandle,
     state: PublishedState,
@@ -203,7 +203,10 @@ impl StudioLaunch {
         Self {
             emu: EmuLaunchConfig {
                 volume: 100,
-                pad: settings::PadSettings::default(),
+                pad: settings::PadSettings {
+                    second: args.iter().any(|a| a == "--pad2"),
+                    ..Default::default()
+                },
                 #[cfg(target_os = "linux")]
                 direct_window: None,
                 primary,
@@ -236,15 +239,13 @@ impl Ps2Studio {
         } = launch;
         let console_mode = config.console_mode;
         let show_perf_hud = config.show_perf_hud;
-        #[cfg(target_os = "linux")]
-        let deadzone = config.pad.deadzone;
         let emu = EmuHandle::spawn(config);
         if !audio {
             emu.send(EmuCommand::ToggleAudio);
         }
-        #[cfg(target_os = "linux")]
-        gamepad::set_target_deadzone(Some(emu.command_sender()), deadzone);
         let state = emu.snapshot();
+        #[cfg(target_os = "linux")]
+        gamepad::set_emu_target(Some((emu.command_sender(), state.pad)));
         let selected_fn_idx = state
             .report
             .functions
@@ -268,18 +269,7 @@ impl Ps2Studio {
         window.focus(&focus_handle, cx);
         cx.observe_window_activation(window, |studio, window, _| {
             if !window.is_window_active() {
-                if studio.stick_buttons != 0 {
-                    studio.stick_buttons = 0;
-                    studio.emu.send(EmuCommand::SetLeftStick { x: 128, y: 128 });
-                }
-                while studio.held_buttons != 0 {
-                    let mask = 1 << studio.held_buttons.trailing_zeros();
-                    studio.held_buttons &= !mask;
-                    studio.emu.send(EmuCommand::SetButton {
-                        mask,
-                        pressed: false,
-                    });
-                }
+                studio.keyboard.release(&studio.emu);
             }
         })
         .detach();
@@ -350,8 +340,7 @@ impl Ps2Studio {
 
         let studio = Self {
             focus_handle,
-            stick_buttons: 0,
-            held_buttons: 0,
+            keyboard: keyboard::KeyboardPads::default(),
             live: live::LiveBar::default(),
             emu,
             state,
@@ -492,64 +481,8 @@ impl Ps2Studio {
         .detach();
     }
 
-    fn map_key_to_pad(key: &str) -> Option<u16> {
-        match key {
-            "up" => Some(pad_button::UP),
-            "down" => Some(pad_button::DOWN),
-            "left" => Some(pad_button::LEFT),
-            "right" => Some(pad_button::RIGHT),
-            "z" | "k" => Some(pad_button::CROSS),
-            "x" | "l" => Some(pad_button::CIRCLE),
-            "c" | "j" => Some(pad_button::SQUARE),
-            "v" | "i" => Some(pad_button::TRIANGLE),
-            "enter" => Some(pad_button::START),
-            "backspace" => Some(pad_button::SELECT),
-            "q" => Some(pad_button::L1),
-            "e" => Some(pad_button::R1),
-            "1" => Some(pad_button::L2),
-            "3" => Some(pad_button::R2),
-            _ => None,
-        }
-    }
-
     fn set_pad_key(&mut self, key: &str, pressed: bool) {
-        if let Some(mask) = Self::map_key_to_pad(key) {
-            if pressed {
-                self.held_buttons |= mask;
-            } else {
-                self.held_buttons &= !mask;
-            }
-        }
-        Self::send_pad_key(&self.emu, &mut self.stick_buttons, key, pressed);
-    }
-
-    fn send_pad_key(emu: &EmuHandle, stick: &mut u16, key: &str, pressed: bool) {
-        let direction = match key {
-            "w" => pad_button::UP,
-            "s" => pad_button::DOWN,
-            "a" => pad_button::LEFT,
-            "d" => pad_button::RIGHT,
-            _ => {
-                if let Some(mask) = Self::map_key_to_pad(key) {
-                    emu.send(EmuCommand::SetButton { mask, pressed });
-                }
-                return;
-            }
-        };
-        if pressed {
-            *stick |= direction;
-        } else {
-            *stick &= !direction;
-        }
-        let axis = |negative, positive| match (*stick & negative != 0, *stick & positive != 0) {
-            (true, false) => 0,
-            (false, true) => 255,
-            _ => 128,
-        };
-        emu.send(EmuCommand::SetLeftStick {
-            x: axis(pad_button::LEFT, pad_button::RIGHT),
-            y: axis(pad_button::UP, pad_button::DOWN),
-        });
+        self.keyboard.key(&self.emu, key, pressed);
     }
 
     fn format_pressed_buttons(&self) -> String {

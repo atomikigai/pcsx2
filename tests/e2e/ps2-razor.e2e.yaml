@@ -1,0 +1,33 @@
+schema_version: 2
+id: ps2-razor
+adapter: cli
+timeout_ms: 240000
+covers:
+  - "crates/ps2-jit/src/native.rs"
+  - "crates/ps2-core/src/machine.rs"
+  - "crates/ps2-core/src/ipu.rs"
+  - "crates/ps2-core/src/dmac.rs"
+  - "crates/ps2-core/src/savestate.rs"
+  - "crates/ps2-core/src/savestate/streams.rs"
+steps:
+  # Continue from the circuit results. The next overlay replaces EE code at
+  # 0x01b02118. A stale call here used to halt the EE before the movie.
+  - run:
+      run: ["${repo}/target/release/ps2-cli", boot-probe, "${env:PS2_BIOS_PAL}", --iso, "${env:PS2_NFSMW_ISO}", --load-state, "${env:PS2_NFSMW_CIRCUIT_STATE}", --cycles, "0", --press-seq, "80000000:cross:40000000", --bench-frames, "3612", --output-res, 512x444, --frame-hashes, "${work}/movie.xxh3", --save-state, "${work}/movie.ps2s"]
+      expect_contains: "Verified 3612 RGBA readbacks"
+  # Resume in the middle of MPEG decoding. Count the eight warmup fields
+  # in each new boot-probe process when aligning the two playback paths.
+  - run:
+      run: ["${repo}/target/release/ps2-cli", boot-probe, "${env:PS2_BIOS_PAL}", --iso, "${env:PS2_NFSMW_ISO}", --load-state, "${work}/movie.ps2s", --cycles, "0", --bench-frames, "752", --output-res, 512x444, --frame-hashes, "${work}/resume.xxh3", --dump-vulkan-ppm, "${work}/resume.ppm"]
+      expect_contains: "Verified 752 RGBA readbacks"
+      expect_not_contains: "IPU: cmds=0 "
+  - run:
+      run: ["${repo}/target/release/ps2-cli", boot-probe, "${env:PS2_BIOS_PAL}", --iso, "${env:PS2_NFSMW_ISO}", --load-state, "${env:PS2_NFSMW_CIRCUIT_STATE}", --cycles, "0", --press-seq, "80000000:cross:40000000", --bench-frames, "4372", --output-res, 512x444, --frame-hashes, "${work}/full.xxh3", --dump-vulkan-ppm, "${work}/full.ppm"]
+      expect_contains: "Verified 4372 RGBA readbacks"
+  - run:
+      run: [cmp, "${work}/resume.ppm", "${work}/full.ppm"]
+      expect_exit: 0
+  - run:
+      run: [ffprobe, -v, error, -f, lavfi, -i, "movie='${work}/resume.ppm',blackframe=amount=95:threshold=32", -show_entries, "frame_tags:stream=width,height", -of, compact]
+      expect_contains: "stream|width=512|height=444"
+      expect_not_contains: "lavfi.blackframe.pblack"

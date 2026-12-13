@@ -1181,6 +1181,8 @@ fn idct_8x8(dct: &[i16; 64]) -> [i16; 64] {
 /// PlayStation 2 Image Processing Unit (`0x1000_2000..0x1000_203F` + `toIPU`/`fromIPU` FIFOs).
 #[derive(Debug, Clone)]
 pub struct IpuState {
+    /// Use the GS video levels and IPU fixed-point rounding for verified discs.
+    pub limited_range_csc: bool,
     pub in_bytes: VecDeque<u8>,
     pub out_qwords: VecDeque<u128>,
     pub bit_pos: usize,
@@ -1203,6 +1205,7 @@ pub struct IpuState {
 impl Default for IpuState {
     fn default() -> Self {
         Self {
+            limited_range_csc: false,
             in_bytes: VecDeque::with_capacity(256),
             out_qwords: VecDeque::with_capacity(256),
             bit_pos: 0,
@@ -2041,21 +2044,35 @@ impl IpuState {
         cr_plane: &[u8],
         rgb16: bool,
     ) {
+        // Chroma is shared by a 2x2 group. The IPU truncates each term
+        // separately, then rounds the sum (see pcsx2/IPU/yuv2rgb.cpp).
+        let rgb = |idx: usize| {
+            let chroma = (idx / 32) * 8 + (idx % 16) / 2;
+            let y = i32::from(y_plane[idx]);
+            let cb = i32::from(cb_plane[chroma]) - 128;
+            let cr = i32::from(cr_plane[chroma]) - 128;
+            let color = if self.limited_range_csc {
+                let lum = (149 * (y - 16).max(0)) >> 6;
+                [
+                    (204 * cr) >> 6,
+                    ((-104 * cr) >> 6) + ((-50 * cb) >> 6),
+                    (258 * cb) >> 6,
+                ]
+                .map(|delta| (lum + delta + 1) >> 1)
+            } else {
+                [
+                    y + ((359 * cr) >> 8),
+                    y - ((88 * cb + 183 * cr) >> 8),
+                    y + ((454 * cb) >> 8),
+                ]
+            };
+            color.map(|v| v.clamp(0, 255) as u8)
+        };
         if rgb16 {
             let mut px = [0u16; 256];
-            for py in 0..16 {
-                for px_x in 0..16 {
-                    let y = y_plane[py * 16 + px_x] as i32;
-                    let cb = cb_plane[(py / 2) * 8 + (px_x / 2)] as i32 - 128;
-                    let cr = cr_plane[(py / 2) * 8 + (px_x / 2)] as i32 - 128;
-                    let r = (y + ((359 * cr) >> 8)).clamp(0, 255) as u16;
-                    let g = (y - ((88 * cb + 183 * cr) >> 8)).clamp(0, 255) as u16;
-                    let b = (y + ((454 * cb) >> 8)).clamp(0, 255) as u16;
-                    px[py * 16 + px_x] = ((r >> 3) & 0x1F)
-                        | (((g >> 3) & 0x1F) << 5)
-                        | (((b >> 3) & 0x1F) << 10)
-                        | 0x8000;
-                }
+            for (idx, pixel) in px.iter_mut().enumerate() {
+                let [r, g, b] = rgb(idx).map(|v| u16::from(v >> 3));
+                *pixel = r | (g << 5) | (b << 10) | 0x8000;
             }
             for chunk in px.as_chunks::<8>().0 {
                 let mut bytes = [0u8; 16];
@@ -2066,20 +2083,9 @@ impl IpuState {
             }
         } else {
             let mut rgba = [0u8; 256 * 4];
-            for py in 0..16 {
-                for px_x in 0..16 {
-                    let idx = py * 16 + px_x;
-                    let y = y_plane[idx] as i32;
-                    let cb = cb_plane[(py / 2) * 8 + (px_x / 2)] as i32 - 128;
-                    let cr = cr_plane[(py / 2) * 8 + (px_x / 2)] as i32 - 128;
-                    let r = (y + ((359 * cr) >> 8)).clamp(0, 255) as u8;
-                    let g = (y - ((88 * cb + 183 * cr) >> 8)).clamp(0, 255) as u8;
-                    let b = (y + ((454 * cb) >> 8)).clamp(0, 255) as u8;
-                    rgba[idx * 4] = r;
-                    rgba[idx * 4 + 1] = g;
-                    rgba[idx * 4 + 2] = b;
-                    rgba[idx * 4 + 3] = 0x80;
-                }
+            for (idx, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let [r, g, b] = rgb(idx);
+                *pixel = [r, g, b, 0x80];
             }
             for chunk in rgba.as_chunks::<16>().0 {
                 self.out_qwords.push_back(u128::from_le_bytes(*chunk));

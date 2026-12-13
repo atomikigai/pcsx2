@@ -5,6 +5,52 @@ use ps2_core::Ps2Machine;
 use ps2_jit::NativeJit;
 
 #[test]
+fn streamed_routines_are_rechecked_on_direct_and_indirect_calls() {
+    let mut native = Ps2Machine::new();
+    let mut reference = Ps2Machine::new();
+    let mut jit = NativeJit::new(256 * 1024).unwrap();
+    let start = 0x10_0000;
+    let overlay = 0x1b0_0000;
+    let program: [u32; 14] = [
+        0x3c08_01b0, // lui t0,0x1b0
+        0x3c09_254a, // lui t1,0x254a (addiu t2,t2,imm)
+        0x3529_0001, // ori t1,t1,1
+        0xad09_0004, // replace the routine's delay slot in guest RAM
+        0x0c6c_0000, // jal 0x1b00000
+        0x2529_0001, // addiu t1,t1,1
+        0xad09_0004, // replace it again before JALR
+        0x0100_f809, // jalr ra,t0
+        0x2529_0001, // addiu t1,t1,1
+        0x256b_0001, // addiu t3,t3,1
+        0x2d6c_0004, // sltiu t4,t3,4
+        0x1580_fff7, // bne t4,zero,store
+        0,
+        0x0000_000d, // break
+    ];
+    for machine in [&mut native, &mut reference] {
+        for (i, word) in program.into_iter().enumerate() {
+            let off = start + i * 4;
+            machine.mem.ram_mut()[off..off + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        machine.mem.ram_mut()[overlay..overlay + 4].copy_from_slice(&0x03e0_0008u32.to_le_bytes()); // jr ra
+        machine.ee.reset_for_elf(start as u32);
+    }
+    native.ee_overlay_start = Some(overlay as u32);
+    jit.execute_budget(&mut native, 256);
+    for _ in 0..256 {
+        if reference.ee.halted {
+            break;
+        }
+        reference.step();
+    }
+    assert!(native.ee.halted && reference.ee.halted);
+    assert_eq!(native.ee.gpr, reference.ee.gpr);
+    assert_eq!(native.ee.gpr[10], 36);
+    assert!(jit.stats.cache_hits > 0);
+    assert_eq!(jit.stats.flushes_icache, 0);
+}
+
+#[test]
 fn chained_branches_preserve_comparisons_and_delay_slots() {
     let program: [u32; 17] = [
         0x2408_0020, // addiu t0,zero,32

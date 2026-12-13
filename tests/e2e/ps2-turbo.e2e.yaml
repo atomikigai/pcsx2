@@ -42,7 +42,7 @@ steps:
       expect: changed
   - wait 4800
   - run:
-      run: [grep, -F, "_summary.csv", "${work}/app.log"]
+      run: [grep, -rFl, "--include=*_summary.csv", "Average FPS", "${work}"]
       expect_exit: 0
   - run:
       run: [find, "${work}", -maxdepth, "1", -name, "*.csv", -exec, "${repo}/target/release/ps2-mangohud", "{}", "+"]

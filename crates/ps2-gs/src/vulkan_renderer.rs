@@ -18,6 +18,7 @@ use std::time::Instant;
 
 use crate::FsrMode;
 use ash::vk;
+mod history;
 mod temporal;
 
 #[cfg(target_os = "linux")]
@@ -32,6 +33,7 @@ use crate::software::{DrawCallRecord, FastVert, GsState, MAX_TEX_DIM, PrimKind, 
 static VK_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 const VERT_SPV: &[u8] = include_bytes!("../shaders/gs_prim.vert.spv");
+const CLUT_VERT_SPV: &[u8] = include_bytes!("../shaders/gs_clut.vert.spv");
 const FRAG_SPV: &[u8] = include_bytes!("../shaders/gs_prim.frag.spv");
 const FSR_QUAD_VERT_SPV: &[u8] = include_bytes!("../shaders/fsr_quad.vert.spv");
 const FSR_EASU_FRAG_SPV: &[u8] = include_bytes!("../shaders/fsr_easu.frag.spv");
@@ -61,7 +63,11 @@ const DEPTH_MODES: [(vk::CompareOp, bool); 6] = [
     (vk::CompareOp::ALWAYS, true),
 ];
 const DEPTH_ONLY_PIPELINE: usize = DEPTH_MODES.len() * BLEND_VARIANTS;
-const PIPELINE_VARIANTS: usize = DEPTH_ONLY_PIPELINE + 3;
+const CLUT_ALPHA_PIPELINE: usize = DEPTH_ONLY_PIPELINE + 3;
+const PIPELINE_VARIANTS: usize = CLUT_ALPHA_PIPELINE + 1;
+const GS_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
+    vk::ShaderStageFlags::VERTEX.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw(),
+);
 /// Persistently mapped texture upload staging ring buffer (8 MiB = 2× 1024×1024 or 32× 256×256 per submit).
 const TEX_STAGING_BYTES: usize = 8 * 1024 * 1024;
 
@@ -304,6 +310,87 @@ fn depth_copy_clear(
         })
         .any(|d| d.tex0.tbp0_bytes == copy.zbuf_1.zbp_bytes && d.fb_base_bytes == color_base)
         .then_some(fill.vertices[1].rgba[3])
+}
+
+/// Most Wanted measures the visible sky by clearing sixteen rows of alpha
+/// and drawing them again at Z=0. Three filtered copies halve each dimension
+/// before a final sample fills all 256 alpha entries of a PSMT8 palette.
+/// Match the actual producer, including the two strips that can share a CLUT.
+fn clut_alpha_probe(dc: &DrawCallRecord, prior: &[DrawCallRecord]) -> Option<(usize, i32, i32)> {
+    let blend = dc.alpha_1;
+    if dc.prim != PrimKind::TriStrip
+        || dc.tex0.psm != 0x13
+        || dc.tex0.tfx != 0
+        || !dc.tex0.tcc
+        || dc.fog_enable
+        || !dc.alpha_blend
+        || (blend.a, blend.b, blend.c, blend.d) != (0, 2, 0, 1)
+        || !dc.test_1.zte
+        || dc.test_1.ztst != 2
+        || !dc.zbuf_1.zmsk
+        || dc.fb_mask != 0
+    {
+        return None;
+    }
+    let strips = prior
+        .iter()
+        .rev()
+        .take(4)
+        .take_while(|d| {
+            d.prim == PrimKind::TriStrip
+                && d.textured
+                && d.tex0.cbp_bytes == dc.tex0.cbp_bytes
+                && d.clut_id == dc.clut_id
+                && d.fb_base_bytes == dc.fb_base_bytes
+        })
+        .count();
+    let end = prior.len() - strips;
+    let ops = prior.get(end.checked_sub(6)?..end)?;
+    let [clear, test, half, quarter, eighth, fill] = ops else {
+        return None;
+    };
+    let [a, b, _] = test.vertices;
+    let rect = |d: &DrawCallRecord| {
+        let [v, w, _] = d.vertices;
+        (v.x, v.y, w.x, w.y)
+    };
+    let tmp = half.fb_base_bytes;
+    if fill.fb_base_bytes != dc.tex0.cbp_bytes
+        || clear.fb_base_bytes != dc.fb_base_bytes
+        || test.fb_base_bytes != dc.fb_base_bytes
+        || clear.textured
+        || test.textured
+        || clear.test_1.ztst != 1
+        || test.test_1.ztst != 2
+        || clear.vertices[1].rgba[3] != 0
+        || b.rgba[3] != 128
+        || b.z != 0
+        || b.x - a.x != 16
+        || b.y - a.y != 16
+        || rect(clear) != rect(test)
+        || half.tex0.tbp0_bytes != dc.fb_base_bytes
+        || quarter.fb_base_bytes != tmp
+        || eighth.fb_base_bytes != tmp
+        || [quarter, eighth, fill]
+            .iter()
+            .any(|d| d.tex0.tbp0_bytes != tmp)
+        || rect(half) != (0, 0, 8, 8)
+        || rect(quarter) != (16, 0, 20, 4)
+        || rect(eighth) != (32, 0, 34, 2)
+        || rect(fill) != (0, 0, 16, 16)
+        || ops.iter().any(|d| {
+            d.prim != PrimKind::Sprite
+                || d.fb_mask != 0x00ff_ffff
+                || d.fb_psm != 0
+                || d.alpha_blend
+                || !d.zbuf_1.zmsk
+                || !d.test_1.zte
+        })
+        || ops[2..].iter().any(|d| !d.textured || d.tex0.psm != 0)
+    {
+        return None;
+    }
+    Some((end, a.x, a.y))
 }
 
 fn depth_alpha_test(dc: &DrawCallRecord) -> bool {
@@ -1135,7 +1222,7 @@ impl VulkanGsRenderer {
                 &device,
                 &mem_props,
                 TEX_STAGING_BYTES,
-                vk::BufferUsageFlags::TRANSFER_SRC,
+                vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
                 false,
             )?;
         let (tex_staging_buf2, tex_staging_mem2, tex_staging_mapped2, tex_stg_bytes2) =
@@ -1143,7 +1230,7 @@ impl VulkanGsRenderer {
                 &device,
                 &mem_props,
                 TEX_STAGING_BYTES,
-                vk::BufferUsageFlags::TRANSFER_SRC,
+                vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
                 false,
             )?;
 
@@ -1152,7 +1239,7 @@ impl VulkanGsRenderer {
                 .binding(0)
                 .descriptor_type(descriptor_type)
                 .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+                .stage_flags(GS_STAGES)];
             unsafe {
                 device.create_descriptor_set_layout(
                     &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
@@ -1369,6 +1456,7 @@ impl VulkanGsRenderer {
 
         // 4. Graphics Pipeline (textured + Gouraud + hardware alpha blending + Z-buffer)
         let vert_mod = create_shader_module(&device, VERT_SPV)?;
+        let clut_vert_mod = create_shader_module(&device, CLUT_VERT_SPV)?;
         let frag_mod = create_shader_module(&device, FRAG_SPV)?;
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
@@ -1683,7 +1771,7 @@ impl VulkanGsRenderer {
             vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
         let push_ranges = [vk::PushConstantRange {
-            stage_flags: vk::ShaderStageFlags::FRAGMENT,
+            stage_flags: GS_STAGES,
             offset: 0,
             size: 48,
         }];
@@ -1711,7 +1799,8 @@ impl VulkanGsRenderer {
                 .depth_write_enable(true)
                 .depth_compare_op(compare)
         });
-        let pipe_infos: Vec<_> = depth_states
+        let clut_stages = [stages[0].module(clut_vert_mod), stages[1]];
+        let mut pipe_infos: Vec<_> = depth_states
             .iter()
             .flat_map(|depth| color_blend_states.iter().map(move |blend| (depth, blend)))
             .chain(depth_only_states.iter().map(|depth| (depth, &no_color)))
@@ -1732,6 +1821,9 @@ impl VulkanGsRenderer {
             })
             .collect();
 
+        // Read-only GEQUAL depth, additive source alpha. Keep the ordinary
+        // shaders free of any extra texture access or dynamic branching.
+        pipe_infos.push(pipe_infos[BLEND_VARIANTS + 4].stages(&clut_stages));
         let created_pipes = unsafe {
             device
                 .create_graphics_pipelines(vk::PipelineCache::null(), &pipe_infos, None)
@@ -1741,6 +1833,7 @@ impl VulkanGsRenderer {
         pipelines.copy_from_slice(&created_pipes);
         unsafe {
             device.destroy_shader_module(vert_mod, None);
+            device.destroy_shader_module(clut_vert_mod, None);
             device.destroy_shader_module(frag_mod, None);
         }
 
@@ -2420,6 +2513,10 @@ impl VulkanGsRenderer {
         if uploads.is_empty() {
             return Ok(());
         }
+        self.submit_transfer(|renderer| renderer.record_pending_uploads(uploads))
+    }
+
+    fn submit_transfer(&mut self, record: impl FnOnce(&mut Self)) -> Result<(), String> {
         self.wait_frame_slot(self.frame_slot)?;
         unsafe {
             self.device
@@ -2433,7 +2530,7 @@ impl VulkanGsRenderer {
                 )
                 .map_err(|e| format!("begin_command_buffer: {e}"))?;
         }
-        self.record_pending_uploads(uploads);
+        record(self);
         unsafe {
             self.device
                 .end_command_buffer(self.cmd_buf)
@@ -2807,6 +2904,7 @@ impl VulkanGsRenderer {
             vk_color_fmt,
             vk::ImageUsageFlags::COLOR_ATTACHMENT
                 | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_SRC
                 | vk::ImageUsageFlags::TRANSFER_DST,
             false,
         )?;
@@ -2948,6 +3046,25 @@ impl VulkanGsRenderer {
                 &barrier,
             );
         }
+    }
+
+    /// Rebuild targets in draw order without acquiring a swapchain image
+    /// or returning an outstanding readback from the previous timeline.
+    pub(crate) fn restore_targets(&mut self, gs: &GsState) -> Result<(), String> {
+        for frame in &mut self.frames {
+            frame.readback_len = None;
+        }
+        if gs.presentable_draw_calls().is_empty() {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        let presenter = self.presenter.take();
+        let result = self.render_scene(gs, None);
+        #[cfg(target_os = "linux")]
+        {
+            self.presenter = presenter;
+        }
+        result.map(|_| ())
     }
 
     /// Like `render_scene` with a readback, but returns the previous frame's pixels in `out`
@@ -3819,6 +3936,7 @@ impl VulkanGsRenderer {
         let mut last_snap_chunk: Option<usize> = None;
         type FeedbackSig = (bool, u8, u8, u8, u8, u8, [u8; 4]);
         let mut last_feedback_sig: Option<FeedbackSig> = None;
+        let mut last_probe = None;
 
         let target_logical_dims = |rt: RenderTarget, rtt_slots: &[GpuRttSlot]| -> (u32, u32) {
             match rt {
@@ -3876,10 +3994,8 @@ impl VulkanGsRenderer {
         let mut fast_tri: Option<FastTriState> = None;
 
         for idx in 0..call_len {
-            let dc = match call_indices {
-                Some(ci) => &draw_calls[ci[idx] as usize],
-                None => &draw_calls[idx],
-            };
+            let raw_idx = call_indices.map_or(idx, |ci| ci[idx] as usize);
+            let dc = &draw_calls[raw_idx];
             let rt = draw_targets
                 .and_then(|t| t.get(idx).copied())
                 .unwrap_or(RenderTarget::MainFb);
@@ -3999,6 +4115,15 @@ impl VulkanGsRenderer {
             }
 
             // Determine whether a fresh MainFb -> Feedback snapshot is needed before this draw
+            let probe = if overlay
+                && rt == RenderTarget::MainFb
+                && gs.is_some_and(|g| g.most_wanted)
+                && matches!(tex_binding, TexBinding::Cache(slot) if slot != 0)
+            {
+                clut_alpha_probe(dc, &draw_calls[..raw_idx])
+            } else {
+                None
+            };
             let mut need_snap = false;
             if tex_binding == TexBinding::Feedback {
                 if rt == RenderTarget::MainFb {
@@ -4026,7 +4151,9 @@ impl VulkanGsRenderer {
             } else if rt == RenderTarget::MainFb && !depth_only {
                 main_fb_dirty_since_snap = true;
                 last_feedback_sig = None;
+                need_snap = probe.is_some() && probe != last_probe;
             }
+            last_probe = probe;
 
             // Ensure current PassChunk targets `rt` (and breaks when a feedback snapshot is needed)
             let need_new_chunk = need_snap || chunks.last().is_none_or(|c| c.target != rt);
@@ -4037,7 +4164,14 @@ impl VulkanGsRenderer {
                 chunks.push(PassChunk {
                     target: rt,
                     snapshot_main_fb: need_snap,
-                    snap_rect: None,
+                    snap_rect: probe.map(|(_, x, y)| {
+                        [
+                            x as f32 / gs_w as f32,
+                            y as f32 / gs_h as f32,
+                            (x + 16) as f32 / gs_w as f32,
+                            (y + 16) as f32 / gs_h as f32,
+                        ]
+                    }),
                     snap_full: false,
                     sampled_rtts: 0,
                     op_start: batch_ops.len(),
@@ -4145,6 +4279,8 @@ impl VulkanGsRenderer {
             let map_z = |vz: u32| -> f32 { if z_active { gs_depth(vz) } else { painter_z } };
             let tex_mode = if !textured {
                 0
+            } else if probe.is_some() {
+                2 // RGB from the cached texture, alpha from the live visibility test.
             } else {
                 match (dc.tex0.tfx, dc.tex0.tcc) {
                     (0, true) => 1,
@@ -4305,7 +4441,12 @@ impl VulkanGsRenderer {
             } else {
                 0
             };
-            let pipe_idx = if depth_only {
+            let pipe_idx = if let Some((_, x, y)) = probe {
+                // These draws never use fog. Its four push words carry the probe instead.
+                push_words[8..]
+                    .copy_from_slice(&[x as f32, y as f32, scale_x, scale_y].map(f32::to_bits));
+                CLUT_ALPHA_PIPELINE
+            } else if depth_only {
                 DEPTH_ONLY_PIPELINE + (dc.test_1.ztst - 1) as usize
             } else {
                 depth_mode * BLEND_VARIANTS + blend_mode
@@ -4772,7 +4913,7 @@ impl VulkanGsRenderer {
                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
                     },
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::VERTEX_SHADER,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::AccessFlags::SHADER_READ,
                     vk::AccessFlags::TRANSFER_WRITE,
@@ -4831,7 +4972,7 @@ impl VulkanGsRenderer {
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                     vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::VERTEX_SHADER,
                     vk::AccessFlags::TRANSFER_WRITE,
                     vk::AccessFlags::SHADER_READ,
                 );
@@ -4990,7 +5131,7 @@ impl VulkanGsRenderer {
                         .cmd_bind_vertex_buffers(self.cmd_buf, 0, &[self.vbuf], &[0]);
 
                     let mut bound_pipe: Option<usize> = None;
-                    let mut bound_ds: Option<(TexBinding, usize)> = None;
+                    let mut bound_ds = None;
                     let mut bound_palette = None;
                     let mut bound_scissor: Option<vk::Rect2D> = None;
                     let mut bound_push: Option<[u32; 12]> = None;
@@ -5035,7 +5176,8 @@ impl VulkanGsRenderer {
                                     );
                                     bound_pipe = Some(pipe_idx);
                                 }
-                                let ds_key = (tex, sampler_idx);
+                                let visibility = pipe_idx == CLUT_ALPHA_PIPELINE;
+                                let ds_key = (tex, sampler_idx, visibility);
                                 if bound_ds != Some(ds_key) {
                                     let image = match tex {
                                         TexBinding::Cache(slot) => self.tex_slots[slot].image_set,
@@ -5048,8 +5190,11 @@ impl VulkanGsRenderer {
                                     };
                                     let palette = match tex {
                                         TexBinding::GreenAlpha { palette, .. }
-                                        | TexBinding::DepthIndex { palette, .. } => palette,
-                                        _ => 0,
+                                        | TexBinding::DepthIndex { palette, .. } => {
+                                            self.tex_slots[palette].image_set
+                                        }
+                                        _ if visibility => self.feedback.image_set,
+                                        _ => self.tex_slots[0].image_set,
                                     };
                                     if bound_palette != Some(palette) {
                                         self.device.cmd_bind_descriptor_sets(
@@ -5057,15 +5202,15 @@ impl VulkanGsRenderer {
                                             vk::PipelineBindPoint::GRAPHICS,
                                             self.pipeline_layout,
                                             2,
-                                            &[self.tex_slots[palette].image_set],
+                                            &[palette],
                                             &[],
                                         );
                                         bound_palette = Some(palette);
                                     }
                                     let sets = [image, self.sampler_sets[sampler_idx]];
                                     let (first, updated_sets) = match bound_ds {
-                                        Some((old_tex, _)) if old_tex == tex => (1, &sets[1..]),
-                                        Some((_, old_sampler)) if old_sampler == sampler_idx => {
+                                        Some((old_tex, _, _)) if old_tex == tex => (1, &sets[1..]),
+                                        Some((_, old_sampler, _)) if old_sampler == sampler_idx => {
                                             (0, &sets[..1])
                                         }
                                         _ => (0, &sets[..]),
@@ -5099,7 +5244,7 @@ impl VulkanGsRenderer {
                                     self.device.cmd_push_constants(
                                         self.cmd_buf,
                                         self.pipeline_layout,
-                                        vk::ShaderStageFlags::FRAGMENT,
+                                        GS_STAGES,
                                         0,
                                         &bytes,
                                     );

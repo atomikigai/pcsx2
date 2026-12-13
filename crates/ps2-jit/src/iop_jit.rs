@@ -165,7 +165,14 @@ impl IopNativeJit {
         let mut rem = machine.iop.take_iop_budget_batched(ee_cycles, 1024);
         let mut deferred_ticks = 0u32;
         while rem > 0 && !machine.iop.halted {
-            let ran = self.execute_block_inner(machine, rem, Some(&mut deferred_ticks));
+            // Keep the timer and SPU2 boundary fixed when the compiled
+            // block cache is cold after loading a Most Wanted race.
+            let budget = if machine.ee_overlay_start.is_some() {
+                rem.min(256 - deferred_ticks)
+            } else {
+                rem
+            };
+            let ran = self.execute_block_inner(machine, budget, Some(&mut deferred_ticks));
             if ran == 0 {
                 break;
             }
@@ -557,7 +564,7 @@ impl IopNativeJit {
             end_pc: pc,
             uses_native_next_pc,
             ends_with_slow_cf,
-            chainable,
+            chainable: chainable && machine.ee_overlay_start.is_none(),
             is_idle_loop,
         }
     }

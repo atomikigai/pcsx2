@@ -433,6 +433,11 @@ impl Shell {
                 "Invierte ambos sticks y las teclas W y S.".into(),
                 Switch(s.pad.invert_y),
             ),
+            Row::SecondPad => (
+                "Segundo mando",
+                "Jugador 2 con otro mando o teclado. TFGH para mover, B para aceptar, Y para Start.".into(),
+                Switch(s.pad.second),
+            ),
             Row::Audio => (
                 "Sonido del juego",
                 "Salida estéreo a 48 kHz.".into(),

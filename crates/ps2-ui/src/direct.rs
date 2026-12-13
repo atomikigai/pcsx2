@@ -1,5 +1,5 @@
 //! Fullscreen player for Linux. Winit dispatches input while MTGS owns presentation.
-use super::{EmuCommand, EmuHandle, Ps2Studio, StudioLaunch, exit_after, gamepad};
+use super::{EmuCommand, EmuHandle, StudioLaunch, exit_after, gamepad, keyboard::KeyboardPads};
 use std::sync::Arc;
 use std::time::Instant;
 use winit::{
@@ -22,7 +22,7 @@ pub fn run(mut launch: StudioLaunch) -> Result<(), String> {
         emu: None,
         window: None,
         deadline: exit_after().and_then(|d| Instant::now().checked_add(d)),
-        stick: 0,
+        keyboard: KeyboardPads::default(),
         error: None,
     };
     events.run_app(&mut player).map_err(|e| e.to_string())?;
@@ -34,7 +34,7 @@ struct Player {
     emu: Option<EmuHandle>,
     window: Option<Arc<Window>>,
     deadline: Option<Instant>,
-    stick: u16,
+    keyboard: KeyboardPads,
     error: Option<String>,
 }
 
@@ -55,7 +55,7 @@ impl Player {
             Key::Character(s) => s,
             _ => return,
         };
-        Ps2Studio::send_pad_key(emu, &mut self.stick, &key.to_ascii_lowercase(), pressed);
+        self.keyboard.key(emu, &key.to_ascii_lowercase(), pressed);
     }
 }
 
@@ -95,10 +95,15 @@ impl ApplicationHandler for Player {
                     events.exit();
                     return;
                 }
-                gamepad::set_emu_target(Some(emu.command_sender()));
+                gamepad::set_emu_target(Some((emu.command_sender(), state.pad)));
                 self.emu = Some(emu);
             }
             WindowEvent::CloseRequested => events.exit(),
+            WindowEvent::Focused(false) => {
+                if let Some(emu) = &self.emu {
+                    self.keyboard.release(emu);
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } if !event.repeat => self.key(events, event),
             _ => (),
         }

@@ -12,6 +12,27 @@ use ps2_gs::GsState;
 
 use crate::vu::VuUnit;
 
+mod snapshot;
+
+fn unpack_vector_bytes(format: u8) -> usize {
+    match format {
+        0x0 => 4,  // S-32
+        0x1 => 2,  // S-16
+        0x2 => 1,  // S-8
+        0x4 => 8,  // V2-32
+        0x5 => 4,  // V2-16
+        0x6 => 2,  // V2-8
+        0x8 => 12, // V3-32
+        0x9 => 6,  // V3-16
+        0xA => 3,  // V3-8
+        0xC => 16, // V4-32
+        0xD => 8,  // V4-16
+        0xE => 4,  // V4-8
+        0xF => 2,  // V4-5 (RGBA5551)
+        _ => 16,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum VifTransfer {
     Idle,
@@ -299,22 +320,7 @@ impl VifUnit {
                     0x60..=0x7F => {
                         let format = cmd & 0xF;
                         let count = if num == 0 { 256 } else { num };
-                        let bytes_per_vec = match format {
-                            0x0 => 4,
-                            0x1 => 2,
-                            0x2 => 1,
-                            0x4 => 8,
-                            0x5 => 4,
-                            0x6 => 2,
-                            0x8 => 12,
-                            0x9 => 6,
-                            0xA => 3,
-                            0xC => 16,
-                            0xD => 8,
-                            0xE => 4,
-                            0xF => 2,
-                            _ => 16,
-                        };
+                        let bytes_per_vec = unpack_vector_bytes(format);
                         let words_remaining = (count * bytes_per_vec).div_ceil(4);
                         self.transfer = VifTransfer::ShadowSkip { words_remaining };
                     }
@@ -1400,22 +1406,7 @@ impl VifUnit {
                 let flg = (imm & 0x8000) != 0;
                 let usn = (imm & 0x4000) != 0;
                 let addr = (imm & 0x3FF).wrapping_add(if flg { self.tops } else { 0 }) & 0x3FF;
-                let bytes_per_vec = match format {
-                    0x0 => 4,  // S-32
-                    0x1 => 2,  // S-16
-                    0x2 => 1,  // S-8
-                    0x4 => 8,  // V2-32
-                    0x5 => 4,  // V2-16
-                    0x6 => 2,  // V2-8
-                    0x8 => 12, // V3-32
-                    0x9 => 6,  // V3-16
-                    0xA => 3,  // V3-8
-                    0xC => 16, // V4-32
-                    0xD => 8,  // V4-16
-                    0xE => 4,  // V4-8
-                    0xF => 2,  // V4-5 (RGBA5551)
-                    _ => 16,
-                };
+                let bytes_per_vec = unpack_vector_bytes(format);
                 self.transfer = VifTransfer::Unpack {
                     dest_qword: addr,
                     format,

@@ -10,6 +10,7 @@ covers:
   - "crates/ps2-ui/src/live.rs"
   - "crates/ps2-ui/src/settings.rs"
   - "crates/ps2-ui/src/gamepad.rs"
+  - "crates/ps2-ui/src/keyboard.rs"
   - "crates/ps2-ui/src/main.rs"
   - "crates/ps2-ui/src/emu_thread.rs"
   - "crates/ps2-ui/src/audio.rs"
@@ -122,6 +123,17 @@ steps:
   - press Return
   - wait 200
   - screenshot controllers
+  - press Down
+  - press Down
+  - press Down
+  - press Return
+  - wait_for:
+      run: [grep, -x, "pad2=true", "${work}/xdg-config/ps2-studio/settings.ini"]
+  - wait 200
+  - screenshot second-controller
+  - press Return
+  - wait_for:
+      run: [grep, -x, "pad2=false", "${work}/xdg-config/ps2-studio/settings.ini"]
   - press Right
   - press Return
   - wait_for:

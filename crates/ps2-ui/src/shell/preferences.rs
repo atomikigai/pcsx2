@@ -52,6 +52,7 @@ pub(super) enum Row {
     SwapCross,
     SwapSquare,
     InvertY,
+    SecondPad,
     Audio,
     Volume,
 }
@@ -70,7 +71,7 @@ impl Shell {
             if profile.enabled {
                 rows.extend(self.graphics_rows());
                 rows.extend([
-                    FastBoot, Audio, Volume, Deadzone, SwapCross, SwapSquare, InvertY,
+                    FastBoot, Audio, Volume, Deadzone, SwapCross, SwapSquare, InvertY, SecondPad,
                 ]);
             }
             return rows;
@@ -83,7 +84,7 @@ impl Shell {
             }
             Category::Cards => vec![CardFolder, CreateCard, ResetCard],
             Category::Graphics => self.graphics_rows(),
-            Category::Controllers => vec![Deadzone, SwapCross, SwapSquare, InvertY],
+            Category::Controllers => vec![Deadzone, SwapCross, SwapSquare, InvertY, SecondPad],
             Category::Audio => vec![Audio, Volume],
         }
     }
@@ -258,6 +259,7 @@ impl Shell {
             Row::SwapCross => s.pad.swap_cross = !s.pad.swap_cross,
             Row::SwapSquare => s.pad.swap_square = !s.pad.swap_square,
             Row::InvertY => s.pad.invert_y = !s.pad.invert_y,
+            Row::SecondPad => s.pad.second = !s.pad.second,
             Row::Fullscreen => s.fullscreen = !s.fullscreen,
             Row::FastBoot => s.fast_boot = !s.fast_boot,
             Row::Remove(i) => {

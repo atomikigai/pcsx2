@@ -608,6 +608,8 @@ impl MemoryCard {
 #[derive(Debug, Clone)]
 pub struct Sio2 {
     pub pad0: DualShock2,
+    /// Port 2 stays disconnected unless a second controller is requested.
+    pub pad1: Option<DualShock2>,
     pub memcard0: MemoryCard,
     pub send3: [u32; 16],
     pub send1: [u32; 4],
@@ -634,6 +636,7 @@ impl Sio2 {
     pub fn new() -> Self {
         Self {
             pad0: DualShock2::new(),
+            pad1: None,
             memcard0: MemoryCard::default(),
             send3: [0; 16],
             send1: [0; 4],
@@ -763,6 +766,7 @@ impl Sio2 {
         self.fifo_out.clear();
         let mut cursor = 0usize;
         let mut acked = false;
+        let mut pad_ports = 0u32;
         let blk = self.dma_block_size;
 
         for &desc in &self.send3 {
@@ -781,9 +785,19 @@ impl Sio2 {
             let pkt = &self.fifo_in[cursor..end];
             cursor = if blk > 0 { cursor + blk } else { end };
 
-            let mut reply = if port == 0 && pkt.first() == Some(&0x01) {
-                acked = true;
-                self.pad0.process_packet_sized(pkt, out_len)
+            let mut reply = if pkt.first() == Some(&0x01) {
+                let pad = if port == 0 {
+                    Some(&mut self.pad0)
+                } else {
+                    self.pad1.as_mut()
+                };
+                if let Some(pad) = pad {
+                    acked = true;
+                    pad_ports |= 1 << port;
+                    pad.process_packet_sized(pkt, out_len)
+                } else {
+                    vec![0xFF; out_len]
+                }
             } else if port == 0 && pkt.first() == Some(&0x81) && self.memcard0.inserted {
                 acked = true;
                 if let Some(&mc_op) = pkt.get(1) {
@@ -816,7 +830,14 @@ impl Sio2 {
 
         self.fifo_in.clear();
         self.dma_block_size = 0;
-        self.recv1 = if acked { 0x0000_1100 } else { 0x0001_D100 };
+        // PADMAN can poll both controllers in the same DMA transaction.
+        self.recv1 = if pad_ports == 0b11 {
+            0x0000_1200
+        } else if acked {
+            0x0000_1100
+        } else {
+            0x0001_D100
+        };
         self.ctrl &= !0x01;
         self.istat |= 1;
         self.irq_pending = true;

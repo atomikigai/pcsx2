@@ -141,7 +141,13 @@ enum Command {
         press_cross_at: Option<u64>,
         /// Timed DualShock 2 input (`CYCLE:INPUT[:HOLD_CYCLES],...`). Supports buttons and `lx-left`, `lx-right`, `ry-up`, `ry-down`.
         #[arg(long)]
-        press_seq: Option<String>,
+        press_seq: Option<Box<str>>,
+        /// Connect a second DualShock 2. Disabled by default.
+        #[arg(long)]
+        pad2: bool,
+        /// Timed inputs on port 2, in the same format as --press-seq. Implies --pad2.
+        #[arg(long)]
+        p2_press_seq: Option<Box<str>>,
         /// Optional path to load a PS2S state snapshot before running the probe.
         #[arg(long)]
         load_state: Option<PathBuf>,
@@ -272,8 +278,67 @@ enum ProbeInput {
     RightY(u8),
 }
 
+fn probe_sequence(press_seq: Option<&str>) -> Result<Vec<(u64, u64, ProbeInput)>, String> {
+    let mut seq_events = Vec::new();
+    if let Some(spec) = press_seq {
+        for item in spec.split(',').filter(|s| !s.trim().is_empty()) {
+            let parts: Vec<&str> = item.split(':').collect();
+            if parts.len() < 2 || parts.len() > 3 {
+                return Err(format!(
+                    "invalid --press-seq item '{item}', expected CYCLE:INPUT[:HOLD_CYCLES]"
+                ));
+            }
+            let cyc: u64 = parts[0]
+                .trim()
+                .parse()
+                .map_err(|e| format!("invalid cycle '{}': {e}", parts[0]))?;
+            let hold: u64 = if parts.len() == 3 {
+                parts[2]
+                    .trim()
+                    .parse()
+                    .map_err(|e| format!("invalid hold cycles '{}': {e}", parts[2]))?
+            } else {
+                40_000_000
+            };
+            let name = parts[1].trim().to_ascii_lowercase();
+            let axis = match name.as_str() {
+                "lx-left" => Some(ProbeInput::LeftX(0)),
+                "lx-right" => Some(ProbeInput::LeftX(255)),
+                "ry-up" => Some(ProbeInput::RightY(0)),
+                "ry-down" => Some(ProbeInput::RightY(255)),
+                _ => None,
+            };
+            if let Some(input) = axis {
+                seq_events.push((cyc, hold, input));
+                continue;
+            }
+            let mask = match name.as_str() {
+                "cross" | "x" => ps2_core::sio2::button::CROSS,
+                "circle" | "o" => ps2_core::sio2::button::CIRCLE,
+                "square" => ps2_core::sio2::button::SQUARE,
+                "triangle" => ps2_core::sio2::button::TRIANGLE,
+                "start" => ps2_core::sio2::button::START,
+                "select" => ps2_core::sio2::button::SELECT,
+                "up" => ps2_core::sio2::button::UP,
+                "down" => ps2_core::sio2::button::DOWN,
+                "left" => ps2_core::sio2::button::LEFT,
+                "right" => ps2_core::sio2::button::RIGHT,
+                "l3" => ps2_core::sio2::button::L3,
+                "r3" => ps2_core::sio2::button::R3,
+                "l1" => ps2_core::sio2::button::L1,
+                "l2" => ps2_core::sio2::button::L2,
+                "r1" => ps2_core::sio2::button::R1,
+                "r2" => ps2_core::sio2::button::R2,
+                other => return Err(format!("unknown button '{other}' in --press-seq")),
+            };
+            seq_events.push((cyc, hold, ProbeInput::Button(mask)));
+        }
+    }
+    Ok(seq_events)
+}
+
 fn apply_probe_input(
-    machine: &mut Ps2Machine,
+    pad: &mut ps2_core::DualShock2,
     events: &[(u64, u64, ProbeInput)],
     elapsed_cycles: u64,
 ) {
@@ -300,7 +365,6 @@ fn apply_probe_input(
             }
         }
     }
-    let pad = &mut machine.sio2.pad0;
     pad.set_button(controlled & !pressed, false);
     pad.set_button(pressed, true);
     if let Some(value) = lx {
@@ -662,6 +726,8 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             fast_boot,
             press_cross_at,
             press_seq,
+            pad2,
+            p2_press_seq,
             load_state,
             save_state,
             profile,
@@ -680,8 +746,9 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             memcard,
             no_memcard,
         } => {
-            if frame_hashes.is_some() && bench_frames == 0 {
-                return Err("--frame-hashes requires a positive --bench-frames".into());
+            let capture_frames = frame_hashes.is_some();
+            if capture_frames && bench_frames == 0 {
+                return Err("Frame capture requires a positive --bench-frames".into());
             }
             let (mut machine, report) = load_machine_and_report(file.as_ref())?;
             if let Some(iso_path) = &iso {
@@ -734,65 +801,17 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     state_path.display()
                 );
             }
-            let mut seq_events = Vec::new();
+            let mut seq_events = probe_sequence(press_seq.as_deref())?;
             if let Some(at) = press_cross_at {
                 seq_events.push((
                     at,
                     40_000_000,
-                    ProbeInput::Button(ps2_core::sio2::button::CROSS),
+                    ProbeInput::Button(ps2_core::pad_button::CROSS),
                 ));
             }
-            if let Some(spec) = &press_seq {
-                for item in spec.split(',').filter(|s| !s.trim().is_empty()) {
-                    let parts: Vec<&str> = item.split(':').collect();
-                    if parts.len() < 2 || parts.len() > 3 {
-                        return Err(format!(
-                            "invalid --press-seq item '{item}', expected CYCLE:INPUT[:HOLD_CYCLES]"
-                        ));
-                    }
-                    let cyc: u64 = parts[0]
-                        .trim()
-                        .parse()
-                        .map_err(|e| format!("invalid cycle '{}': {e}", parts[0]))?;
-                    let hold: u64 = if parts.len() == 3 {
-                        parts[2]
-                            .trim()
-                            .parse()
-                            .map_err(|e| format!("invalid hold cycles '{}': {e}", parts[2]))?
-                    } else {
-                        40_000_000
-                    };
-                    let name = parts[1].trim().to_ascii_lowercase();
-                    let axis = match name.as_str() {
-                        "lx-left" => Some(ProbeInput::LeftX(0)),
-                        "lx-right" => Some(ProbeInput::LeftX(255)),
-                        "ry-up" => Some(ProbeInput::RightY(0)),
-                        "ry-down" => Some(ProbeInput::RightY(255)),
-                        _ => None,
-                    };
-                    if let Some(input) = axis {
-                        seq_events.push((cyc, hold, input));
-                        continue;
-                    }
-                    let mask = match name.as_str() {
-                        "cross" | "x" => ps2_core::sio2::button::CROSS,
-                        "circle" | "o" => ps2_core::sio2::button::CIRCLE,
-                        "square" => ps2_core::sio2::button::SQUARE,
-                        "triangle" => ps2_core::sio2::button::TRIANGLE,
-                        "start" => ps2_core::sio2::button::START,
-                        "select" => ps2_core::sio2::button::SELECT,
-                        "up" => ps2_core::sio2::button::UP,
-                        "down" => ps2_core::sio2::button::DOWN,
-                        "left" => ps2_core::sio2::button::LEFT,
-                        "right" => ps2_core::sio2::button::RIGHT,
-                        "l1" => ps2_core::sio2::button::L1,
-                        "l2" => ps2_core::sio2::button::L2,
-                        "r1" => ps2_core::sio2::button::R1,
-                        "r2" => ps2_core::sio2::button::R2,
-                        other => return Err(format!("unknown button '{other}' in --press-seq")),
-                    };
-                    seq_events.push((cyc, hold, ProbeInput::Button(mask)));
-                }
+            let second_events = probe_sequence(p2_press_seq.as_deref())?;
+            if pad2 || p2_press_seq.is_some() {
+                machine.sio2.pad1.get_or_insert_default();
             }
             if dump_vulkan_ppm.is_some() && dump_ppm.is_none() {
                 machine.gs.skip_main_fb_sw_raster = true;
@@ -805,9 +824,14 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             let t0 = Instant::now();
             let probe_start_cycle = machine.scheduler.cycle();
             let apply_input = |machine: &mut Ps2Machine| {
+                let elapsed_cycles = machine.scheduler.cycle() - probe_start_cycle;
                 if !seq_events.is_empty() {
-                    let elapsed_cycles = machine.scheduler.cycle() - probe_start_cycle;
-                    apply_probe_input(machine, &seq_events, elapsed_cycles);
+                    apply_probe_input(&mut machine.sio2.pad0, &seq_events, elapsed_cycles);
+                }
+                if !second_events.is_empty()
+                    && let Some(pad) = &mut machine.sio2.pad1
+                {
+                    apply_probe_input(pad, &second_events, elapsed_cycles);
                 }
             };
             #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -1333,6 +1357,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     .gs
                     .disp_base_bytes
                     .unwrap_or(machine.gs.fb_base_bytes);
+
                 for &(qx, qy, label) in &[
                     (250.0f32, 410.0f32, "spoiler"),
                     (210.0f32, 380.0f32, "rear_win"),
@@ -1734,16 +1759,6 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     ev.qwords_transferred
                 );
             }
-            if !no_memcard
-                && let Some(mc_path) = &memcard
-                && machine.sio2.memcard0.dirty
-            {
-                machine
-                    .sio2
-                    .memcard0
-                    .save_to_file(mc_path)
-                    .map_err(|e| format!("failed to save memcard {}: {e}", mc_path.display()))?;
-            }
             if let Some(ppm_path) = dump_ppm {
                 let mut rgba = Vec::new();
                 machine.gs.scanout_rgba(&mut rgba);
@@ -1779,6 +1794,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     gpu_pref,
                 )?;
                 vk.set_upscale_config(upscale_cfg);
+                machine.restore_render_history(&mut vk)?;
                 let is_discrete_nvidia = vk.stats.vendor_id == 0x10DE;
                 let mut host_mon = ps2_gs::HostResourceMonitor::new();
                 host_mon.sample_if_due(is_discrete_nvidia, true);
@@ -1850,7 +1866,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 let mut frame_log = String::new();
                 let mut observed = 0u32;
                 let mut record_frame = |done: ps2_gs::MtgsFrameDone| -> Result<(), String> {
-                    if frame_hashes.is_some() {
+                    if capture_frames {
                         use std::fmt::Write;
                         let rgba = done
                             .rgba
@@ -1895,9 +1911,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 let bench_start = Instant::now();
                 for fi in 0..bench_frames {
                     let t_f = Instant::now();
-                    if frame_hashes.is_some()
-                        || (dump_vulkan_ppm.is_some() && fi + 1 == bench_frames)
-                    {
+                    if capture_frames || (dump_vulkan_ppm.is_some() && fi + 1 == bench_frames) {
                         machine.gs.mtgs_request_next_vblank_readback();
                     }
                     let f0 = machine.gs.stats.frames_presented;
@@ -1955,12 +1969,12 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                 for done in remaining {
                     record_frame(done)?;
                 }
+                if capture_frames && observed != bench_frames {
+                    return Err(format!(
+                        "Expected {bench_frames} frames, read back {observed}"
+                    ));
+                }
                 if let Some(path) = frame_hashes {
-                    if observed != bench_frames {
-                        return Err(format!(
-                            "Expected {bench_frames} frames, read back {observed}"
-                        ));
-                    }
                     std::fs::write(&path, frame_log)
                         .map_err(|e| format!("{}: {e}", path.display()))?;
                     println!("Verified {observed} RGBA readbacks. Timing includes frame hashing.");
@@ -2206,6 +2220,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
                     gpu_pref,
                 )?;
                 vk.set_upscale_config(upscale_cfg);
+                machine.restore_render_history(&mut vk)?;
                 let mut vk_rgba = Vec::new();
                 let tris = vk.render_scene(&machine.gs, Some(&mut vk_rgba))?;
                 if hud && !vk_rgba.is_empty() {
@@ -2307,6 +2322,22 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             }
             // A benchmark is part of the probe. Save only after the thread
             // owning the GS has returned its final state to the machine.
+            if let Some(pad) = &machine.sio2.pad1 {
+                println!(
+                    "Pad 2: polls={} buttons=0x{:04X} lx={} ry={}",
+                    pad.poll_count, pad.buttons, pad.lx, pad.ry
+                );
+            }
+            if !no_memcard
+                && let Some(mc_path) = &memcard
+                && machine.sio2.memcard0.dirty
+            {
+                machine
+                    .sio2
+                    .memcard0
+                    .save_to_file(mc_path)
+                    .map_err(|e| format!("failed to save memcard {}: {e}", mc_path.display()))?;
+            }
             if let Some(state_path) = &save_state {
                 let bytes = machine
                     .save_state_file(state_path)

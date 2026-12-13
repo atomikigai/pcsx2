@@ -8,6 +8,91 @@ use ps2_gs::PrimKind;
 use ps2_jit::{BlockCache, HostCpuCaps};
 use ps2_re::AnalysisReport;
 
+/// PS2 Studio stops the graphics workers to take a snapshot or pause a race.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn most_wanted_capture_keeps_race_timing() {
+    let (Some(bios), Some(iso), Some(state)) = (
+        std::env::var_os("PS2_BIOS_PAL"),
+        std::env::var_os("PS2_NFSMW_ISO"),
+        std::env::var_os("PS2_NFSMW_RACE_STATE"),
+    ) else {
+        eprintln!("Skipping Most Wanted capture regression. Local BIOS, ISO and race required.");
+        return;
+    };
+    let open = |bytes: &[u8]| {
+        let mut m = Ps2Machine::new();
+        m.load_bios_file(&bios).unwrap();
+        m.mount_iso_file(&iso).unwrap();
+        m.load_state_bytes(bytes).unwrap();
+        assert!(m.gs.most_wanted);
+        m.gs.skip_main_fb_sw_raster = true;
+        m.spu2.audio_stream_enabled = true;
+        m.vu1.set_jit_executor(Some(Box::new(
+            ps2_jit::Vu1NativeJit::new(4 * 1024 * 1024).unwrap(),
+        )));
+        m.attach_mtvu_mtgs(ps2_gs::VulkanGsRenderer::new(512, 444).unwrap())
+            .unwrap();
+        (m, ps2_jit::NativeJit::new(128 * 1024 * 1024).unwrap())
+    };
+    let state = std::fs::read(state).unwrap();
+    let drive = |reload: bool| {
+        let (mut m, mut jit) = open(&state);
+        m.sio2.pad0.buttons = 0xffff;
+        m.sio2.pad0.lx = 128;
+        m.sio2.pad0.ry = 0;
+        let mut pcm = Vec::new();
+        let mut audio = Vec::new();
+        let mut frames = Vec::new();
+        for field in 0..48 {
+            // Studio refills the two display buffers before presenting.
+            // Compare the very first visible frame after a cold load.
+            if field == 26 {
+                m.gs.mtgs_request_next_vblank_readback();
+            }
+            let start = m.gs.stats.frames_presented;
+            let mut ran = 0;
+            while m.gs.stats.frames_presented == start {
+                assert!(!m.ee.halted && ran < m.video_standard().frame_cycles() + 300_000);
+                ran += jit.execute_budget(&mut m, 65_536).max(1) as u64;
+            }
+            m.spu2.drain_audio_stream(&mut pcm);
+            audio.extend_from_slice(&pcm);
+            m.gs.mtgs_pump_completions(&mut frames).unwrap();
+            if reload && field == 23 {
+                let pending = m.vif1.irq_pending;
+                m.detach_mtvu_mtgs().unwrap();
+                assert_eq!(
+                    m.vif1.irq_pending, pending,
+                    "VIF1 interrupt changed at pause"
+                );
+                (m, jit) = open(&m.save_state_bytes());
+            }
+        }
+        frames.extend(m.detach_mtvu_mtgs().unwrap().1);
+        let image = frames.into_iter().find_map(|f| f.rgba).unwrap();
+        assert!(image.iter().any(|&v| v > 16 && v < 240));
+        assert!(audio.iter().any(|&pair| pair != (0, 0)));
+        (m.ee.pc, m.mem.ram().to_vec(), audio, image)
+    };
+    let (pc, ram, pcm, image) = drive(false);
+    let (after_pc, after_ram, after_pcm, after_image) = drive(true);
+    assert_eq!(image.len(), after_image.len());
+    let error = image
+        .iter()
+        .zip(after_image)
+        .map(|(&a, b)| u64::from(a.abs_diff(b)))
+        .sum::<u64>();
+    let mae = error as f64 / image.len() as f64;
+    assert!(mae < 0.5, "visible frame changed after loading, MAE {mae}");
+    assert_eq!(pc, after_pc);
+    assert!(ram == after_ram, "capturing a state changed EE memory");
+    assert_eq!(pcm.len(), after_pcm.len());
+    for (i, samples) in pcm.iter().zip(&after_pcm).enumerate() {
+        assert_eq!(samples.0, samples.1, "SPU2 sample {i} changed on reload");
+    }
+}
+
 #[test]
 fn full_pipeline_elf_ee_dmac_gif_gs_renders_animated_pixels() {
     let mut machine = Ps2Machine::new();
@@ -794,6 +879,67 @@ fn spu2_adpcm_decode_mix_and_sio2_dualshock2_spi_poll_via_iop() {
     assert_eq!(reply[2], 0x5A, "DualShock 2 ACK byte");
     let buttons = u16::from_le_bytes([reply[3], reply[4]]);
     assert_eq!(buttons, !(pad_button::CROSS | pad_button::START));
+}
+
+#[test]
+fn dualshock_ports_survive_save_and_iop_dma_poll() {
+    use ps2_core::pad_button;
+
+    let mut m = Ps2Machine::new();
+    m.sio2.pad0.set_button(pad_button::CROSS, true);
+    m.sio2.pad0.lx = 29;
+    let single = m.save_state_bytes();
+    assert_eq!(&single[4..8], &2u32.to_le_bytes());
+    let second = m.sio2.pad1.get_or_insert_default();
+    second.set_button(pad_button::CIRCLE, true);
+    second.lx = 224;
+    let both = m.save_state_bytes();
+    assert_eq!(&both[4..8], &3u32.to_le_bytes());
+
+    // Two PADMAN polls, one per 32-byte DMA block. Keep DMA12 armed
+    // before starting DMA11, as in the game's mixed-port transactions.
+    for (state, connected) in [(&single, false), (&both, true), (&single, false)] {
+        m.load_state_bytes(state).unwrap();
+        assert_eq!(m.sio2.pad1.is_some(), connected);
+        for addr in [0x10000, 0x10020] {
+            m.mem.iop_ram_mut()[addr..addr + 2].copy_from_slice(&[0x01, 0x42]);
+        }
+        let poll = (9 << 8) | (9 << 18);
+        let blocks = (2 << 16) | 8;
+        for (addr, value) in [
+            (0x1F80_8200, poll),
+            (0x1F80_8204, poll | 1),
+            (0x1F80_8208, 0),
+            (0x1F80_1550, 0x10100),
+            (0x1F80_1554, blocks),
+            (0x1F80_1558, 0x4100_0200),
+            (0x1F80_1540, 0x10000),
+            (0x1F80_1544, blocks),
+            (0x1F80_1548, 0x4100_0201),
+            (0x1F80_8268, 0x03BD),
+        ] {
+            m.iop.write32(
+                addr,
+                value,
+                &mut m.mem,
+                &mut m.hw.sif,
+                &mut m.spu2,
+                &mut m.sio2,
+                &mut m.cdvd,
+            );
+        }
+        let first = &m.mem.iop_ram()[0x10100..0x10109];
+        let other = &m.mem.iop_ram()[0x10120..0x10129];
+        assert_eq!(m.sio2.recv1, if connected { 0x1200 } else { 0x1100 });
+        assert_eq!(&first[1..5], &[0x73, 0x5a, 0xff, 0xbf]);
+        assert_eq!(first[7], 29);
+        if connected {
+            assert_eq!(&other[1..5], &[0x73, 0x5a, 0xff, 0xdf]);
+            assert_eq!(other[7], 224);
+        } else {
+            assert_eq!(other, &[0xff; 9]);
+        }
+    }
 }
 
 #[test]

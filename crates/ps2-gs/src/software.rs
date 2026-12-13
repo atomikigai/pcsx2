@@ -714,6 +714,9 @@ pub struct GsState {
     pub crt_mode: u8,
     /// Active host deinterlacing strategy for progressive displays.
     pub deinterlace_mode: DeinterlaceMode,
+    /// Verified Most Wanted executable, derived from the mounted disc, never from snapshots.
+    pub most_wanted: bool,
+    pub(crate) restore_fields: u8,
 
     // Framebuffer geometry
     pub fb_base_bytes: usize,
@@ -836,6 +839,19 @@ impl Default for GsState {
 }
 
 impl GsState {
+    /// Most Wanted uses both display buffers as feedback. A hardware PS2S
+    /// snapshot contains VRAM but neither resident render target. Let the
+    /// live renderer repopulate the pair before presenting the first field.
+    pub fn prepare_live_restore(&mut self) -> bool {
+        if self.most_wanted {
+            // Draws captured before a load or device switch can refer to
+            // hash-only snapshots that lived on the previous Vulkan device.
+            self.clear_frame_capture();
+        }
+        self.restore_fields = if self.most_wanted { 2 } else { 0 };
+        self.restore_fields != 0
+    }
+
     /// Creates a fresh GS instance with zeroed 4 MiB VRAM and a 320×224 default display.
     pub fn new() -> Self {
         Self {
@@ -844,6 +860,8 @@ impl GsState {
             stats: GsStats::default(),
             crt_mode: 0,
             deinterlace_mode: DeinterlaceMode::Auto,
+            most_wanted: false,
+            restore_fields: 0,
             fb_base_bytes: 0,
             disp_base_bytes: None,
             seen_disp_fbs: [None, None],
@@ -1021,6 +1039,8 @@ impl GsState {
             stats: self.stats,
             crt_mode: self.crt_mode,
             deinterlace_mode: self.deinterlace_mode,
+            most_wanted: self.most_wanted,
+            restore_fields: self.restore_fields,
             fb_base_bytes: self.fb_base_bytes,
             disp_base_bytes: self.disp_base_bytes,
             seen_disp_fbs: self.seen_disp_fbs,
@@ -1377,6 +1397,7 @@ impl GsState {
 
     /// Resets VRAM, registers, stats, and captured draw calls.
     pub fn reset(&mut self) {
+        self.restore_fields = 0;
         self.vram.fill(0);
         self.priv_regs = GsPrivilegedRegs::default();
         self.stats = GsStats::default();
@@ -2197,6 +2218,7 @@ impl GsState {
         }
         dst.draw_calls.clear();
         dst.fast_verts.clear();
+        dst.most_wanted = self.most_wanted;
         dst.fb_width = self.fb_width;
         dst.fb_height = self.fb_height;
         dst.fb_base_bytes = self.fb_base_bytes;

@@ -1,4 +1,4 @@
-//! Deterministic binary Save State codec (`PS2S` v2, also reads v1).
+//! Deterministic binary Save State codec (`PS2S` v1–v5).
 //!
 //! Serializes full PlayStation 2 VM state (EE, IOP, VU0/1, DMAC, HW/Timers/INTC/SIF,
 //! SPU2, SIO2/DualShock2/MemoryCard, CDVD/RTC, GS VRAM + registers, 32 MiB EE RAM,
@@ -10,11 +10,12 @@
 use crate::error::{CoreError, CoreResult};
 use crate::machine::Ps2Machine;
 use crate::scheduler::{EventKind, ScheduledEvent};
-use crate::sio2::{MEMCARD_RAW_SIZE, McTransferMode};
+use crate::sio2::{DualShock2, MEMCARD_RAW_SIZE, McTransferMode};
 use crate::tlb::{TLB_ENTRY_COUNT, TlbEntry};
 
 pub const SAVESTATE_MAGIC: [u8; 4] = *b"PS2S";
-pub const SAVESTATE_VERSION: u32 = 2;
+pub const SAVESTATE_VERSION: u32 = 5;
+mod streams;
 const HEADER_LEN: usize = 16; // magic(4) + version(4) + fnv64(8)
 
 #[inline]
@@ -63,7 +64,7 @@ impl Writer {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
-    fn u64(&mut self, v: u64) {
+    pub(crate) fn u64(&mut self, v: u64) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -181,7 +182,7 @@ impl<'a> Reader<'a> {
         Ok(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     }
 
-    fn u64(&mut self) -> CoreResult<u64> {
+    pub(crate) fn u64(&mut self) -> CoreResult<u64> {
         let s = self.take(8)?;
         let mut arr = [0u8; 8];
         arr.copy_from_slice(s);
@@ -266,6 +267,42 @@ fn decode_event_kind(tag: u8, arg: u8) -> CoreResult<EventKind> {
         5 => Ok(EventKind::IopSync),
         _ => Err(CoreError::InvalidSaveState("unknown scheduler event tag")),
     }
+}
+
+fn write_pad(w: &mut Writer, pad: &DualShock2) {
+    w.u16(pad.buttons);
+    w.u8(pad.rx);
+    w.u8(pad.ry);
+    w.u8(pad.lx);
+    w.u8(pad.ly);
+    w.bool(pad.analog_mode);
+    w.bool(pad.pressure_mode);
+    w.bool(pad.config_mode);
+    for &b in &pad.vibration_map {
+        w.u8(b);
+    }
+    w.u8(pad.small_motor);
+    w.u8(pad.large_motor);
+    w.u64(pad.poll_count);
+}
+
+fn read_pad(r: &mut Reader<'_>) -> CoreResult<DualShock2> {
+    let mut pad = DualShock2::new();
+    pad.buttons = r.u16()?;
+    pad.rx = r.u8()?;
+    pad.ry = r.u8()?;
+    pad.lx = r.u8()?;
+    pad.ly = r.u8()?;
+    pad.analog_mode = r.bool()?;
+    pad.pressure_mode = r.bool()?;
+    pad.config_mode = r.bool()?;
+    for b in &mut pad.vibration_map {
+        *b = r.u8()?;
+    }
+    pad.small_motor = r.u8()?;
+    pad.large_motor = r.u8()?;
+    pad.poll_count = r.u64()?;
+    Ok(pad)
 }
 
 /// Serializes the full mutable state of `machine` into a compact, checksummed `PS2S` binary blob.
@@ -490,20 +527,20 @@ pub fn encode_machine(machine: &Ps2Machine) -> Vec<u8> {
     machine.spu2.write_playback(&mut w);
 
     // 9. SIO2 (DualShock 2 + Memory Card)
-    w.u16(machine.sio2.pad0.buttons);
-    w.u8(machine.sio2.pad0.rx);
-    w.u8(machine.sio2.pad0.ry);
-    w.u8(machine.sio2.pad0.lx);
-    w.u8(machine.sio2.pad0.ly);
-    w.bool(machine.sio2.pad0.analog_mode);
-    w.bool(machine.sio2.pad0.pressure_mode);
-    w.bool(machine.sio2.pad0.config_mode);
-    for &b in &machine.sio2.pad0.vibration_map {
-        w.u8(b);
+    // v2 and v3 imply the number of controllers. v4 carries that bit separately
+    // and also preserves the in-flight movie decoder and disc transfers.
+    write_pad(&mut w, &machine.sio2.pad0);
+    let version = if machine.gs.most_wanted {
+        w.bool(machine.sio2.pad1.is_some());
+        SAVESTATE_VERSION
+    } else if machine.sio2.pad1.is_some() {
+        3
+    } else {
+        2
+    };
+    if let Some(pad) = &machine.sio2.pad1 {
+        write_pad(&mut w, pad);
     }
-    w.u8(machine.sio2.pad0.small_motor);
-    w.u8(machine.sio2.pad0.large_motor);
-    w.u64(machine.sio2.pad0.poll_count);
 
     w.bool(machine.sio2.memcard0.inserted);
     w.u64(machine.sio2.memcard0.reads);
@@ -558,11 +595,22 @@ pub fn encode_machine(machine: &Ps2Machine) -> Vec<u8> {
         w.u8(arg);
     }
 
+    if version >= 4 {
+        streams::write(machine, &mut w);
+    }
+    if version >= 5 {
+        machine.vif0.write_snapshot(&mut w);
+        machine.vif1.write_snapshot(&mut w);
+        if let Some(pixels) = &machine.reflection {
+            w.bytes_raw(pixels);
+        }
+    }
+
     // Wrap with header + FNV-1a checksum
     let checksum = fnv1a_64(&w.buf);
     let mut out = Vec::with_capacity(HEADER_LEN + w.buf.len());
     out.extend_from_slice(&SAVESTATE_MAGIC);
-    out.extend_from_slice(&SAVESTATE_VERSION.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&checksum.to_le_bytes());
     out.extend_from_slice(&w.buf);
     out
@@ -818,20 +866,13 @@ pub fn decode_machine(machine: &mut Ps2Machine, bytes: &[u8]) -> CoreResult<()> 
     }
 
     // 9. SIO2
-    machine.sio2.pad0.buttons = r.u16()?;
-    machine.sio2.pad0.rx = r.u8()?;
-    machine.sio2.pad0.ry = r.u8()?;
-    machine.sio2.pad0.lx = r.u8()?;
-    machine.sio2.pad0.ly = r.u8()?;
-    machine.sio2.pad0.analog_mode = r.bool()?;
-    machine.sio2.pad0.pressure_mode = r.bool()?;
-    machine.sio2.pad0.config_mode = r.bool()?;
-    for b in &mut machine.sio2.pad0.vibration_map {
-        *b = r.u8()?;
-    }
-    machine.sio2.pad0.small_motor = r.u8()?;
-    machine.sio2.pad0.large_motor = r.u8()?;
-    machine.sio2.pad0.poll_count = r.u64()?;
+    machine.sio2.pad0 = read_pad(&mut r)?;
+    let second_pad = if version >= 4 {
+        r.bool()?
+    } else {
+        version == 3
+    };
+    machine.sio2.pad1 = second_pad.then(|| read_pad(&mut r)).transpose()?;
 
     machine.sio2.memcard0.inserted = r.bool()?;
     machine.sio2.memcard0.reads = r.u64()?;
@@ -888,6 +929,38 @@ pub fn decode_machine(machine: &mut Ps2Machine, bytes: &[u8]) -> CoreResult<()> 
         });
     }
     machine.scheduler.restore(cycle, &events);
+    if version >= 4 {
+        streams::read(machine, &mut r)?;
+    } else if machine.hw.ipu.limited_range_csc {
+        // Older snapshots have no decoder state. A warm load must not feed
+        // a previous scene's bitstream into the restored game.
+        machine.hw.ipu = crate::ipu::IpuState {
+            limited_range_csc: true,
+            ..Default::default()
+        };
+        machine.dmac.to_ipu_end = false;
+        machine.dmac.sif0_end = false;
+        machine.hw.sif.sif0_fifo.clear();
+        machine.hw.sif.sif1_fifo.clear();
+    }
+    machine.reflection = None;
+    if version >= 5 {
+        machine.vif0.read_snapshot(&mut r)?;
+        machine.vif1.read_snapshot(&mut r)?;
+        if r.pos < r.data.len() {
+            let len = r.u32()? as usize;
+            if len != ps2_gs::VulkanGsRenderer::REFLECTION_BYTES {
+                return Err(CoreError::InvalidSaveState("invalid reflection size"));
+            }
+            let pixels = r.take(len)?;
+            if machine.gs.most_wanted {
+                machine.reflection = Some(pixels.to_vec());
+            }
+        }
+    } else if machine.gs.most_wanted {
+        machine.vif0.reset();
+        machine.vif1.reset();
+    }
 
     Ok(())
 }
